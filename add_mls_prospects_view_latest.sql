@@ -1,8 +1,8 @@
 -- Run this in Supabase > SQL Editor for the sellmyhomesforcash project.
 -- THE authoritative, current definition of mls_prospects — includes everything
 -- (starred, tag, lat, lng, postal_code, community_name, elementary_school,
--- middle_school, high_school). Safe to re-run any time the view seems to be
--- missing a column; it always rebuilds from scratch.
+-- middle_school, high_school, hoa_fee, mello_roos_annual). Safe to re-run any
+-- time the view seems to be missing a column; it always rebuilds from scratch.
 
 drop view if exists public.mls_prospects;
 create view public.mls_prospects as
@@ -73,7 +73,13 @@ select
   latest.lng,
   latest.elementary_school,
   latest.middle_school,
-  latest.high_school
+  latest.high_school,
+  latest.hoa_fee,
+  latest.hoa_fee_frequency,
+  latest.hoa_fee_2,
+  latest.hoa_fee_2_frequency,
+  latest.mello_roos_annual,
+  latest.hoa_mello_source_mls
 from latest
 join first_ev using (group_key)
 join counts   using (group_key)

@@ -11,6 +11,10 @@ const PUBLIC_SOLD_FIELDS = [
   'group_key', 'address', 'postal_code', 'community_name', 'subdivision', 'neighborhood', 'mls_area',
   'property_sub_type', 'beds_total', 'baths_total', 'living_area', 'lot_size_sqft', 'year_built',
   'lat', 'lng', 'close_price', 'close_date', 'days_on_market',
+  // Dues and assessments are attributes of the property, so they're carried
+  // on the sold row even though the figures were read from whichever listing
+  // reported them most recently.
+  'hoa_fee', 'hoa_fee_frequency', 'hoa_fee_2', 'hoa_fee_2_frequency', 'mello_roos_annual',
 ];
 function toPublicSoldRow(r) {
   const out = {};
