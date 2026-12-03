@@ -2,6 +2,11 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { supabaseBrowser } from '../../../lib/supabase-browser';
+// The lead lists are mounted here as tabs, and on their own pages, from one
+// copy -- seeing a lead beside the parcel it matches is the point of having
+// them in the Main Database at all.
+import { RealGeeksLeads, RealGeeksStyle } from '../../../components/admin/RealGeeksLeads';
+import { RealScoutLeads } from '../../../components/admin/RealScoutLeads';
 
 // The Main Database: one row per parcel, keyed by APN. It merges the homeowner
 // database (farm schema) with every parcel seen in an MLS export, so the page
@@ -63,6 +68,9 @@ const EMPTY = {
   zip: '', areas: [], statuses: [], offFrom: '', offTo: '', priceMin: '', priceMax: '',
   sqftMin: '', sqftMax: '', beds: '', baths: '', builtFrom: '', builtTo: '',
   subTypes: [], lists: [], tags: [], source: 'all',
+  // Which lead sources must point at a parcel for it to show: any of
+  // ['realscout', 'realgeeks'], or ['none'] for the parcels no lead points at.
+  leads: [],
 };
 
 // What the page opens on, and what Reset goes back to. Sez asked for Sterling
@@ -72,6 +80,24 @@ const EMPTY = {
 // the filter he named, and it costs nothing.
 // "Clear all" on the chip empties it completely.
 const DEFAULT_FILTERS = { ...EMPTY, zip: '92130', mapped: ['Sterling'] };
+
+// "Has a lead" is a fixed little list rather than something fetched: there are
+// only ever these three answers, and asking the server for them would be a
+// round trip to be told what we already know.
+// What the page opens on: the usual view, unless a ?q= arrived on the URL.
+function openingFilters() {
+  if (typeof window === 'undefined') return DEFAULT_FILTERS;
+  const q = new URLSearchParams(window.location.search).get('q');
+  // A linked APN means "show me this one parcel", so the Sterling community
+  // and ZIP would only hide it.
+  return q ? { ...EMPTY, q } : DEFAULT_FILTERS;
+}
+
+const LEAD_OPTIONS = [
+  { value: 'realscout', label: 'Has a RealScout contact' },
+  { value: 'realgeeks', label: 'Has a Real Geeks lead' },
+  { value: 'none', label: 'No lead at all' },
+];
 
 // Typed date entry, three boxes, as on the Off Market search. A date picker
 // is slower than typing when the date is already known.
@@ -227,14 +253,18 @@ export default function FarmPage() {
       </div>
 
       <div className="f-tabs">
-        <button className={'f-tab' + (tab === 'search' ? ' on' : '')} onClick={() => setTab('search')}>Search</button>
+        <button className={'f-tab' + (tab === 'search' ? ' on' : '')} onClick={() => setTab('search')}>Parcels</button>
         <button className={'f-tab' + (tab === 'upload' ? ' on' : '')} onClick={() => setTab('upload')}>Upload</button>
+        <button className={'f-tab' + (tab === 'realscout' ? ' on' : '')} onClick={() => setTab('realscout')}>RealScout</button>
+        <button className={'f-tab' + (tab === 'realgeeks' ? ' on' : '')} onClick={() => setTab('realgeeks')}>Real Geeks</button>
       </div>
 
-      {tab === 'upload'
-        ? <UploadTab token={session.access_token} />
+      {tab === 'upload' ? <UploadTab token={session.access_token} />
+        : tab === 'realscout' ? <RealScoutLeads token={() => session.access_token} />
+        : tab === 'realgeeks' ? <RealGeeksLeads token={() => session.access_token} />
         : <Table token={session.access_token} />}
       <style>{css}</style>
+      <RealGeeksStyle />
     </div>
   );
 }
@@ -251,8 +281,12 @@ function Table({ token }) {
   // What's typed into the bar, and what's actually being queried. They part
   // company until Search is pressed, so half-finished filters don't fire a
   // query on every keystroke the way the old single search box did.
-  const [draft, setDraft] = useState(DEFAULT_FILTERS);
-  const [applied, setApplied] = useState(DEFAULT_FILTERS);
+  // A Match pill on the RealScout or Real Geeks tab links here as
+  // /admin/farm?q=<apn>, so arriving with one opens on that parcel instead of
+  // the usual Sterling view. Read once, at first render, rather than watched:
+  // after that the filter bar owns the state.
+  const [draft, setDraft] = useState(openingFilters);
+  const [applied, setApplied] = useState(openingFilters);
   const [sort, setSort] = useState('address');
   const [dir, setDir] = useState('asc');
   const [page, setPage] = useState(0);
@@ -308,6 +342,7 @@ function Table({ token }) {
       });
       // Repeated params, not comma-joined — a hand-typed tag may contain a comma.
       for (const t of a.tags) p.append('tag_in', t);
+      for (const v of a.leads) p.append('lead', v);
       // dir is null right after switching column: leave it off so the server
       // applies that column's own default rather than receiving "null".
       if (dir) p.set('dir', dir);
@@ -470,6 +505,12 @@ function Table({ token }) {
         <select value={draft.source} onChange={(e) => set('source')(e.target.value)}>
           {SOURCES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
+        {/* Parcels a lead points at, or the ones none does. The match is made
+            on the RealScout and Real Geeks tabs and stored, so this is a
+            lookup rather than something computed per search. */}
+        <MultiSelect placeholder="Any lead"
+          options={LEAD_OPTIONS}
+          selected={draft.leads} onChange={set('leads')} />
 
         <button className="f-searchbtn" type="submit" disabled={loading}>
           {loading ? 'Searching…' : 'Search'}

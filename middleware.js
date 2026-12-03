@@ -55,10 +55,15 @@ export async function middleware(request) {
 }
 
 export const config = {
-  // The two routes that serve other people's personal details -- parcel owners
+  // The routes that serve other people's personal details -- parcel owners
   // and their phone numbers, Real Geeks leads and the private notes agents
-  // write about them. Widening this to every /api path would double the auth
-  // call on routes that serve public listing data for no gain, and matching
-  // /admin/* would lock out the localStorage-based sign-in described above.
-  matcher: ['/api/farm/:path*', '/api/farm', '/api/realgeeks/:path*', '/api/realgeeks'],
+  // write about them, and which lead lives at which address. Widening this to
+  // every /api path would double the auth call on routes that serve public
+  // listing data for no gain, and matching /admin/* would lock out the
+  // localStorage-based sign-in described above.
+  matcher: [
+    '/api/farm/:path*', '/api/farm',
+    '/api/realgeeks/:path*', '/api/realgeeks',
+    '/api/lead-match/:path*', '/api/lead-match',
+  ],
 };

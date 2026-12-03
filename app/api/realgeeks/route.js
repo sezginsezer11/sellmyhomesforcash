@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../lib/supabase';
 import { parseRealGeeksCsv, summarize, phoneDigits } from '../../../lib/realgeeks/import';
+import { matchesForLeads, matchedLeadIds } from '../../../lib/leadmatch';
 
 // ===== Real Geeks leads =====
 //
@@ -65,6 +66,15 @@ const LIST_FIELDS = [
   'last_shared_property_at', 'last_valuation_at', 'property_valuation_address',
   'lead_manager_url', 'tags', 'id_synthetic', 'first_imported_at', 'imported_at',
 ].join(',');
+
+// The parcels each lead on this page matches, looked up for the page rather
+// than the whole table. A lead can match more than one: the home they live in,
+// and others they are on record as owning.
+async function withMatches(leads) {
+  if (!leads.length) return leads;
+  const byLead = await matchesForLeads('realgeeks', leads.map((l) => l.id));
+  return leads.map((l) => ({ ...l, matches: byLead.get(l.id) || [] }));
+}
 
 const SORTABLE = {
   last_active_at: false, last_communication_at: false, start_date: false,
@@ -165,10 +175,27 @@ export async function GET(request) {
     const hasEmail = p.get('has_email');
     const hasPhone = p.get('has_phone');
     const contactable = p.get('contactable') === '1';
+    // 'yes' / 'no': whether this lead has been matched to a parcel in the Main
+    // Database, by address or by email.
+    const matchFilter = ['yes', 'no'].includes(p.get('match')) ? p.get('match') : '';
     const sortKey = SORTABLE[p.get('sort')] !== undefined ? p.get('sort') : 'last_active_at';
     const ascending = p.get('dir') ? p.get('dir') === 'asc' : SORTABLE[sortKey];
     const limit = Math.min(Number(p.get('limit')) || 200, 1000);
     const offset = Math.max(Number(p.get('offset')) || 0, 0);
+
+    let matchIds = [];
+    if (matchFilter) {
+      const { ids, error } = await matchedLeadIds('realgeeks');
+      if (error) {
+        return NextResponse.json({ ok: false, error: MISSING.has(error.code) ? migrationNote : error.message });
+      }
+      matchIds = [...ids];
+      // A list this long would make a URL no server will accept. Rather than
+      // truncate it and quietly return the wrong rows, say so.
+      if (matchIds.length > 4000) {
+        return NextResponse.json({ ok: false, error: 'Too many matched leads to filter this way (' + matchIds.length + '). Narrow the search first.' });
+      }
+    }
 
     const build = () => {
       let s = supabaseAdmin.from('realgeeks_leads').select(LIST_FIELDS, { count: 'exact' });
@@ -222,6 +249,12 @@ export async function GET(request) {
       // would need an or= list, whose grammar breaks on the commas and parens
       // that appear in tag text, so it is applied after the fetch instead.
       if (tags.length && tagMode === 'all') s = s.contains('tags', JSON.stringify(tags));
+      // Matched lead ids are passed to the database as a list rather than a
+      // join: lead_parcel_matches lives in another table and PostgREST has no
+      // sub-selects. The list is the number of MATCHED leads, which is far
+      // smaller than the lead count, so the URL stays sane.
+      if (matchFilter === 'yes') s = matchIds.length ? s.in('id', matchIds) : s.eq('id', '\u0000none');
+      else if (matchFilter === 'no' && matchIds.length) s = s.not('id', 'in', '(' + matchIds.map((i) => '"' + i + '"').join(',') + ')');
 
       // Ties need a stable tiebreaker or paging repeats and skips rows.
       return s.order(sortKey, { ascending, nullsFirst: false }).order('id', { ascending: true });
@@ -238,7 +271,7 @@ export async function GET(request) {
       const want = new Set(tags.map((t) => t.toLowerCase()));
       const hit = (data || []).filter((r) => (r.tags || []).some((t) => want.has(String(t).toLowerCase())));
       return NextResponse.json({
-        ok: true, leads: hit.slice(offset, offset + limit), matched: hit.length,
+        ok: true, leads: await withMatches(hit.slice(offset, offset + limit)), matched: hit.length,
         sort: sortKey, dir: ascending ? 'asc' : 'desc', sortable: Object.keys(SORTABLE),
       });
     }
@@ -248,7 +281,7 @@ export async function GET(request) {
       return NextResponse.json({ ok: false, error: MISSING.has(error.code) ? migrationNote : error.message });
     }
     return NextResponse.json({
-      ok: true, leads: data || [], matched: count ?? 0,
+      ok: true, leads: await withMatches(data || []), matched: count ?? 0,
       sort: sortKey, dir: ascending ? 'asc' : 'desc', sortable: Object.keys(SORTABLE),
     });
   } catch (e) {

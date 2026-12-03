@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../lib/supabase';
 import { farmDb } from '../../../lib/farm/db';
+// Shared with the lead matcher: the same address must resolve to the same
+// parcel during an upload and on screen.
+import { resolveApnsByAddress, apnKey, chunked } from '../../../lib/farm/resolve-apn';
+import { matchedApns, LEAD_SOURCES } from '../../../lib/leadmatch';
 import { parseFarmCsv, summarize, classifyOwner } from '../../../lib/farm/import';
 
 // ===== Main Database =====
@@ -53,7 +57,6 @@ const zipFilter = ZIPS.map((z) => `postal_code.like.${z}*`).join(',');
 
 // Digits only — farm.properties stores APNs that way (its check constraint
 // enforces it) and so does mls_listings.apn_normalized.
-const apnKey = (v) => (v || '').toString().replace(/\D/g, '');
 
 const splitCsv = (v) => (v || '').trim().split(',').map((s) => s.trim()).filter(Boolean);
 // Strip the characters that are special inside PostgREST's .or() mini-syntax,
@@ -296,6 +299,14 @@ export async function GET(request) {
   const tagIn = url.searchParams.getAll('tag_in').filter(Boolean);
   const filterListIds = splitCsv(url.searchParams.get('filter_list_id'));
 
+  // "Parcels where I already know the owner": ?lead=realscout&lead=realgeeks
+  // narrows to parcels a lead has been matched to, and ?lead=none to the ones
+  // no lead points at. The match itself is made in lib/leadmatch.js and stored,
+  // so this is a lookup rather than a computation.
+  const leadFilter = url.searchParams.getAll('lead').filter(Boolean);
+  const wantNoLead = leadFilter.includes('none');
+  const leadSources = leadFilter.filter((v) => LEAD_SOURCES.includes(v));
+
   const warnings = [];
 
   // "Within any of these lists" resolves to a union of group_keys up front, so
@@ -313,6 +324,27 @@ export async function GET(request) {
           sort: sortKey, dir: ascending ? 'asc' : 'desc',
           sortable: Object.keys(SORTABLE), warnings,
         });
+      }
+    }
+  }
+
+  // The APNs a lead points at. Fetched once, before the query is built, and
+  // passed to the database as a list: lead_parcel_matches is a separate table
+  // and PostgREST has no sub-selects.
+  let leadApns = null;
+  if (leadSources.length || wantNoLead) {
+    const { apns, error } = await matchedApns(leadSources.length ? leadSources : undefined);
+    if (error) {
+      warnings.push(error.code === '42P01' || error.code === 'PGRST205'
+        ? 'Lead matching is not set up yet: run add_lead_parcel_matches.sql, then press Match on the RealScout or Real Geeks tab.'
+        : 'Lead filter ignored: ' + error.message);
+    } else {
+      leadApns = [...apns];
+      // Past a few thousand this becomes a URL no server will accept. Say so
+      // rather than truncating the list and returning the wrong parcels.
+      if (leadApns.length > 4000) {
+        warnings.push('Too many matched parcels to filter on (' + leadApns.length + '); the lead filter was ignored.');
+        leadApns = null;
       }
     }
   }
@@ -376,6 +408,17 @@ export async function GET(request) {
     if (subTypes.length) sel = sel.in('property_sub_type', subTypes);
     if (tagIn.length) sel = sel.in('tag', tagIn);
     if (listGroupKeys) sel = sel.in('group_key', listGroupKeys);
+
+    // The APN a lead was matched to is the resolved one, so a parcel whose MLS
+    // export carried no APN is still found here.
+    if (leadApns) {
+      const col = withMap ? 'resolved_apn' : 'apn_normalized';
+      if (wantNoLead) {
+        if (leadApns.length) sel = sel.not(col, 'in', '(' + leadApns.join(',') + ')');
+      } else {
+        sel = leadApns.length ? sel.in(col, leadApns) : sel.eq(col, '0');
+      }
+    }
 
     if (q) {
       const digits = q.replace(/\D/g, '');
@@ -599,12 +642,6 @@ export async function GET(request) {
 // the SanGIS address points (the county's own situs addresses) and then against
 // the MLS, both through the same normalizeAddressKey() that built their keys.
 
-const CHUNK = 200;
-const chunked = (arr, n = CHUNK) => {
-  const out = [];
-  for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
-  return out;
-};
 
 // farm.properties.area is a checked enum; these four ZIPs are the whole farm.
 const areaForZip = (zip) => {
@@ -631,44 +668,6 @@ const propertyType = (raw) => {
 // The MLS covers the rest. Both tables carry an address_key built by the same
 // lib/mls.js normalizeAddressKey() used on the incoming rows, which is the only
 // reason these join at all.
-async function resolveApnsByAddress(addressKeys) {
-  const found = new Map();
-  const sources = { sangis: 0, mls: 0 };
-  const keys = [...new Set(addressKeys.filter(Boolean))];
-  if (!keys.length) return { found, sources, note: null };
-
-  let note = null;
-  for (const part of chunked(keys)) {
-    const { data, error } = await supabaseAdmin
-      .from('sangis_address_points').select('address_key,apn').in('address_key', part);
-    if (error) {
-      // Not loaded yet (42P01) or not granted (42501): say so once, then fall
-      // through to the MLS rather than failing the whole import.
-      note = error.code === '42P01'
-        ? 'The SanGIS address points are not loaded yet, so addresses were matched against the MLS only.'
-        : 'SanGIS lookup unavailable (' + error.message + ') — matched against the MLS only.';
-      break;
-    }
-    for (const r of data || []) {
-      const apn = apnKey(r.apn);
-      if (apn && r.address_key && !found.has(r.address_key)) { found.set(r.address_key, apn); sources.sangis++; }
-    }
-  }
-
-  const stillMissing = keys.filter((k) => !found.has(k));
-  for (const part of chunked(stillMissing)) {
-    const { data, error } = await supabaseAdmin
-      .from('mls_listings').select('address_key,apn_normalized')
-      .in('address_key', part).not('apn_normalized', 'is', null);
-    if (error) break;
-    for (const r of data || []) {
-      const apn = apnKey(r.apn_normalized);
-      if (apn && r.address_key && !found.has(r.address_key)) { found.set(r.address_key, apn); sources.mls++; }
-    }
-  }
-  return { found, sources, note };
-}
-
 export async function POST(request) {
   const user = await requireAdmin(request);
   if (!user) return NextResponse.json({ ok: false, error: 'Not authorized' }, { status: 401 });

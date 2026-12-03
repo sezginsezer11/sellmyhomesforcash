@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../lib/supabase';
 import { geocodeAddress } from '../../../lib/sheets';
+import { matchesForLeads, matchedLeadIds } from '../../../lib/leadmatch';
 
 // Server-side proxy to the RealScout Agent API — the token lives only in
 // this process's env (REALSCOUT_API_TOKEN), never sent to the browser.
@@ -229,6 +230,15 @@ export async function GET(request) {
       const tags = url.searchParams.getAll('tag').filter(Boolean);
       const tagMode = url.searchParams.get('tag_mode') === 'all' ? 'all' : 'any';
       const escLike = (s) => s.replace(/[,()]/g, '');
+      // 'yes' / 'no': whether this contact has been matched to a parcel in the
+      // Main Database, by address or by email.
+      const matchFilter = ['yes', 'no'].includes(url.searchParams.get('match')) ? url.searchParams.get('match') : '';
+      let matchIds = [];
+      if (matchFilter) {
+        const { ids, error: mErr } = await matchedLeadIds('realscout');
+        if (mErr) return NextResponse.json({ ok: false, error: 'Run add_lead_parcel_matches.sql in the Supabase SQL editor first.' });
+        matchIds = [...ids];
+      }
 
       const buildQuery = () => {
         let q = supabaseAdmin.from('realscout_contacts').select('*');
@@ -243,6 +253,11 @@ export async function GET(request) {
         // JSON.stringify, not the bare array: supabase-js renders an array
         // argument as a Postgres array literal ({a,b}), which jsonb rejects.
         if (tags.length && tagMode === 'all') q = q.contains('tags', JSON.stringify(tags));
+        // Matched ids as a list, since lead_parcel_matches is a separate table
+        // and PostgREST has no sub-selects. It is the matched count, not the
+        // contact count, so the URL stays short.
+        if (matchFilter === 'yes') q = matchIds.length ? q.in('id', matchIds) : q.eq('id', '\u0000none');
+        else if (matchFilter === 'no' && matchIds.length) q = q.not('id', 'in', '(' + matchIds.map((i) => '"' + i + '"').join(',') + ')');
         // id as a tiebreak keeps paging stable — without it rows with equal
         // sort values can repeat or vanish across page boundaries.
         return q.order(sort, { ascending: false, nullsFirst: false }).order('id', { ascending: true });
@@ -263,7 +278,13 @@ export async function GET(request) {
 
       const { count } = await supabaseAdmin.from('realscout_contacts').select('*', { count: 'exact', head: true });
       const newest = contacts.reduce((acc, r) => (r.synced_at > acc ? r.synced_at : acc), '');
-      return NextResponse.json({ ok: true, contacts, total: count || 0, lastSyncedAt: newest || null });
+
+      // Which parcel each contact matches, for the Match column. Looked up
+      // only for the contacts actually being returned.
+      const byLead = await matchesForLeads('realscout', contacts.map((c) => c.id));
+      const withMatches = contacts.map((c) => ({ ...c, matches: byLead.get(c.id) || [] }));
+
+      return NextResponse.json({ ok: true, contacts: withMatches, total: count || 0, lastSyncedAt: newest || null });
     }
 
     return NextResponse.json({ ok: false, error: 'Unknown action.' }, { status: 400 });
