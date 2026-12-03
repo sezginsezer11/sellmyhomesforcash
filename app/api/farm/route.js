@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../lib/supabase';
 import { farmDb } from '../../../lib/farm/db';
+import { parseFarmCsv, summarize, classifyOwner } from '../../../lib/farm/import';
 
 // ===== Main Database =====
 // One row per parcel, keyed by APN and address. Two sources:
@@ -43,39 +44,217 @@ const zipFilter = ZIPS.map((z) => `postal_code.like.${z}*`).join(',');
 // enforces it) and so does mls_listings.apn_normalized.
 const apnKey = (v) => (v || '').toString().replace(/\D/g, '');
 
+const splitCsv = (v) => (v || '').trim().split(',').map((s) => s.trim()).filter(Boolean);
+// Strip the characters that are special inside PostgREST's .or() mini-syntax,
+// so a comma or paren typed into a search box can't break the filter apart or
+// smuggle an extra clause into it.
+const escLike = (s) => s.replace(/[,()]/g, '');
+
 const PARCEL_FIELDS = [
   'group_key', 'apn_normalized', 'flagged', 'address', 'postal_code',
   'community_name', 'subdivision', 'neighborhood', 'property_sub_type',
   'beds_total', 'baths_total', 'living_area', 'lot_size_sqft', 'year_built',
   'last_status', 'last_off_market_date', 'last_list_price', 'last_current_price',
   'last_close_price', 'last_close_date', 'total_listings',
-  'times_listed_without_selling', 'times_sold', 'lat', 'lng',
+  'times_listed_without_selling', 'times_sold', 'lat', 'lng', 'tag',
   'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual',
 ].join(',');
 
-// How the page's sort options map onto view columns. Anything not listed here
-// falls back to address, so an unknown value can't produce an unordered page.
-const ORDER = {
-  address: [['address', { ascending: true }]],
-  apn: [['apn_normalized', { ascending: true, nullsFirst: false }]],
-  newest: [['last_off_market_date', { ascending: false, nullsFirst: false }]],
-  sale: [['last_close_date', { ascending: false, nullsFirst: false }]],
-  sqft: [['living_area', { ascending: false, nullsFirst: false }]],
+// Which column each sortable header maps onto, and which way it should go when
+// first clicked: names and places read naturally A–Z, while sizes, prices and
+// dates are nearly always wanted largest or most recent first.
+//
+// Owner, mailing address and "in database" are deliberately absent. They come
+// from the farm schema, which is fetched per page after the parcels are chosen,
+// so ordering by them would sort only the hundred rows already on screen and
+// silently lie about the other 14,900.
+const SORTABLE = {
+  address:      { col: 'address',              asc: true  },
+  apn:          { col: 'apn_normalized',       asc: true  },
+  community:    { col: 'community_name',       asc: true  },
+  zip:          { col: 'postal_code',          asc: true  },
+  status:       { col: 'last_status',          asc: true  },
+  beds:         { col: 'beds_total',           asc: false },
+  baths:        { col: 'baths_total',          asc: false },
+  sqft:         { col: 'living_area',          asc: false },
+  lot:          { col: 'lot_size_sqft',        asc: false },
+  built:        { col: 'year_built',           asc: false },
+  sale_date:    { col: 'last_close_date',      asc: false },
+  sale_price:   { col: 'last_close_price',     asc: false },
+  off_market:   { col: 'last_off_market_date', asc: false },
+  times_listed: { col: 'total_listings',       asc: false },
 };
+
+// Read every parcel in the four ZIPs in pages, with a stable order. Without an
+// order by, PostgREST is free to return rows in a different order on each page
+// request, which repeats some rows and skips others — measured at 27 of 100 on
+// this very view. The order matters even here, where only distinct values are
+// wanted: a skipped page is a missing option in the filter list.
+async function readAllParcels(fields, cap = 25000) {
+  const pageSize = 1000;
+  const { count, error: countErr } = await supabaseAdmin
+    .from('mls_parcels').select('group_key', { count: 'exact', head: true }).or(zipFilter);
+  if (countErr) return { data: null, error: countErr };
+
+  const total = Math.min(count ?? 0, cap);
+  const starts = [];
+  for (let from = 0; from < total; from += pageSize) starts.push(from);
+
+  // Fetched together rather than one after another: sixteen sequential pages
+  // took 10.7 seconds against the live view, which is too long to sit in front
+  // of a filter bar.
+  const pages = await Promise.all(starts.map((from) => supabaseAdmin
+    .from('mls_parcels').select(fields).or(zipFilter)
+    .order('group_key', { ascending: true })
+    .range(from, from + pageSize - 1)));
+
+  const failed = pages.find((p) => p.error);
+  if (failed) return { data: null, error: failed.error };
+  return { data: pages.flatMap((p) => p.data || []), error: null };
+}
+
+// The pick-lists behind the filter bar, built from the parcels actually in the
+// farm rather than from the whole county — an option that matches nothing is
+// worse than no option at all.
+async function filterOptions() {
+  const { data, error } = await readAllParcels(
+    'community_name,subdivision,property_sub_type,elementary_school,middle_school,high_school,last_status,tag',
+  );
+  if (error) return { error };
+
+  const uniq = (key) => {
+    const seen = new Set();
+    for (const r of data || []) { const v = (r[key] || '').toString().trim(); if (v) seen.add(v); }
+    return Array.from(seen).sort((a, b) => a.localeCompare(b));
+  };
+  // Tags carry a count, as they do on the Off Market page: a tag on four
+  // parcels is worth picking, one on none is a typo.
+  const tagCounts = new Map();
+  let neverListed = 0;
+  for (const r of data || []) {
+    const t = (r.tag || '').toString().trim();
+    if (t) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+    if (!r.last_status) neverListed++;
+  }
+
+  // Lists are shared with the Off Market page — the same hand-built selections
+  // of parcels, keyed by group_key, so they filter this table too.
+  let lists = [];
+  try {
+    const { data: ls } = await supabaseAdmin.from('mls_lists').select('id,name').order('updated_at', { ascending: false });
+    const { data: items } = await supabaseAdmin.from('mls_list_items').select('list_id').limit(20000);
+    const counts = {};
+    for (const it of items || []) counts[it.list_id] = (counts[it.list_id] || 0) + 1;
+    lists = (ls || []).map((l) => ({ id: l.id, name: l.name, item_count: counts[l.id] || 0 }));
+  } catch { /* the lists tables are optional here; the rest of the bar still works */ }
+
+  return {
+    communities: uniq('community_name'),
+    subdivisions: uniq('subdivision'),
+    sub_types: uniq('property_sub_type'),
+    schools: {
+      elementary: uniq('elementary_school'),
+      middle: uniq('middle_school'),
+      high: uniq('high_school'),
+    },
+    statuses: uniq('last_status'),
+    never_listed: neverListed,
+    tags: Array.from(tagCounts.entries())
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag)),
+    lists,
+  };
+}
 
 export async function GET(request) {
   const user = await requireAdmin(request);
   if (!user) return NextResponse.json({ error: 'Not authorized' }, { status: 401 });
 
   const url = new URL(request.url);
+
+  // Past uploads, newest first. The per-file counts were written into notes as
+  // JSON at import time (farm.import_batches has no columns for them), so they
+  // are parsed back here rather than recomputed from the rows.
+  if (url.searchParams.get('uploads') === '1') {
+    const { data, error } = await farmDb().from('import_batches')
+      .select('id,source,file_name,row_count,notes,imported_at')
+      .order('imported_at', { ascending: false }).limit(100);
+    if (error) {
+      const fix = error.code === '42P01'
+        ? 'The farm schema is not installed. Run add_farm_schema.sql in the Supabase SQL editor.'
+        : error.message;
+      return NextResponse.json({ error: fix, code: error.code }, { status: 503 });
+    }
+    const uploads = (data || []).map((b) => {
+      let summary = null;
+      try { summary = b.notes ? JSON.parse(b.notes) : null; } catch { summary = null; }
+      return { ...b, notes: summary ? null : b.notes, summary };
+    });
+    return NextResponse.json({ uploads });
+  }
+
+  if (url.searchParams.get('options') === '1') {
+    const opts = await filterOptions();
+    if (opts.error) {
+      return NextResponse.json({ error: opts.error.message, code: opts.error.code }, { status: 500 });
+    }
+    return NextResponse.json(opts);
+  }
+
   const q = (url.searchParams.get('q') || '').trim();
   const source = url.searchParams.get('source') || 'all';   // all | farm | mls | owned
-  const status = url.searchParams.get('status') || 'all';
-  const sort = url.searchParams.get('sort') || 'address';
+  const sortKey = SORTABLE[url.searchParams.get('sort')] ? url.searchParams.get('sort') : 'address';
+  const dirParam = url.searchParams.get('dir');
+  const ascending = dirParam === 'asc' ? true : dirParam === 'desc' ? false : SORTABLE[sortKey].asc;
   const limit = Math.min(Number(url.searchParams.get('limit')) || 100, 500);
   const offset = Math.max(Number(url.searchParams.get('offset')) || 0, 0);
 
+  // ---- the filter bar, same vocabulary as the Off Market search ----
+  const address = (url.searchParams.get('address') || '').trim();
+  const community = (url.searchParams.get('community') || '').trim();
+  const mappedCommunities = splitCsv(url.searchParams.get('mapped_community'));
+  const elementarySchools = splitCsv(url.searchParams.get('elementary_school'));
+  const middleSchools = splitCsv(url.searchParams.get('middle_school'));
+  const highSchools = splitCsv(url.searchParams.get('high_school'));
+  // Zips are typed free-form, so accept commas or whitespace between them.
+  const zips = (url.searchParams.get('zip') || '').trim().split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+  const statuses = splitCsv(url.searchParams.get('status')).filter((s) => s !== 'all');
+  const offFrom = url.searchParams.get('off_from') || '';
+  const offTo = url.searchParams.get('off_to') || '';
+  const priceMin = url.searchParams.get('price_min') || '';
+  const priceMax = url.searchParams.get('price_max') || '';
+  const sqftMin = url.searchParams.get('sqft_min') || '';
+  const sqftMax = url.searchParams.get('sqft_max') || '';
+  const beds = url.searchParams.get('beds') || '';
+  const baths = url.searchParams.get('baths') || '';
+  const builtFrom = url.searchParams.get('built_from') || '';
+  const builtTo = url.searchParams.get('built_to') || '';
+  const subTypes = splitCsv(url.searchParams.get('sub_type'));
+  // Repeated ?tag_in= params rather than one comma-joined value: tags are typed
+  // by hand and some of them contain commas.
+  const tagIn = url.searchParams.getAll('tag_in').filter(Boolean);
+  const filterListIds = splitCsv(url.searchParams.get('filter_list_id'));
+
   const warnings = [];
+
+  // "Within any of these lists" resolves to a union of group_keys up front, so
+  // the parcel query can just .in() against them.
+  let listGroupKeys = null;
+  if (filterListIds.length) {
+    const { data: items, error } = await supabaseAdmin
+      .from('mls_list_items').select('group_key').in('list_id', filterListIds).limit(20000);
+    if (error) warnings.push('List filter ignored: ' + error.message);
+    else {
+      listGroupKeys = [...new Set((items || []).map((i) => i.group_key))];
+      if (listGroupKeys.length === 0) {
+        return NextResponse.json({
+          rows: [], matched: 0, totals: {}, zips: ZIPS,
+          sort: sortKey, dir: ascending ? 'asc' : 'desc',
+          sortable: Object.keys(SORTABLE), warnings,
+        });
+      }
+    }
+  }
 
   // ---- the parcel page, filtered and counted by the database ----
   const build = () => {
@@ -83,22 +262,68 @@ export async function GET(request) {
       .from('mls_parcels')
       .select(PARCEL_FIELDS, { count: 'exact' })
       .or(zipFilter);
-    if (status !== 'all') {
-      if (status === 'none') sel = sel.is('last_status', null);
-      else sel = sel.eq('last_status', status);
+
+    // A typed ZIP narrows within the farm rather than reaching outside it: this
+    // .or() is ANDed with the one above. Matched with like+* for the same
+    // reason — postal codes arrive carrying +4 suffixes.
+    if (zips.length) sel = sel.or(zips.map((z) => `postal_code.like.${escLike(z)}*`).join(','));
+
+    if (address) sel = sel.ilike('address', `%${escLike(address)}%`);
+    if (community) {
+      sel = sel.or([
+        `subdivision.ilike.%${escLike(community)}%`,
+        `neighborhood.ilike.%${escLike(community)}%`,
+        `community_name.ilike.%${escLike(community)}%`,
+      ].join(','));
     }
+    if (mappedCommunities.length) sel = sel.in('community_name', mappedCommunities);
+    if (elementarySchools.length) sel = sel.in('elementary_school', elementarySchools);
+    if (middleSchools.length) sel = sel.in('middle_school', middleSchools);
+    if (highSchools.length) sel = sel.in('high_school', highSchools);
+
+    // "Never listed" is a null status, not a value, so it can't go in the same
+    // .in() as the others; asked for together they have to be one or-group.
+    if (statuses.length) {
+      const wantsNone = statuses.includes('none');
+      const named = statuses.filter((s) => s !== 'none').map(escLike);
+      if (wantsNone && named.length) sel = sel.or(`last_status.is.null,last_status.in.(${named.join(',')})`);
+      else if (wantsNone) sel = sel.is('last_status', null);
+      else if (named.length) sel = sel.in('last_status', named);
+    }
+
+    if (offFrom) sel = sel.gte('last_off_market_date', offFrom);
+    if (offTo) sel = sel.lte('last_off_market_date', offTo);
+    // Price filters run against the last recorded SALE price — the price this
+    // table shows. A parcel that has never sold has none, so a price floor
+    // excludes it, which is the honest answer rather than a zero.
+    if (priceMin) sel = sel.gte('last_close_price', Number(priceMin));
+    if (priceMax) sel = sel.lte('last_close_price', Number(priceMax));
+    if (sqftMin) sel = sel.gte('living_area', Number(sqftMin));
+    if (sqftMax) sel = sel.lte('living_area', Number(sqftMax));
+    if (beds) sel = sel.gte('beds_total', Number(beds));
+    if (baths) sel = sel.gte('baths_total', Number(baths));
+    if (builtFrom) sel = sel.gte('year_built', Number(builtFrom));
+    if (builtTo) sel = sel.lte('year_built', Number(builtTo));
+    if (subTypes.length) sel = sel.in('property_sub_type', subTypes);
+    if (tagIn.length) sel = sel.in('tag', tagIn);
+    if (listGroupKeys) sel = sel.in('group_key', listGroupKeys);
+
     if (q) {
       const digits = q.replace(/\D/g, '');
       const terms = [
-        `address.ilike.*${q}*`,
-        `community_name.ilike.*${q}*`,
-        `subdivision.ilike.*${q}*`,
-        `postal_code.like.${q}*`,
+        `address.ilike.*${escLike(q)}*`,
+        `community_name.ilike.*${escLike(q)}*`,
+        `subdivision.ilike.*${escLike(q)}*`,
+        `postal_code.like.${escLike(q)}*`,
       ];
       if (digits.length >= 3) terms.push(`apn_normalized.like.*${digits}*`);
       sel = sel.or(terms.join(','));
     }
-    for (const [col, opts] of (ORDER[sort] || ORDER.address)) sel = sel.order(col, opts);
+    sel = sel.order(SORTABLE[sortKey].col, { ascending, nullsFirst: false });
+    // Ties need a stable tiebreaker or paging repeats and skips rows: sorting
+    // by beds puts thousands of 4-bed homes in an order the database is free to
+    // change between one page request and the next.
+    if (SORTABLE[sortKey].col !== 'group_key') sel = sel.order('group_key', { ascending: true });
     return sel;
   };
 
@@ -184,6 +409,7 @@ export async function GET(request) {
       total_listings: m.total_listings,
       times_listed_without_selling: m.times_listed_without_selling,
       times_sold: m.times_sold,
+      tag: m.tag || null,
       hoa_fee: m.hoa_fee,
       hoa_fee_frequency: m.hoa_fee_frequency,
       mello_roos_annual: m.mello_roos_annual,
@@ -221,6 +447,410 @@ export async function GET(request) {
     matched,
     totals,
     zips: ZIPS,
+    sort: sortKey,
+    dir: ascending ? 'asc' : 'desc',
+    sortable: Object.keys(SORTABLE),
     warnings,
   });
+}
+
+// =====================================================================
+// POST — load a title / county / skip-trace export into the farm schema
+// =====================================================================
+//
+// Nothing is thrown away. Every row of the file is written verbatim to
+// farm.import_rows as jsonb before anything is interpreted, so a mapping we
+// get wrong today can be re-read from the database tomorrow instead of asking
+// for the file again.
+//
+// The hard part is that these exports are keyed by STREET ADDRESS, while the
+// farm is keyed by APN (farm.properties.apn is the primary key, digits only).
+// So an address with no APN is not rejected — it is looked up, first against
+// the SanGIS address points (the county's own situs addresses) and then against
+// the MLS, both through the same normalizeAddressKey() that built their keys.
+
+const CHUNK = 200;
+const chunked = (arr, n = CHUNK) => {
+  const out = [];
+  for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
+  return out;
+};
+
+// farm.properties.area is a checked enum; these four ZIPs are the whole farm.
+const areaForZip = (zip) => {
+  const z = (zip || '').toString().slice(0, 5);
+  if (z === '92130') return 'carmel_valley';
+  if (z === '92014') return 'del_mar';
+  if (z === '92067' || z === '92091') return 'rancho_santa_fe';
+  return 'other';
+};
+
+// farm.properties.property_type is a checked enum too, and deliberately puts
+// condos and townhomes together as "attached" — they are mailed the same way.
+const propertyType = (raw) => {
+  const t = (raw || '').toString().toLowerCase();
+  if (!t) return null;
+  if (/\b(condo|townhouse|townhome|attached|duplex|triplex|apartment)\b/.test(t)) return 'attached';
+  if (/\b(single|sfr|detached|residential)\b/.test(t)) return 'single_family';
+  if (/\b(land|lot|vacant|acreage)\b/.test(t)) return 'land';
+  return 'other';
+};
+
+// Resolve street addresses to APNs. SanGIS first: it is the county's own
+// address-to-parcel file, so it answers for homes that have never been listed.
+// The MLS covers the rest. Both tables carry an address_key built by the same
+// lib/mls.js normalizeAddressKey() used on the incoming rows, which is the only
+// reason these join at all.
+async function resolveApnsByAddress(addressKeys) {
+  const found = new Map();
+  const sources = { sangis: 0, mls: 0 };
+  const keys = [...new Set(addressKeys.filter(Boolean))];
+  if (!keys.length) return { found, sources, note: null };
+
+  let note = null;
+  for (const part of chunked(keys)) {
+    const { data, error } = await supabaseAdmin
+      .from('sangis_address_points').select('address_key,apn').in('address_key', part);
+    if (error) {
+      // Not loaded yet (42P01) or not granted (42501): say so once, then fall
+      // through to the MLS rather than failing the whole import.
+      note = error.code === '42P01'
+        ? 'The SanGIS address points are not loaded yet, so addresses were matched against the MLS only.'
+        : 'SanGIS lookup unavailable (' + error.message + ') — matched against the MLS only.';
+      break;
+    }
+    for (const r of data || []) {
+      const apn = apnKey(r.apn);
+      if (apn && r.address_key && !found.has(r.address_key)) { found.set(r.address_key, apn); sources.sangis++; }
+    }
+  }
+
+  const stillMissing = keys.filter((k) => !found.has(k));
+  for (const part of chunked(stillMissing)) {
+    const { data, error } = await supabaseAdmin
+      .from('mls_listings').select('address_key,apn_normalized')
+      .in('address_key', part).not('apn_normalized', 'is', null);
+    if (error) break;
+    for (const r of data || []) {
+      const apn = apnKey(r.apn_normalized);
+      if (apn && r.address_key && !found.has(r.address_key)) { found.set(r.address_key, apn); sources.mls++; }
+    }
+  }
+  return { found, sources, note };
+}
+
+export async function POST(request) {
+  const user = await requireAdmin(request);
+  if (!user) return NextResponse.json({ ok: false, error: 'Not authorized' }, { status: 401 });
+
+  let body;
+  try { body = await request.json(); } catch { return NextResponse.json({ ok: false, error: 'Bad request body.' }, { status: 400 }); }
+
+  if (body.action !== 'upload_csv') {
+    return NextResponse.json({ ok: false, error: 'Unknown action.' }, { status: 400 });
+  }
+  const { status, payload } = await runUpload(body);
+  return NextResponse.json(payload, { status });
+}
+
+// The import itself, with the authorization peeled off, so the data path can be
+// exercised directly against a real file.
+async function runUpload(body) {
+  const fail = (error, status = 400, extra = {}) => ({ status, payload: { ok: false, error, ...extra } });
+
+  const csvText = (body.csv_text || '').toString();
+  const filename = (body.filename || 'upload.csv').toString().slice(0, 200);
+  const name = (body.name || '').toString().trim().slice(0, 200);
+  const source = ['title', 'county', 'mls', 'realgeeks', 'homesez', 'mojo', 'email', 'manual', 'other']
+    .includes(body.source) ? body.source : 'title';
+  if (!csvText.trim()) return fail('The file is empty.');
+  if (!name) return fail('Give the upload a name first.');
+
+  const parsed = parseFarmCsv(csvText);
+  const fileSummary = summarize(parsed);
+  if (!parsed.rows.length) {
+    return fail('No data rows were found in that file.', 400, { summary: fileSummary });
+  }
+
+  const db = farmDb();
+  const notes = [];
+
+  // ---- 1. the file itself, kept verbatim ----
+  const { data: batch, error: batchErr } = await db.from('import_batches')
+    .insert({ source, file_name: [name, filename].filter(Boolean).join(' — '), row_count: parsed.rows.length })
+    .select('id').single();
+  if (batchErr) {
+    const fix = batchErr.code === '42P01'
+      ? 'The farm schema is not installed. Run add_farm_schema.sql in the Supabase SQL editor.'
+      : batchErr.message;
+    return fail(fix, 503, { code: batchErr.code });
+  }
+  const batchId = batch.id;
+
+  for (const part of chunked(parsed.rows, 500)) {
+    const { error } = await db.from('import_rows').insert(
+      part.map((r) => ({ batch_id: batchId, row_number: r.row_number, data: r.raw })),
+    );
+    if (error) { notes.push('Some raw rows could not be stored: ' + error.message); break; }
+  }
+
+  // ---- 2. street address -> APN ----
+  const usable = parsed.rows.filter((r) => !r.reject);
+  const lookupKeys = usable.filter((r) => r.needs_apn_lookup).map((r) => r.address_key);
+  const { found: apnByAddress, sources: apnSources, note: lookupNote } = await resolveApnsByAddress(lookupKeys);
+  if (lookupNote) notes.push(lookupNote);
+
+  for (const r of usable) {
+    if (!r.apn && r.address_key) r.apn = apnByAddress.get(r.address_key) || null;
+  }
+  const placed = usable.filter((r) => r.apn);
+  const unplaced = usable.filter((r) => !r.apn);
+
+  // ---- 3. properties: merge, never blank out what is already known ----
+  const apns = [...new Set(placed.map((r) => r.apn))];
+  const existing = new Map();
+  for (const part of chunked(apns)) {
+    const { data, error } = await db.from('properties').select('*').in('apn', part);
+    if (error) { notes.push('Could not read existing properties: ' + error.message); break; }
+    for (const p of data || []) existing.set(p.apn, p);
+  }
+
+  // Last row for an APN wins within one file, which is what a de-duplicated
+  // export means by listing the same parcel twice.
+  const byApn = new Map();
+  for (const r of placed) byApn.set(r.apn, r);
+
+  const toWrite = [];
+  for (const [apn, r] of byApn) {
+    const prev = existing.get(apn) || null;
+    const keep = (next, old) => (next == null || next === '' ? (old ?? null) : next);
+    toWrite.push({
+      apn,
+      address_line: keep(r.address_line, prev?.address_line) || r.address_line || prev?.address_line,
+      unit: keep(r.unit, prev?.unit),
+      city: keep(r.city, prev?.city),
+      state: r.state || prev?.state || 'CA',
+      zip: keep(r.zip, prev?.zip),
+      area: areaForZip(r.zip || prev?.zip) || prev?.area || 'other',
+      community: keep(r.community, prev?.community),
+      property_type: keep(propertyType(r.raw?.['Property Type'] || r.raw?.['Land Use'] || r.community), prev?.property_type),
+      beds: keep(r.beds, prev?.beds),
+      baths: keep(r.baths, prev?.baths),
+      living_sqft: keep(r.living_sqft, prev?.living_sqft),
+      lot_sqft: keep(r.lot_sqft, prev?.lot_sqft),
+      year_built: keep(r.year_built, prev?.year_built),
+      last_sale_date: keep(r.last_sale_date, prev?.last_sale_date),
+      last_sale_price: keep(r.last_sale_price, prev?.last_sale_price),
+    });
+  }
+  // A property with no street address can't be written: address_line is NOT NULL.
+  const writable = toWrite.filter((p) => p.address_line);
+
+  let propertyError = null;
+  for (const part of chunked(writable, 500)) {
+    const { error } = await db.from('properties').upsert(part, { onConflict: 'apn' });
+    if (error) { propertyError = error.message; break; }
+  }
+  if (propertyError) {
+    notes.push('Properties could not be written: ' + propertyError);
+    await db.from('import_batches').update({ notes: JSON.stringify({ ...fileSummary, error: propertyError }) }).eq('id', batchId);
+    return fail('Properties could not be written: ' + propertyError, 500, { summary: fileSummary });
+  }
+  const insertedProperties = writable.filter((p) => !existing.has(p.apn)).length;
+  const updatedProperties = writable.length - insertedProperties;
+
+  // ---- 4. owners, and the people-shaped detail the schema keeps apart ----
+  const writtenApns = new Set(writable.map((p) => p.apn));
+  const ownerRows = placed.filter((r) => r.owner_name && writtenApns.has(r.apn));
+
+  // Who is already on file for these parcels, so a second import of the same
+  // list updates the owner instead of adding them again.
+  const ownersByApn = new Map();
+  const ownerRecord = new Map();   // owner_id -> what is on file now
+  if (ownerRows.length) {
+    const linkApns = [...new Set(ownerRows.map((r) => r.apn))];
+    const links = [];
+    for (const part of chunked(linkApns)) {
+      const { data } = await db.from('property_owners').select('apn,owner_id').in('apn', part);
+      links.push(...(data || []));
+    }
+    const ownerIds = [...new Set(links.map((l) => l.owner_id))];
+    const nameById = new Map();
+    for (const part of chunked(ownerIds)) {
+      const { data } = await db.from('owners')
+        .select('id,owner_name,mailing_address_line,mailing_city,mailing_state,mailing_zip').in('id', part);
+      for (const o of data || []) {
+        nameById.set(o.id, (o.owner_name || '').toUpperCase());
+        ownerRecord.set(o.id, o);
+      }
+    }
+    for (const l of links) {
+      const list = ownersByApn.get(l.apn) || [];
+      list.push({ id: l.owner_id, name: nameById.get(l.owner_id) || '' });
+      ownersByApn.set(l.apn, list);
+    }
+  }
+
+  const newOwners = [];
+  const newLinks = [];
+  const contacts = [];
+  let ownersMatched = 0;
+  // One file routinely names the same owner on several rows — a parcel listed
+  // once per phone number, or a condo's two addresses. Without this, the same
+  // person is inserted once per row and the home ends up with four identical
+  // owners. Keyed by APN + name, so a genuinely different owner still lands.
+  const seenInFile = new Map();
+  const seenContacts = new Set();
+  const ownerUpdates = [];
+  for (const r of ownerRows) {
+    const cls = classifyOwner(r.owner_name);
+    const fileKey = r.apn + '|' + r.owner_name.toUpperCase();
+    const known = (ownersByApn.get(r.apn) || []).find((o) => o.name === r.owner_name.toUpperCase());
+    const alreadyInFile = seenInFile.get(fileKey) || null;
+    // The id is generated here rather than read back, so the contact rows can
+    // name their owner without a round trip per owner.
+    const ownerId = known ? known.id : alreadyInFile || crypto.randomUUID();
+    // Where the mailing address is one we already know, keep the property's own
+    // spelling of it, for the same reason as on insert.
+    const mailingLine = r.mailing_address_line
+      ? (r.owner_lives_elsewhere ? r.mailing_address_line : [r.address_line, r.unit].filter(Boolean).join(' '))
+      : null;
+
+    if (known) {
+      ownersMatched++;
+      // A newer file is newer data: refresh where to write to them, but only
+      // when it actually changed, so a re-upload isn't thousands of no-op writes.
+      const prev = ownerRecord.get(known.id);
+      if (mailingLine && prev && (prev.mailing_address_line !== mailingLine
+        || prev.mailing_city !== (r.mailing_city || null)
+        || prev.mailing_zip !== (r.mailing_zip || null))) {
+        ownerUpdates.push({
+          id: known.id,
+          mailing_address_line: mailingLine,
+          mailing_city: r.mailing_city || null,
+          mailing_state: r.mailing_state || null,
+          mailing_zip: r.mailing_zip || null,
+        });
+        ownerRecord.set(known.id, { ...prev, mailing_address_line: mailingLine, mailing_city: r.mailing_city || null, mailing_zip: r.mailing_zip || null });
+      }
+    }
+    else if (alreadyInFile) { /* same person, later row: only their contacts are new */ }
+    else {
+      seenInFile.set(fileKey, ownerId);
+      newOwners.push({
+        id: ownerId,
+        owner_name: r.owner_name,
+        first_name: r.raw?.['First Name'] || null,
+        last_name: r.raw?.['Last Name'] || null,
+        is_trust: cls.is_trust,
+        is_entity: cls.is_entity || !!r.company_name,
+        // Same address written two ways ("Ter" vs "Terrace") would make
+        // farm.v_mail_recipients report a false "lives elsewhere", because that
+        // view compares the raw strings. When the normalizer says the two are
+        // one address, the property's own spelling is stored.
+        mailing_address_line: mailingLine,
+        mailing_city: r.mailing_city,
+        mailing_state: r.mailing_state,
+        mailing_zip: r.mailing_zip,
+        source,
+        batch_id: batchId,
+      });
+      newLinks.push({ apn: r.apn, owner_id: ownerId, is_current: true });
+    }
+    // The same number can appear on several rows for one owner; it is one way
+    // to reach them, not several.
+    const addContact = (row) => {
+      const k = row.owner_id + '|' + row.kind + '|' + row.value;
+      if (seenContacts.has(k)) return;
+      seenContacts.add(k);
+      contacts.push(row);
+    };
+    for (const p of r.phones) {
+      addContact({ owner_id: ownerId, apn: r.apn, kind: 'phone', value: p.value, label: p.type, dnc: p.dnc, rank: p.rank, source, batch_id: batchId });
+    }
+    for (const e of r.emails) {
+      addContact({ owner_id: ownerId, apn: r.apn, kind: 'email', value: e.value, label: null, dnc: false, rank: e.rank, source, batch_id: batchId });
+    }
+  }
+
+  let ownersUpdated = 0;
+  for (const u of ownerUpdates) {
+    const { id, ...fields } = u;
+    const { error } = await db.from('owners').update(fields).eq('id', id);
+    if (error) { notes.push('Some owner mailing addresses could not be updated: ' + error.message); break; }
+    ownersUpdated++;
+  }
+
+  let ownersAdded = 0;
+  for (const part of chunked(newOwners, 500)) {
+    const { error } = await db.from('owners').insert(part);
+    if (error) { notes.push('Some owners could not be written: ' + error.message); break; }
+    ownersAdded += part.length;
+    const ids = new Set(part.map((o) => o.id));
+    const { error: linkErr } = await db.from('property_owners')
+      .upsert(newLinks.filter((l) => ids.has(l.owner_id)), { onConflict: 'apn,owner_id' });
+    if (linkErr) notes.push('Some owner links could not be written: ' + linkErr.message);
+  }
+
+  // The litigator flag and company name live on owners, added by
+  // add_farm_owner_contacts.sql. Written separately so an import still
+  // succeeds before that migration has been run.
+  const flagged = ownerRows.filter((r) => r.litigator || r.company_name);
+  if (flagged.length && ownersAdded) {
+    const byName = new Map(newOwners.map((o) => [o.owner_name, o.id]));
+    for (const part of chunked(flagged, 200)) {
+      for (const r of part) {
+        const id = byName.get(r.owner_name);
+        if (!id) continue;
+        const { error } = await db.from('owners')
+          .update({ litigator: !!r.litigator, company_name: r.company_name || null }).eq('id', id);
+        if (error) {
+          notes.push(error.code === '42703'
+            ? 'Litigator flags were not stored: run add_farm_owner_contacts.sql in the Supabase SQL editor.'
+            : 'Litigator flags were not stored: ' + error.message);
+          break;
+        }
+      }
+      break;   // one failure is enough to know the column isn't there
+    }
+  }
+
+  let contactsAdded = 0;
+  let contactsNote = null;
+  for (const part of chunked(contacts, 500)) {
+    const { error } = await db.from('owner_contacts')
+      .upsert(part, { onConflict: 'owner_id,kind,value', ignoreDuplicates: true });
+    if (error) {
+      contactsNote = error.code === '42P01' || error.code === 'PGRST205'
+        ? `${contacts.length} phone numbers and email addresses are stored in the raw import only. Run add_farm_owner_contacts.sql in the Supabase SQL editor, then upload this file again to file them against each owner.`
+        : 'Phone numbers and emails could not be written: ' + error.message;
+      break;
+    }
+    contactsAdded += part.length;
+  }
+  if (contactsNote) notes.push(contactsNote);
+
+  const summary = {
+    ...fileSummary,
+    batch_id: batchId,
+    properties_inserted: insertedProperties,
+    properties_updated: updatedProperties,
+    apn_from_address: apnSources.sangis + apnSources.mls,
+    apn_from_sangis: apnSources.sangis,
+    apn_from_mls: apnSources.mls,
+    unplaced: unplaced.length,
+    owners_added: ownersAdded,
+    owners_matched: ownersMatched,
+    owners_updated: ownersUpdated,
+    contacts_added: contactsAdded,
+    notes,
+  };
+
+  // The whole summary rides along in notes: import_batches has no columns for
+  // it, and a count nobody can look up later is a count nobody trusts.
+  await db.from('import_batches')
+    .update({ row_count: parsed.rows.length, notes: JSON.stringify(summary) })
+    .eq('id', batchId);
+
+  return { status: 200, payload: { ok: true, summary } };
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { supabaseBrowser } from '../../../lib/supabase-browser';
 
 // The Main Database: one row per parcel, keyed by APN. It merges the homeowner
@@ -32,17 +32,157 @@ const SOURCES = [
   ['owned', 'Has owner on file'],
 ];
 
-const SORTS = [
-  ['address', 'Address A–Z'],
-  ['apn', 'APN'],
-  ['newest', 'Most recent off-market'],
-  ['sale', 'Most recent sale'],
-  ['sqft', 'Largest first'],
+// [sort key, heading, extra class]. A null key means the column can't be sorted
+// server-side — owner, mailing address and "in database" come from the farm
+// schema, fetched for the rows already chosen, so sorting by them would reorder
+// this page alone and misrepresent the other 14,900 parcels.
+const COLUMNS = [
+  ['address', 'Address', 'f-addr'],
+  ['apn', 'APN', null],
+  [null, 'Owner', null],
+  [null, 'Mailing address', null],
+  ['community', 'Community', null],
+  ['zip', 'ZIP', null],
+  ['beds', 'Beds', 'f-r'],
+  ['baths', 'Baths', 'f-r'],
+  ['sqft', 'Sq ft', 'f-r'],
+  ['built', 'Built', 'f-r'],
+  ['sale_date', 'Last sale', null],
+  ['sale_price', 'Sale price', 'f-r'],
+  ['status', 'MLS status', null],
+  ['off_market', 'Off market', null],
+  ['times_listed', 'Times listed', 'f-r'],
+  [null, 'In database', null],
 ];
+
+// Everything the filter bar can hold, in one place: the Search button copies
+// this shape across to what's actually being queried, and Reset puts it back.
+const EMPTY = {
+  q: '', address: '', community: '', mapped: [], elementary: [], middle: [], high: [],
+  zip: '', statuses: [], offFrom: '', offTo: '', priceMin: '', priceMax: '',
+  sqftMin: '', sqftMax: '', beds: '', baths: '', builtFrom: '', builtTo: '',
+  subTypes: [], lists: [], tags: [], source: 'all',
+};
+
+// Typed date entry, three boxes, as on the Off Market search. A date picker
+// is slower than typing when the date is already known.
+function TypedDateInput({ value, onChange, title }) {
+  const [yy, mm, dd] = value ? value.split('-') : ['', '', ''];
+  const [m, setM] = useState(mm || '');
+  const [d, setD] = useState(dd || '');
+  const [y, setY] = useState(yy || '');
+  const dRef = useRef(null);
+  const yRef = useRef(null);
+
+  useEffect(() => {
+    const [ny, nm, nd] = value ? value.split('-') : ['', '', ''];
+    setM(nm || ''); setD(nd || ''); setY(ny || '');
+  }, [value]);
+
+  const commit = (nm, nd, ny) => {
+    if (nm && nd && ny && ny.length === 4) onChange(`${ny}-${nm.padStart(2, '0')}-${nd.padStart(2, '0')}`);
+    else if (!nm && !nd && !ny) onChange('');
+  };
+
+  return (
+    <span className="f-typeddate" title={title}>
+      <input className="f-datemm" placeholder="MM" inputMode="numeric" maxLength={2} value={m}
+        onChange={(e) => { const v = e.target.value.replace(/\D/g, '').slice(0, 2); setM(v); if (v.length === 2) dRef.current?.focus(); }}
+        onBlur={() => commit(m, d, y)} />
+      <span>/</span>
+      <input ref={dRef} className="f-datedd" placeholder="DD" inputMode="numeric" maxLength={2} value={d}
+        onChange={(e) => { const v = e.target.value.replace(/\D/g, '').slice(0, 2); setD(v); if (v.length === 2) yRef.current?.focus(); }}
+        onBlur={() => commit(m, d, y)} />
+      <span>/</span>
+      <input ref={yRef} className="f-dateyy" placeholder="YYYY" inputMode="numeric" maxLength={4} value={y}
+        onChange={(e) => { const v = e.target.value.replace(/\D/g, '').slice(0, 4); setY(v); }}
+        onBlur={() => commit(m, d, y)} />
+    </span>
+  );
+}
+
+// Checkbox list in a popover — several communities, schools or statuses at
+// once, which a <select> can't do without becoming a multi-line box.
+function MultiSelect({ placeholder, options, selected, onChange }) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState('');
+  const ref = useRef(null);
+  const searchRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setSearch('');
+    const t = setTimeout(() => searchRef.current?.focus(), 0);
+    const onDoc = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    document.addEventListener('mousedown', onDoc);
+    return () => { document.removeEventListener('mousedown', onDoc); clearTimeout(t); };
+  }, [open]);
+
+  const toggle = (val) => {
+    const next = new Set(selected);
+    if (next.has(val)) next.delete(val); else next.add(val);
+    onChange(Array.from(next));
+  };
+
+  const bareLabel = placeholder.replace(/^Any /, '').replace(/^All /, '');
+  const label = selected.length === 0 ? placeholder
+    : selected.length === 1 ? (options.find((o) => o.value === selected[0])?.label || selected[0])
+    : `${bareLabel} (${selected.length})`;
+
+  const filteredOptions = search.trim()
+    ? options.filter((o) => o.label.toLowerCase().includes(search.trim().toLowerCase()))
+    : options;
+
+  return (
+    <div className="f-multiselect" ref={ref}>
+      <button type="button" className={'f-multiselectbtn' + (selected.length ? ' on' : '')} onClick={() => setOpen((o) => !o)}>
+        {label}<span className="f-multiselectcaret">▾</span>
+      </button>
+      {open && (
+        <div className="f-multiselectpanel">
+          {options.length === 0 && <div className="f-multiselectempty">No options.</div>}
+          {options.length > 5 && (
+            <input ref={searchRef} type="text" className="f-multiselectsearch" placeholder="Type to search…"
+              value={search} onChange={(e) => setSearch(e.target.value)} onClick={(e) => e.stopPropagation()} />
+          )}
+          {selected.length > 0 && <button type="button" className="f-multiselectclear" onClick={() => onChange([])}>Clear</button>}
+          {filteredOptions.length === 0 && options.length > 0 && <div className="f-multiselectempty">No matches.</div>}
+          {filteredOptions.map((o) => (
+            <label key={o.value} className="f-multiselectopt">
+              <input type="checkbox" checked={selected.includes(o.value)} onChange={() => toggle(o.value)} />
+              {o.label}
+            </label>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Th({ sortKey, label, cls, sort, dir, onSort }) {
+  const className = [cls, sortKey ? 'f-sortable' : null].filter(Boolean).join(' ') || undefined;
+  if (!sortKey) {
+    return (
+      <th className={className} title="Sorting this column would only reorder the parcels already on screen">
+        {label}
+      </th>
+    );
+  }
+  const on = sort === sortKey;
+  return (
+    <th className={className} aria-sort={on ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+      <button type="button" className={'f-sortbtn' + (on ? ' on' : '')} onClick={() => onSort(sortKey)}>
+        {label}
+        <span className="f-arrow" aria-hidden="true">{on ? (dir === 'asc' ? '▲' : '▼') : '↕'}</span>
+      </button>
+    </th>
+  );
+}
 
 export default function FarmPage() {
   const [session, setSession] = useState(null);
   const [checking, setChecking] = useState(true);
+  const [tab, setTab] = useState('search');
 
   useEffect(() => {
     let done = false;
@@ -70,9 +210,18 @@ export default function FarmPage() {
           <a className="f-link" href="/admin/market-data">Off Market</a>
           <a className="f-link" href="/admin/realscout">RealScout</a>
           <span className="f-me">{session.user.email}</span>
+          <button className="f-uploadbtn" onClick={() => setTab('upload')}>⬆ Upload CSV</button>
         </div>
       </div>
-      <Table token={session.access_token} />
+
+      <div className="f-tabs">
+        <button className={'f-tab' + (tab === 'search' ? ' on' : '')} onClick={() => setTab('search')}>Search</button>
+        <button className={'f-tab' + (tab === 'upload' ? ' on' : '')} onClick={() => setTab('upload')}>Upload</button>
+      </div>
+
+      {tab === 'upload'
+        ? <UploadTab token={session.access_token} />
+        : <Table token={session.access_token} />}
       <style>{css}</style>
     </div>
   );
@@ -87,20 +236,60 @@ function Table({ token }) {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
 
-  const [q, setQ] = useState('');
-  const [query, setQuery] = useState('');       // the term actually sent
-  const [source, setSource] = useState('all');
-  const [status, setStatus] = useState('all');
+  // What's typed into the bar, and what's actually being queried. They part
+  // company until Search is pressed, so half-finished filters don't fire a
+  // query on every keystroke the way the old single search box did.
+  const [draft, setDraft] = useState(EMPTY);
+  const [applied, setApplied] = useState(EMPTY);
   const [sort, setSort] = useState('address');
+  const [dir, setDir] = useState('asc');
   const [page, setPage] = useState(0);
+
+  const [opts, setOpts] = useState({
+    communities: [], sub_types: [], statuses: [], tags: [], lists: [],
+    schools: { elementary: [], middle: [], high: [] }, never_listed: 0,
+  });
+
+  const set = (key) => (v) => setDraft((d) => ({ ...d, [key]: v }));
+
+  // The pick-lists come from the parcels themselves, so they only ever offer
+  // values that match something. Loaded once per visit.
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await fetch('/api/farm?options=1', { headers: { Authorization: 'Bearer ' + token } });
+        const j = await res.json();
+        if (res.ok) setOpts((o) => ({ ...o, ...j }));
+      } catch { /* the bar still works with empty pick-lists */ }
+    })();
+  }, [token]);
 
   const load = useCallback(async () => {
     setLoading(true); setErr('');
     try {
+      const a = applied;
       const p = new URLSearchParams({
-        q: query, source, status, sort,
+        q: a.q, address: a.address, community: a.community, zip: a.zip,
+        mapped_community: a.mapped.join(','),
+        elementary_school: a.elementary.join(','),
+        middle_school: a.middle.join(','),
+        high_school: a.high.join(','),
+        status: a.statuses.join(','),
+        off_from: a.offFrom, off_to: a.offTo,
+        price_min: a.priceMin, price_max: a.priceMax,
+        sqft_min: a.sqftMin, sqft_max: a.sqftMax,
+        beds: a.beds, baths: a.baths,
+        built_from: a.builtFrom, built_to: a.builtTo,
+        sub_type: a.subTypes.join(','),
+        filter_list_id: a.lists.join(','),
+        source: a.source, sort,
         limit: String(PAGE), offset: String(page * PAGE),
       });
+      // Repeated params, not comma-joined — a hand-typed tag may contain a comma.
+      for (const t of a.tags) p.append('tag_in', t);
+      // dir is null right after switching column: leave it off so the server
+      // applies that column's own default rather than receiving "null".
+      if (dir) p.set('dir', dir);
       const res = await fetch('/api/farm?' + p.toString(), {
         headers: { Authorization: 'Bearer ' + token },
       });
@@ -110,6 +299,8 @@ function Table({ token }) {
       setMatched(json.matched || 0);
       setTotals(json.totals || null);
       setZips(json.zips || null);
+      if (json.sort) setSort(json.sort);
+      if (json.dir) setDir(json.dir);
       setWarnings(json.warnings || []);
     } catch (e) {
       setErr(e.message);
@@ -117,16 +308,54 @@ function Table({ token }) {
     } finally {
       setLoading(false);
     }
-  }, [token, query, source, status, sort, page]);
+  }, [token, applied, sort, dir, page]);
 
   useEffect(() => { load(); }, [load]);
 
-  // Any change to what's being asked for starts again at the first page.
-  const change = (fn) => (v) => { fn(v); setPage(0); };
+  const setSorting = (key) => {
+    if (key === sort) setDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    else { setSort(key); setDir(null); }   // null = let the server pick the sensible default
+    setPage(0);
+  };
 
-  const submit = (e) => { e.preventDefault(); setQuery(q.trim()); setPage(0); };
+  const submit = (e) => { if (e) e.preventDefault(); setApplied(draft); setPage(0); };
+  const reset = () => { setDraft(EMPTY); setApplied(EMPTY); setPage(0); };
+
+  // Only the statuses the data actually holds. "Never listed" is a null rather
+  // than a value, so it can't be read off the rows as one — and today every
+  // parcel here came from a listing, so it is offered only once there is
+  // something behind it (once SanGIS parcels that were never listed land).
+  const statusOptions = [
+    ...opts.statuses.map((s) => ({ value: s, label: STATUS_LABEL[s] || s })),
+    ...(opts.never_listed > 0
+      ? [{ value: 'none', label: `Never listed (${fmtNum(opts.never_listed)})` }]
+      : []),
+  ];
+
+  const activeCount = Object.keys(EMPTY).filter((k) => {
+    const v = applied[k];
+    if (k === 'source') return v !== 'all';
+    return Array.isArray(v) ? v.length > 0 : !!v;
+  }).length;
 
   const lastPage = Math.max(Math.ceil(matched / PAGE) - 1, 0);
+
+  const exportCSV = () => {
+    const cols = ['apn', 'address', 'city', 'zip', 'community', 'property_type', 'owner_names',
+      'mail_address_line', 'mail_city', 'mail_state', 'mail_zip', 'owner_lives_elsewhere',
+      'beds', 'baths', 'living_sqft', 'lot_sqft', 'year_built', 'last_sale_date', 'last_sale_price',
+      'last_status', 'last_off_market_date', 'last_list_price', 'total_listings', 'times_sold',
+      'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual', 'lat', 'lng', 'source'];
+    const esc = (v) => '"' + (v == null ? '' : String(v).replace(/"/g, '""')) + '"';
+    const body = [cols.join(',')].concat(rows.map((r) => cols.map((c) => esc(r[c])).join(',')));
+    const blob = new Blob([body.join('\n')], { type: 'text/csv' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'main-database-page-' + (page + 1) + '-' + new Date().toISOString().slice(0, 10) + '.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   return (
     <>
@@ -144,26 +373,88 @@ function Table({ token }) {
       {warnings.map((w, i) => <p className="f-warn" key={i}>{w}</p>)}
 
       <form className="f-filters" onSubmit={submit}>
-        <input
-          className="f-search"
-          placeholder="Search address, APN, owner, community, ZIP…"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-        />
-        <select value={source} onChange={(e) => change(setSource)(e.target.value)}>
+        <input className="f-search" placeholder="Address or APN…" value={draft.q}
+          onChange={(e) => set('q')(e.target.value)} />
+        <input placeholder="Community (MLS text search)…" value={draft.community}
+          onChange={(e) => set('community')(e.target.value)} />
+        <MultiSelect placeholder="Any mapped community"
+          options={opts.communities.map((c) => ({ value: c, label: c }))}
+          selected={draft.mapped} onChange={set('mapped')} />
+        <MultiSelect placeholder="Any elementary school"
+          options={opts.schools.elementary.map((s) => ({ value: s, label: s }))}
+          selected={draft.elementary} onChange={set('elementary')} />
+        <MultiSelect placeholder="Any middle school"
+          options={opts.schools.middle.map((s) => ({ value: s, label: s }))}
+          selected={draft.middle} onChange={set('middle')} />
+        <MultiSelect placeholder="Any high school"
+          options={opts.schools.high.map((s) => ({ value: s, label: s }))}
+          selected={draft.high} onChange={set('high')} />
+        <input className="f-zipinput" placeholder="Zip(s)…"
+          title="One or more zip codes, separated by commas or spaces"
+          value={draft.zip} onChange={(e) => set('zip')(e.target.value)} />
+
+        <MultiSelect placeholder="All statuses" options={statusOptions}
+          selected={draft.statuses} onChange={set('statuses')} />
+        <div className="f-datefield">
+          <span className="f-datelabel">Off-market date</span>
+          <div className="f-daterange">
+            <TypedDateInput value={draft.offFrom} onChange={set('offFrom')} title="Off-market from" />
+            <span>to</span>
+            <TypedDateInput value={draft.offTo} onChange={set('offTo')} title="Off-market to" />
+            {(draft.offFrom || draft.offTo) && (
+              <button type="button" className="f-dateclear" title="Clear dates"
+                onClick={() => setDraft((d) => ({ ...d, offFrom: '', offTo: '' }))}>✕</button>
+            )}
+          </div>
+        </div>
+        <input type="number" placeholder="Min sale price" title="Last recorded sale price"
+          value={draft.priceMin} onChange={(e) => set('priceMin')(e.target.value)} />
+        <input type="number" placeholder="Max sale price" title="Last recorded sale price"
+          value={draft.priceMax} onChange={(e) => set('priceMax')(e.target.value)} />
+        <input type="number" placeholder="Min sqft" value={draft.sqftMin}
+          onChange={(e) => set('sqftMin')(e.target.value)} />
+        <input type="number" placeholder="Max sqft" value={draft.sqftMax}
+          onChange={(e) => set('sqftMax')(e.target.value)} />
+
+        <input type="number" placeholder="Beds (min)" value={draft.beds}
+          onChange={(e) => set('beds')(e.target.value)} />
+        <input type="number" placeholder="Baths (min)" value={draft.baths}
+          onChange={(e) => set('baths')(e.target.value)} />
+        <input type="number" placeholder="Built from" value={draft.builtFrom}
+          onChange={(e) => set('builtFrom')(e.target.value)} />
+        <input type="number" placeholder="Built to" value={draft.builtTo}
+          onChange={(e) => set('builtTo')(e.target.value)} />
+        <MultiSelect placeholder="Any property type"
+          options={opts.sub_types.map((t) => ({ value: t, label: t }))}
+          selected={draft.subTypes} onChange={set('subTypes')} />
+        <MultiSelect placeholder="Any list"
+          options={opts.lists.map((l) => ({ value: l.id, label: `${l.name} (${l.item_count})` }))}
+          selected={draft.lists} onChange={set('lists')} />
+        <MultiSelect placeholder="Any tag"
+          options={opts.tags.map((t) => ({ value: t.tag, label: `${t.tag} (${t.count})` }))}
+          selected={draft.tags} onChange={set('tags')} />
+        <select value={draft.source} onChange={(e) => set('source')(e.target.value)}>
           {SOURCES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
-        <select value={status} onChange={(e) => change(setStatus)(e.target.value)}>
-          <option value="all">Any MLS status</option>
-          {Object.entries(STATUS_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-        </select>
-        <select value={sort} onChange={(e) => change(setSort)(e.target.value)}>
-          {SORTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-        </select>
+
         <button className="f-searchbtn" type="submit" disabled={loading}>
-          {loading ? 'Loading…' : 'Search'}
+          {loading ? 'Searching…' : 'Search'}
         </button>
+        <button className="f-resetbtn" type="button" onClick={reset} disabled={loading}>Reset</button>
+        {rows.length > 0 && (
+          <button className="f-exportbtn" type="button" onClick={exportCSV}>Export page CSV</button>
+        )}
       </form>
+
+      <div className="f-resultbar">
+        <span>{fmtNum(matched)} parcel{matched === 1 ? '' : 's'} match</span>
+        {activeCount > 0 && (
+          <span className="f-filterchip">
+            {activeCount} filter{activeCount === 1 ? '' : 's'} on
+            <button type="button" onClick={reset} title="Clear all filters">✕</button>
+          </span>
+        )}
+      </div>
 
       {err && <p className="f-err">{err}</p>}
 
@@ -177,22 +468,10 @@ function Table({ token }) {
             <table className="f-table">
               <thead>
                 <tr>
-                  <th className="f-addr">Address</th>
-                  <th>APN</th>
-                  <th>Owner</th>
-                  <th>Mailing address</th>
-                  <th>Community</th>
-                  <th>ZIP</th>
-                  <th className="f-r">Beds</th>
-                  <th className="f-r">Baths</th>
-                  <th className="f-r">Sq ft</th>
-                  <th className="f-r">Built</th>
-                  <th>Last sale</th>
-                  <th className="f-r">Sale price</th>
-                  <th>MLS status</th>
-                  <th>Off market</th>
-                  <th className="f-r">Times listed</th>
-                  <th>In database</th>
+                  {COLUMNS.map(([key, label, cls]) => (
+                    <Th key={label} sortKey={key} label={label} cls={cls}
+                        sort={sort} dir={dir} onSort={setSorting} />
+                  ))}
                 </tr>
               </thead>
               <tbody>
@@ -253,6 +532,174 @@ function Table({ token }) {
   );
 }
 
+// ===== Upload tab =====
+// Same shape as the Off Market upload: name the file, drop it, see what
+// happened to every row. What differs is underneath — these exports are keyed
+// by street address, so the server looks the APN up before anything is written.
+
+const SOURCES_IN = [
+  ['title', 'Title company export'],
+  ['county', 'County / assessor export'],
+  ['other', 'Skip trace / other'],
+  ['manual', 'Hand-built list'],
+];
+
+function UploadTab({ token }) {
+  const [dragOver, setDragOver] = useState(false);
+  const [results, setResults] = useState([]);   // [{filename, status, summary, error}]
+  const [uploadName, setUploadName] = useState('');
+  const [source, setSource] = useState('title');
+  const [pastUploads, setPastUploads] = useState([]);
+  const [loadingPast, setLoadingPast] = useState(true);
+  const [pastErr, setPastErr] = useState('');
+  const fileInputRef = useRef(null);
+  const nameReady = uploadName.trim().length > 0;
+
+  const loadPastUploads = async () => {
+    try {
+      const res = await fetch('/api/farm?uploads=1', { headers: { Authorization: 'Bearer ' + token } });
+      const j = await res.json();
+      if (res.ok) { setPastUploads(j.uploads || []); setPastErr(''); }
+      else setPastErr(j.error || 'Could not load past uploads.');
+    } catch { setPastErr('Could not load past uploads.'); }
+    setLoadingPast(false);
+  };
+  useEffect(() => { loadPastUploads(); }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  const processFiles = async (fileList) => {
+    if (!nameReady) return;
+    const files = Array.from(fileList).filter((f) => /\.csv$/i.test(f.name));
+    if (!files.length) return;
+    for (const file of files) {
+      setResults((rs) => [...rs, { filename: file.name, status: 'working' }]);
+      try {
+        const text = await file.text();
+        const res = await fetch('/api/farm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+          body: JSON.stringify({ action: 'upload_csv', filename: file.name, csv_text: text, name: uploadName.trim(), source }),
+        });
+        const j = await res.json();
+        setResults((rs) => rs.map((r) => (r.filename === file.name && r.status === 'working')
+          ? (j.ok ? { ...r, status: 'ok', summary: j.summary } : { ...r, status: 'error', error: j.error || 'Upload failed.', summary: j.summary })
+          : r));
+        if (j.ok) loadPastUploads();
+      } catch {
+        setResults((rs) => rs.map((r) => (r.filename === file.name && r.status === 'working')
+          ? { ...r, status: 'error', error: 'Upload error.' } : r));
+      }
+    }
+  };
+
+  const onDrop = (e) => {
+    e.preventDefault(); setDragOver(false);
+    if (e.dataTransfer.files?.length) processFiles(e.dataTransfer.files);
+  };
+
+  const fmtWhen = (v) => (v ? new Date(v).toLocaleString() : '—');
+
+  return (
+    <div className="f-upload">
+      <div className="f-uploadrow">
+        <input className="f-uploadname" placeholder="Client / upload name (e.g. Smith Family)…"
+          value={uploadName} onChange={(e) => setUploadName(e.target.value)} />
+        <select value={source} onChange={(e) => setSource(e.target.value)}>
+          {SOURCES_IN.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
+      </div>
+
+      <div
+        className={'f-dropzone' + (dragOver ? ' over' : '') + (nameReady ? '' : ' disabled')}
+        onDragOver={(e) => { e.preventDefault(); if (nameReady) setDragOver(true); }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={onDrop}
+        onClick={() => { if (nameReady) fileInputRef.current?.click(); }}
+      >
+        <p className="f-droptitle">Drag &amp; drop CSV export(s) here</p>
+        <p className="f-dropsub">
+          {nameReady
+            ? 'Owner lists, title or county exports — keyed by APN or by street address, any column order. Click to browse.'
+            : 'Enter a client / upload name above first.'}
+        </p>
+        <input ref={fileInputRef} type="file" accept=".csv" multiple style={{ display: 'none' }} disabled={!nameReady}
+          onChange={(e) => { if (e.target.files?.length) processFiles(e.target.files); e.target.value = ''; }} />
+      </div>
+
+      {results.length > 0 && (
+        <div className="f-results">
+          {results.slice().reverse().map((r, i) => (
+            <div className={'f-result' + (r.status === 'error' ? ' err' : '')} key={i}>
+              <div className="f-resultname">{r.filename}</div>
+              {r.status === 'working' && <div className="f-resultstat">Uploading…</div>}
+              {r.status === 'error' && <div className="f-resultstat">{r.error}</div>}
+              {r.summary && (
+                <>
+                  <div className="f-resultgrid">
+                    <span>Read <b>{fmtNum(r.summary.read)}</b></span>
+                    <span>Homes added <b>{fmtNum(r.summary.properties_inserted)}</b></span>
+                    <span>Homes updated <b>{fmtNum(r.summary.properties_updated)}</b></span>
+                    <span>Owners added <b>{fmtNum(r.summary.owners_added)}</b></span>
+                    <span>Owners already on file <b>{fmtNum(r.summary.owners_matched)}</b></span>
+                    <span>Phones + emails <b>{fmtNum(r.summary.contacts_added)}</b></span>
+                  </div>
+                  <div className="f-resultgrid f-resultgrid2">
+                    <span>APN looked up from the address <b>{fmtNum(r.summary.apn_from_address)}</b></span>
+                    <span>No APN found <b>{fmtNum(r.summary.unplaced)}</b></span>
+                    <span>Rejected <b>{fmtNum(r.summary.rejected)}</b></span>
+                    {r.summary.litigators > 0 && <span className="f-flag">Litigators <b>{fmtNum(r.summary.litigators)}</b></span>}
+                    {r.summary.dnc_phones > 0 && <span className="f-flag">DNC numbers <b>{fmtNum(r.summary.dnc_phones)}</b></span>}
+                  </div>
+                  {(r.summary.notes || []).map((n, j) => <p className="f-warn" key={j}>{n}</p>)}
+                  {(r.summary.unmapped || []).length > 0 && (
+                    <p className="f-dim f-unmapped">
+                      Columns kept in the raw import but not filed into a field:{' '}
+                      {r.summary.unmapped.join(', ')}
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="f-pasthead">Past uploads</div>
+      {pastErr && <p className="f-warn">{pastErr}</p>}
+      {loadingPast ? <p className="f-dim">Loading…</p> : pastUploads.length === 0 ? (
+        <p className="f-dim">No uploads yet.</p>
+      ) : (
+        <div className="f-tablewrap">
+          <table className="f-table">
+            <thead>
+              <tr>
+                <th>Name</th><th>Source</th><th>When</th>
+                <th className="f-r">Read</th><th className="f-r">Homes added</th><th className="f-r">Homes updated</th>
+                <th className="f-r">Owners added</th><th className="f-r">Phones + emails</th><th className="f-r">No APN</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pastUploads.map((u) => (
+                <tr key={u.id}>
+                  <td className="f-addr">{u.file_name || '—'}</td>
+                  <td>{u.source}</td>
+                  <td>{fmtWhen(u.imported_at)}</td>
+                  <td className="f-r">{fmtNum(u.row_count)}</td>
+                  <td className="f-r">{u.summary ? fmtNum(u.summary.properties_inserted) : '—'}</td>
+                  <td className="f-r">{u.summary ? fmtNum(u.summary.properties_updated) : '—'}</td>
+                  <td className="f-r">{u.summary ? fmtNum(u.summary.owners_added) : '—'}</td>
+                  <td className="f-r">{u.summary ? fmtNum(u.summary.contacts_added) : '—'}</td>
+                  <td className="f-r">{u.summary ? fmtNum(u.summary.unplaced) : '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
 const css = `
   .f-wrap { max-width: 1100px; margin: 0 auto; padding: 24px 16px 60px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #1a2630; }
   .f-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
@@ -268,17 +715,60 @@ const css = `
   .f-stats { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13.5px; color: #46535a; margin-bottom: 16px; }
   .f-stats b { color: #1a2630; font-size: 15px; }
 
-  .f-filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
-  .f-filters input, .f-filters select { padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px; font-size: 14px; font-family: inherit; }
-  .f-search { flex: 1 1 280px; min-width: 200px; }
-  .f-searchbtn { padding: 8px 18px; border: none; border-radius: 8px; background: #296190; color: #fff; font-size: 14px; cursor: pointer; }
+  .f-filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .f-filters input, .f-filters select { padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px; font-size: 14px; font-family: inherit; background: #fff; color: #1a2630; }
+  .f-filters input[type=number] { width: 140px; }
+  .f-search { flex: 1 1 240px; min-width: 180px; }
+  .f-zipinput { width: 140px; }
+  .f-searchbtn { padding: 8px 18px; border: none; border-radius: 8px; background: #296190; color: #fff; font-size: 14px; font-family: inherit; cursor: pointer; }
   .f-searchbtn:disabled { opacity: .6; cursor: default; }
+  .f-resetbtn, .f-exportbtn { padding: 8px 16px; border: 1px solid #d3dade; border-radius: 8px; background: #fff; color: #46535a; font-size: 14px; font-family: inherit; cursor: pointer; }
+  .f-resetbtn:hover, .f-exportbtn:hover { border-color: #296190; color: #296190; }
+  .f-exportbtn { color: #296190; }
+
+  /* Date range: label above, three typed boxes below, as on Off Market. */
+  .f-datefield { display: flex; flex-direction: column; gap: 2px; }
+  .f-datelabel { font-size: 10.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #8a97a0; }
+  .f-daterange { display: flex; align-items: center; gap: 6px; font-size: 13px; color: #6a7a82; }
+  .f-typeddate { display: inline-flex; align-items: center; gap: 2px; padding: 5px 8px; border: 1px solid #d3dade; border-radius: 8px; background: #fff; color: #9aa4ab; font-size: 13px; }
+  .f-typeddate input { border: 0 !important; padding: 0 !important; border-radius: 0 !important; font-size: 13px !important; text-align: center; background: none; }
+  .f-typeddate input:focus { outline: none; }
+  .f-datemm, .f-datedd { width: 22px; }
+  .f-dateyy { width: 38px; }
+  .f-dateclear { border: 0; background: none; color: #9aa4ab; cursor: pointer; font-size: 13px; padding: 0 2px; }
+  .f-dateclear:hover { color: #8a2020; }
+
+  /* Multi-select popover */
+  .f-multiselect { position: relative; }
+  .f-multiselectbtn { display: inline-flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px; background: #fff; color: #6a7a82; font-size: 14px; font-family: inherit; cursor: pointer; max-width: 240px; }
+  .f-multiselectbtn.on { border-color: #296190; color: #1a2630; font-weight: 600; }
+  .f-multiselectcaret { font-size: 10px; color: #9aa4ab; }
+  .f-multiselectpanel { position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; min-width: 240px; max-height: 300px; overflow-y: auto; background: #fff; border: 1px solid #d3dade; border-radius: 10px; box-shadow: 0 8px 24px rgba(20,40,60,.14); padding: 6px; }
+  .f-multiselectsearch { width: 100%; margin-bottom: 4px; }
+  .f-multiselectopt { display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 13.5px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+  .f-multiselectopt:hover { background: #f2f6f9; }
+  .f-multiselectopt input { width: auto; }
+  .f-multiselectclear { display: block; width: 100%; text-align: left; padding: 6px 8px; border: 0; background: none; color: #296190; font-size: 13px; font-family: inherit; cursor: pointer; }
+  .f-multiselectempty { padding: 8px; font-size: 13px; color: #9aa4ab; }
+
+  .f-resultbar { display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: #46535a; margin-bottom: 12px; }
+  .f-filterchip { display: inline-flex; align-items: center; gap: 6px; background: #eaf2fa; color: #23557f; border-radius: 999px; padding: 2px 6px 2px 10px; font-size: 12px; font-weight: 600; }
+  .f-filterchip button { border: 0; background: none; color: #23557f; cursor: pointer; font-size: 12px; padding: 0 2px; }
 
   .f-tablewrap { overflow-x: auto; border: 1px solid #e3e8ea; border-radius: 10px; }
   .f-table { width: 100%; border-collapse: collapse; font-size: 13px; }
   .f-table th, .f-table td { padding: 9px 12px; border-bottom: 1px solid #eef1f2; text-align: left; white-space: nowrap; }
   .f-table th { background: #f7f9fa; font-weight: 600; color: #46535a; }
   .f-table .f-r { text-align: right; }
+  .f-table th.f-sortable { padding: 0; }
+  .f-sortbtn { display: inline-flex; align-items: center; gap: 6px; width: 100%; padding: 9px 12px; border: 0; background: none; font: inherit; font-weight: 600; color: #46535a; cursor: pointer; white-space: nowrap; }
+  .f-table th.f-r .f-sortbtn { justify-content: flex-end; }
+  .f-sortbtn:hover { color: #296190; }
+  .f-sortbtn.on { color: #296190; }
+  .f-sortbtn:focus-visible { outline: 2px solid #296190; outline-offset: -2px; }
+  .f-arrow { font-size: 9px; color: #b3bdc4; }
+  .f-sortbtn.on .f-arrow { color: #296190; }
+
   .f-mono { font-variant-numeric: tabular-nums; }
   .f-noapn { color: #9aa4ab; font-style: italic; font-variant-numeric: normal; }
   /* Addresses wrap rather than stretch the table sideways; min-width stops the
@@ -294,6 +784,34 @@ const css = `
   .f-pill.f-farm { background: #e6f1e8; color: #2d5a36; }
   .f-pill.f-both { background: #eaf2fa; color: #23557f; }
   .f-pill.f-mls  { background: #f1f3f4; color: #67737a; }
+
+  .f-tabs { display: flex; gap: 6px; border-bottom: 1px solid #e3e8ea; margin-bottom: 20px; }
+  .f-tab { padding: 10px 16px; border: 0; background: none; font-family: inherit; font-size: 15px; font-weight: 600; color: #6a7a82; cursor: pointer; border-bottom: 3px solid transparent; margin-bottom: -1px; }
+  .f-tab.on { color: #296190; border-bottom-color: #296190; }
+  .f-uploadbtn { padding: 7px 14px; border: none; border-radius: 8px; background: #296190; color: #fff; font-family: inherit; font-size: 13.5px; cursor: pointer; }
+
+  .f-uploadrow { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .f-uploadname { flex: 1 1 320px; padding: 11px 14px; border: 1px solid #d3dade; border-radius: 10px; font-size: 15px; font-family: inherit; }
+  .f-uploadrow select { padding: 11px 12px; border: 1px solid #d3dade; border-radius: 10px; font-size: 14px; font-family: inherit; background: #fff; color: #1a2630; }
+  .f-dropzone { border: 2px dashed #cfe0ea; border-radius: 14px; background: #f8fbfc; padding: 54px 20px; text-align: center; cursor: pointer; transition: background .15s, border-color .15s; }
+  .f-dropzone.over { border-color: #296190; background: #eef5fa; }
+  .f-dropzone.disabled { cursor: default; opacity: .75; }
+  .f-droptitle { margin: 0 0 8px; font-size: 22px; color: #7f8e97; }
+  .f-dropsub { margin: 0; font-size: 14px; color: #9aa4ab; }
+
+  .f-results { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; }
+  .f-result { border: 1px solid #e3e8ea; border-left: 4px solid #296190; border-radius: 10px; padding: 12px 16px; }
+  .f-result.err { border-left-color: #8a2020; }
+  .f-resultname { font-weight: 600; font-size: 14px; margin-bottom: 6px; }
+  .f-resultstat { font-size: 13.5px; color: #6a7a82; }
+  .f-resultgrid { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; color: #46535a; }
+  .f-resultgrid b { color: #1a2630; font-size: 14.5px; }
+  .f-resultgrid2 { margin-top: 6px; color: #6a7a82; }
+  .f-resultgrid .f-flag b { color: #8a5a20; }
+  .f-unmapped { margin: 8px 0 0; font-size: 12.5px; }
+  .f-result .f-warn { margin: 8px 0 0; }
+
+  .f-pasthead { font-size: 19px; font-weight: 600; margin: 28px 0 12px; }
 
   .f-pager { display: flex; align-items: center; justify-content: center; gap: 16px; margin-top: 16px; }
   .f-pager button { padding: 7px 14px; border: 1px solid #d3dade; border-radius: 8px; background: #fff; color: #296190; font-family: inherit; font-size: 14px; cursor: pointer; }
