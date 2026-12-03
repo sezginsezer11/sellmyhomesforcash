@@ -55,8 +55,10 @@ export async function middleware(request) {
 }
 
 export const config = {
-  // Only the farm API. Widening this to other /api paths would double every
-  // existing route's auth call for no gain, and matching /admin/* would lock
-  // out the localStorage-based sign-in described above.
-  matcher: ['/api/farm/:path*', '/api/farm'],
+  // The two routes that serve other people's personal details -- parcel owners
+  // and their phone numbers, Real Geeks leads and the private notes agents
+  // write about them. Widening this to every /api path would double the auth
+  // call on routes that serve public listing data for no gain, and matching
+  // /admin/* would lock out the localStorage-based sign-in described above.
+  matcher: ['/api/farm/:path*', '/api/farm', '/api/realgeeks/:path*', '/api/realgeeks'],
 };

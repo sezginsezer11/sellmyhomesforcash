@@ -220,6 +220,7 @@ export default function FarmPage() {
           <a className="f-link" href="/admin/comps">Comps</a>
           <a className="f-link" href="/admin/market-data">Off Market</a>
           <a className="f-link" href="/admin/realscout">RealScout</a>
+          <a className="f-link" href="/admin/realgeeks">Real Geeks</a>
           <span className="f-me">{session.user.email}</span>
           <button className="f-uploadbtn" onClick={() => setTab('upload')}>⬆ Upload CSV</button>
         </div>

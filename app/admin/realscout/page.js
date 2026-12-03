@@ -66,6 +66,7 @@ export default function RealScoutPage() {
           <a className="r-link" href="/admin/farm">Main Database</a>
           <a className="r-link" href="/admin/comps">Comps</a>
           <a className="r-link" href="/admin/market-data">Off Market</a>
+          <a className="r-link" href="/admin/realgeeks">Real Geeks</a>
           <span className="r-me">{session.user.email}</span>
         </div>
       </div>
