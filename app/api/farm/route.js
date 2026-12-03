@@ -104,18 +104,25 @@ export async function GET(request) {
 
   let parcels = [];
   let matched = 0;
-  try {
+  {
     const { data, count, error } = await build().range(offset, offset + limit - 1);
-    if (error) throw new Error(error.message);
+    if (error) {
+      // Tell these two apart by Postgres' own code, not by the message text:
+      // "permission denied for view mls_parcels" also mentions the view, so
+      // matching on the name reports a granted-but-blocked view as missing.
+      //   42P01  the view does not exist       -> create it
+      //   42501  it exists but is not granted  -> grant it
+      const fix = {
+        '42P01': 'The mls_parcels view does not exist yet. Run add_mls_parcels_view.sql in the Supabase SQL editor.',
+        '42501': 'The mls_parcels view exists but the server cannot read it. Run: grant select on public.mls_parcels to service_role;',
+      }[error.code];
+      return NextResponse.json(
+        { error: fix || error.message, code: error.code },
+        { status: fix ? 503 : 500 },
+      );
+    }
     parcels = data || [];
     matched = count ?? 0;
-  } catch (e) {
-    const missing = /mls_parcels/i.test(e.message);
-    return NextResponse.json({
-      error: missing
-        ? 'The mls_parcels view is missing. Run add_mls_parcels_view.sql in the Supabase SQL editor.'
-        : e.message,
-    }, { status: missing ? 503 : 500 });
   }
 
   // ---- owners for just the parcels on this page ----
