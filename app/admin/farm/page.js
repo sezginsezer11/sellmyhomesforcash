@@ -42,6 +42,7 @@ const COLUMNS = [
   [null, 'Owner', null],
   [null, 'Mailing address', null],
   ['community', 'Community', null],
+  ['area', 'Area', null],
   ['zip', 'ZIP', null],
   ['beds', 'Beds', 'f-r'],
   ['baths', 'Baths', 'f-r'],
@@ -56,13 +57,21 @@ const COLUMNS = [
 ];
 
 // Everything the filter bar can hold, in one place: the Search button copies
-// this shape across to what's actually being queried, and Reset puts it back.
+// this shape across to what's actually being queried.
 const EMPTY = {
   q: '', address: '', community: '', mapped: [], elementary: [], middle: [], high: [],
-  zip: '', statuses: [], offFrom: '', offTo: '', priceMin: '', priceMax: '',
+  zip: '', areas: [], statuses: [], offFrom: '', offTo: '', priceMin: '', priceMax: '',
   sqftMin: '', sqftMax: '', beds: '', baths: '', builtFrom: '', builtTo: '',
   subTypes: [], lists: [], tags: [], source: 'all',
 };
+
+// What the page opens on, and what Reset goes back to. Sez asked for Sterling
+// in 92130: 25 parcels instead of 15,017, so the first screen is the one he
+// actually works in rather than the top of the alphabet. The ZIP is kept
+// alongside the community even though every Sterling parcel is in 92130 — it is
+// the filter he named, and it costs nothing.
+// "Clear all" on the chip empties it completely.
+const DEFAULT_FILTERS = { ...EMPTY, zip: '92130', mapped: ['Sterling'] };
 
 // Typed date entry, three boxes, as on the Off Market search. A date picker
 // is slower than typing when the date is already known.
@@ -103,7 +112,7 @@ function TypedDateInput({ value, onChange, title }) {
 
 // Checkbox list in a popover — several communities, schools or statuses at
 // once, which a <select> can't do without becoming a multi-line box.
-function MultiSelect({ placeholder, options, selected, onChange }) {
+function MultiSelect({ placeholder, options, selected, onChange, pending }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const ref = useRef(null);
@@ -140,7 +149,9 @@ function MultiSelect({ placeholder, options, selected, onChange }) {
       </button>
       {open && (
         <div className="f-multiselectpanel">
-          {options.length === 0 && <div className="f-multiselectempty">No options.</div>}
+          {options.length === 0 && (
+            <div className="f-multiselectempty">{pending ? 'Loading…' : 'No options.'}</div>
+          )}
           {options.length > 5 && (
             <input ref={searchRef} type="text" className="f-multiselectsearch" placeholder="Type to search…"
               value={search} onChange={(e) => setSearch(e.target.value)} onClick={(e) => e.stopPropagation()} />
@@ -239,29 +250,37 @@ function Table({ token }) {
   // What's typed into the bar, and what's actually being queried. They part
   // company until Search is pressed, so half-finished filters don't fire a
   // query on every keystroke the way the old single search box did.
-  const [draft, setDraft] = useState(EMPTY);
-  const [applied, setApplied] = useState(EMPTY);
+  const [draft, setDraft] = useState(DEFAULT_FILTERS);
+  const [applied, setApplied] = useState(DEFAULT_FILTERS);
   const [sort, setSort] = useState('address');
   const [dir, setDir] = useState('asc');
   const [page, setPage] = useState(0);
 
   const [opts, setOpts] = useState({
-    communities: [], sub_types: [], statuses: [], tags: [], lists: [],
+    communities: [], areas: [], sub_types: [], statuses: [], tags: [], lists: [],
     schools: { elementary: [], middle: [], high: [] }, never_listed: 0,
   });
+  const [optsPending, setOptsPending] = useState(false);
+  const [sortable, setSortable] = useState(null);
+  const optsRequested = useRef(false);
 
   const set = (key) => (v) => setDraft((d) => ({ ...d, [key]: v }));
 
   // The pick-lists come from the parcels themselves, so they only ever offer
-  // values that match something. Loaded once per visit.
-  useEffect(() => {
-    (async () => {
-      try {
-        const res = await fetch('/api/farm?options=1', { headers: { Authorization: 'Bearer ' + token } });
-        const j = await res.json();
-        if (res.ok) setOpts((o) => ({ ...o, ...j }));
-      } catch { /* the bar still works with empty pick-lists */ }
-    })();
+  // values that match something — but building them means reading every parcel
+  // in the four ZIPs, which takes about seven seconds. That is not worth
+  // spending on a page that opens on a saved search, so it waits until the
+  // filter bar is actually touched, and then happens once per visit.
+  const ensureOptions = useCallback(async () => {
+    if (optsRequested.current) return;
+    optsRequested.current = true;
+    setOptsPending(true);
+    try {
+      const res = await fetch('/api/farm?options=1', { headers: { Authorization: 'Bearer ' + token } });
+      const j = await res.json();
+      if (res.ok) setOpts((o) => ({ ...o, ...j }));
+    } catch { /* the bar still works with empty pick-lists */ }
+    setOptsPending(false);
   }, [token]);
 
   const load = useCallback(async () => {
@@ -271,6 +290,7 @@ function Table({ token }) {
       const p = new URLSearchParams({
         q: a.q, address: a.address, community: a.community, zip: a.zip,
         mapped_community: a.mapped.join(','),
+        area: a.areas.join(','),
         elementary_school: a.elementary.join(','),
         middle_school: a.middle.join(','),
         high_school: a.high.join(','),
@@ -301,6 +321,10 @@ function Table({ token }) {
       setZips(json.zips || null);
       if (json.sort) setSort(json.sort);
       if (json.dir) setDir(json.dir);
+      // Community and Area can only be sorted once the joined view exists, so
+      // the server says which columns it will accept rather than the page
+      // guessing and quietly sorting by something else.
+      setSortable(json.sortable || null);
       setWarnings(json.warnings || []);
     } catch (e) {
       setErr(e.message);
@@ -319,7 +343,9 @@ function Table({ token }) {
   };
 
   const submit = (e) => { if (e) e.preventDefault(); setApplied(draft); setPage(0); };
-  const reset = () => { setDraft(EMPTY); setApplied(EMPTY); setPage(0); };
+  const apply = (next) => { setDraft(next); setApplied(next); setPage(0); };
+  const reset = () => apply(DEFAULT_FILTERS);
+  const clearAll = () => apply(EMPTY);
 
   // Only the statuses the data actually holds. "Never listed" is a null rather
   // than a value, so it can't be read off the rows as one — and today every
@@ -372,29 +398,36 @@ function Table({ token }) {
 
       {warnings.map((w, i) => <p className="f-warn" key={i}>{w}</p>)}
 
-      <form className="f-filters" onSubmit={submit}>
+      <form className="f-filters" onSubmit={submit}
+        onFocusCapture={ensureOptions} onMouseDownCapture={ensureOptions}>
         <input className="f-search" placeholder="Address or APN…" value={draft.q}
           onChange={(e) => set('q')(e.target.value)} />
         <input placeholder="Community (MLS text search)…" value={draft.community}
+          title="Searches the MLS's own subdivision / neighborhood text, kept on the back end. The Community column itself comes from your Google My Maps boundaries."
           onChange={(e) => set('community')(e.target.value)} />
-        <MultiSelect placeholder="Any mapped community"
-          options={opts.communities.map((c) => ({ value: c, label: c }))}
-          selected={draft.mapped} onChange={set('mapped')} />
+        {/* Both of these come from the Google My Maps boundaries — the same
+            source as the Community and Area columns. */}
+        <MultiSelect placeholder="Any community (your map)"
+          options={opts.communities.map((c) => ({ value: c.name, label: `${c.name} (${c.count})` }))}
+          selected={draft.mapped} onChange={set('mapped')} pending={optsPending} />
+        <MultiSelect placeholder="Any area (your map)"
+          options={opts.areas.map((a) => ({ value: a.name, label: `${a.name} (${a.count})` }))}
+          selected={draft.areas} onChange={set('areas')} pending={optsPending} />
         <MultiSelect placeholder="Any elementary school"
           options={opts.schools.elementary.map((s) => ({ value: s, label: s }))}
-          selected={draft.elementary} onChange={set('elementary')} />
+          selected={draft.elementary} onChange={set('elementary')} pending={optsPending} />
         <MultiSelect placeholder="Any middle school"
           options={opts.schools.middle.map((s) => ({ value: s, label: s }))}
-          selected={draft.middle} onChange={set('middle')} />
+          selected={draft.middle} onChange={set('middle')} pending={optsPending} />
         <MultiSelect placeholder="Any high school"
           options={opts.schools.high.map((s) => ({ value: s, label: s }))}
-          selected={draft.high} onChange={set('high')} />
+          selected={draft.high} onChange={set('high')} pending={optsPending} />
         <input className="f-zipinput" placeholder="Zip(s)…"
           title="One or more zip codes, separated by commas or spaces"
           value={draft.zip} onChange={(e) => set('zip')(e.target.value)} />
 
         <MultiSelect placeholder="All statuses" options={statusOptions}
-          selected={draft.statuses} onChange={set('statuses')} />
+          selected={draft.statuses} onChange={set('statuses')} pending={optsPending} />
         <div className="f-datefield">
           <span className="f-datelabel">Off-market date</span>
           <div className="f-daterange">
@@ -426,13 +459,13 @@ function Table({ token }) {
           onChange={(e) => set('builtTo')(e.target.value)} />
         <MultiSelect placeholder="Any property type"
           options={opts.sub_types.map((t) => ({ value: t, label: t }))}
-          selected={draft.subTypes} onChange={set('subTypes')} />
+          selected={draft.subTypes} onChange={set('subTypes')} pending={optsPending} />
         <MultiSelect placeholder="Any list"
           options={opts.lists.map((l) => ({ value: l.id, label: `${l.name} (${l.item_count})` }))}
-          selected={draft.lists} onChange={set('lists')} />
+          selected={draft.lists} onChange={set('lists')} pending={optsPending} />
         <MultiSelect placeholder="Any tag"
           options={opts.tags.map((t) => ({ value: t.tag, label: `${t.tag} (${t.count})` }))}
-          selected={draft.tags} onChange={set('tags')} />
+          selected={draft.tags} onChange={set('tags')} pending={optsPending} />
         <select value={draft.source} onChange={(e) => set('source')(e.target.value)}>
           {SOURCES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
@@ -440,7 +473,10 @@ function Table({ token }) {
         <button className="f-searchbtn" type="submit" disabled={loading}>
           {loading ? 'Searching…' : 'Search'}
         </button>
-        <button className="f-resetbtn" type="button" onClick={reset} disabled={loading}>Reset</button>
+        <button className="f-resetbtn" type="button" onClick={reset} disabled={loading}
+          title="Back to the opening view: Sterling, 92130">Reset</button>
+        <button className="f-resetbtn" type="button" onClick={clearAll} disabled={loading}
+          title="Every parcel in all four ZIPs">Show all</button>
         {rows.length > 0 && (
           <button className="f-exportbtn" type="button" onClick={exportCSV}>Export page CSV</button>
         )}
@@ -451,7 +487,7 @@ function Table({ token }) {
         {activeCount > 0 && (
           <span className="f-filterchip">
             {activeCount} filter{activeCount === 1 ? '' : 's'} on
-            <button type="button" onClick={reset} title="Clear all filters">✕</button>
+            <button type="button" onClick={clearAll} title="Clear every filter">✕</button>
           </span>
         )}
       </div>
@@ -469,7 +505,8 @@ function Table({ token }) {
               <thead>
                 <tr>
                   {COLUMNS.map(([key, label, cls]) => (
-                    <Th key={label} sortKey={key} label={label} cls={cls}
+                    <Th key={label} sortKey={key && (!sortable || sortable.includes(key)) ? key : null}
+                        label={label} cls={cls}
                         sort={sort} dir={dir} onSort={setSorting} />
                   ))}
                 </tr>
@@ -492,7 +529,14 @@ function Table({ token }) {
                           </>
                         : '—'}
                     </td>
-                    <td>{r.community || '—'}</td>
+                    {/* The map's name or nothing. "not in your map" says the
+                        parcel was tested and sits outside every polygon --
+                        Del Mar and Rancho Santa Fe have none drawn. The MLS's
+                        own subdivision text is deliberately not shown here. */}
+                    <td>{r.community || (r.community_unmapped
+                      ? <span className="f-unmapped-cell" title="Tested against your Google My Maps boundaries and outside every one of them">not in your map</span>
+                      : '—')}</td>
+                    <td>{r.area || '—'}</td>
                     <td>{r.zip || '—'}</td>
                     <td className="f-r">{r.beds ?? '—'}</td>
                     <td className="f-r">{r.baths ?? '—'}</td>
@@ -809,6 +853,7 @@ const css = `
   .f-resultgrid2 { margin-top: 6px; color: #6a7a82; }
   .f-resultgrid .f-flag b { color: #8a5a20; }
   .f-unmapped { margin: 8px 0 0; font-size: 12.5px; }
+  .f-unmapped-cell { color: #9aa4ab; font-style: italic; }
   .f-result .f-warn { margin: 8px 0 0; }
 
   .f-pasthead { font-size: 19px; font-weight: 600; margin: 28px 0 12px; }

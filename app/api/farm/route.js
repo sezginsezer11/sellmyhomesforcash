@@ -13,6 +13,17 @@ import { parseFarmCsv, summarize, classifyOwner } from '../../../lib/farm/import
 //   farm.properties      the homeowner database from title/county imports —
 //                        the system of record for owners and mailing addresses
 //
+// THE COMMUNITY RULE: the community and area of an address come from Sez's
+// Google My Maps boundaries (public.parcel_communities, tagged by polygon), and
+// from nothing else. The MLS ships its own community_name / subdivision /
+// neighborhood / mls_area on every listing, and a title export ships its own
+// "subdivision" column. All of that is KEPT -- it stays in mls_listings and in
+// farm.import_rows -- but it is never shown as the community and never written
+// into farm.properties.community. One listing of a home calls it "CARMEL
+// VALLEY" and the next "Other (OTHR)"; the map says which of the 175 polygons
+// the address actually sits in. A parcel the map doesn't cover shows no
+// community, which is the truthful answer, not the MLS's.
+//
 // They live in different schemas, so PostgREST can't join them in one request.
 // The parcel list is filtered, sorted and paged by the database; owner details
 // are then fetched for just the APNs on the page. That keeps one page load to
@@ -60,6 +71,18 @@ const PARCEL_FIELDS = [
   'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual',
 ].join(',');
 
+// The same list plus what add_mls_parcels_mapped_view.sql attaches: the
+// community and area from Sez's map, joined in the database so they can be
+// filtered and sorted like any other column.
+//
+// resolved_apn is the parcel's APN with the county's address points filling in
+// for exports that carried none. Those rows key on 'addr:<address_key>', so
+// without it they join to neither the map nor the owner tables and arrive on
+// screen with no community and no owner, which is what happened to 11 of the
+// 25 parcels the MLS tagged Sterling.
+const MAPPED_FIELDS = PARCEL_FIELDS +
+  ',resolved_apn,map_community,map_area,map_tested,map_coord_source,best_lat,best_lng';
+
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
 // dates are nearly always wanted largest or most recent first.
@@ -71,7 +94,8 @@ const PARCEL_FIELDS = [
 const SORTABLE = {
   address:      { col: 'address',              asc: true  },
   apn:          { col: 'apn_normalized',       asc: true  },
-  community:    { col: 'community_name',       asc: true  },
+  community:    { col: 'map_community',        asc: true  },
+  area:         { col: 'map_area',             asc: true  },
   zip:          { col: 'postal_code',          asc: true  },
   status:       { col: 'last_status',          asc: true  },
   beds:         { col: 'beds_total',           asc: false },
@@ -137,6 +161,37 @@ async function filterOptions() {
     if (!r.last_status) neverListed++;
   }
 
+  // Communities and areas come from the map, so the pick-list is the same set
+  // of names the Community and Area columns show. The MLS's own community text
+  // is deliberately not offered here — it is reachable through the "Community
+  // (MLS text search)" box, which says what it searches.
+  let communities = [];
+  let areas = [];
+  let mappedParcels = 0;
+  {
+    let rows = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabaseAdmin
+        .from('parcel_communities').select('community,area')
+        .neq('community', '').not('community', 'is', null)
+        .order('apn', { ascending: true }).range(from, from + 999);
+      if (error) break;     // not tagged yet; the bar still works without it
+      rows = rows.concat(data || []);
+      if (!data || data.length < 1000) break;
+    }
+    mappedParcels = rows.length;
+    const cs = new Map();
+    const as = new Map();
+    for (const r of rows) {
+      if (r.community) cs.set(r.community, (cs.get(r.community) || 0) + 1);
+      if (r.area) as.set(r.area, (as.get(r.area) || 0) + 1);
+    }
+    communities = [...cs.entries()].map(([name, count]) => ({ name, count }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    areas = [...as.entries()].map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count);
+  }
+
   // Lists are shared with the Off Market page — the same hand-built selections
   // of parcels, keyed by group_key, so they filter this table too.
   let lists = [];
@@ -149,8 +204,13 @@ async function filterOptions() {
   } catch { /* the lists tables are optional here; the rest of the bar still works */ }
 
   return {
-    communities: uniq('community_name'),
-    subdivisions: uniq('subdivision'),
+    communities,
+    areas,
+    mapped_parcels: mappedParcels,
+    // The MLS's own words, returned so the back end can see them. Not offered
+    // as community options.
+    mls_communities: uniq('community_name'),
+    mls_subdivisions: uniq('subdivision'),
     sub_types: uniq('property_sub_type'),
     schools: {
       elementary: uniq('elementary_school'),
@@ -213,6 +273,7 @@ export async function GET(request) {
   const address = (url.searchParams.get('address') || '').trim();
   const community = (url.searchParams.get('community') || '').trim();
   const mappedCommunities = splitCsv(url.searchParams.get('mapped_community'));
+  const areas = splitCsv(url.searchParams.get('area'));
   const elementarySchools = splitCsv(url.searchParams.get('elementary_school'));
   const middleSchools = splitCsv(url.searchParams.get('middle_school'));
   const highSchools = splitCsv(url.searchParams.get('high_school'));
@@ -257,11 +318,20 @@ export async function GET(request) {
   }
 
   // ---- the parcel page, filtered and counted by the database ----
-  const build = () => {
+  const build = (table, withMap) => {
     let sel = supabaseAdmin
-      .from('mls_parcels')
-      .select(PARCEL_FIELDS, { count: 'exact' })
+      .from(table)
+      .select(withMap ? MAPPED_FIELDS : PARCEL_FIELDS, { count: 'exact' })
       .or(zipFilter);
+
+    // The community and area filters read the map, the same column the table
+    // shows. Before add_mls_parcels_mapped_view.sql has been run there is no
+    // map column to filter on, and these are skipped with a warning rather
+    // than silently falling back to the MLS's own community text.
+    if (withMap) {
+      if (mappedCommunities.length) sel = sel.in('map_community', mappedCommunities);
+      if (areas.length) sel = sel.in('map_area', areas);
+    }
 
     // A typed ZIP narrows within the farm rather than reaching outside it: this
     // .or() is ANDed with the one above. Matched with like+* for the same
@@ -276,7 +346,6 @@ export async function GET(request) {
         `community_name.ilike.%${escLike(community)}%`,
       ].join(','));
     }
-    if (mappedCommunities.length) sel = sel.in('community_name', mappedCommunities);
     if (elementarySchools.length) sel = sel.in('elementary_school', elementarySchools);
     if (middleSchools.length) sel = sel.in('middle_school', middleSchools);
     if (highSchools.length) sel = sel.in('high_school', highSchools);
@@ -316,21 +385,57 @@ export async function GET(request) {
         `subdivision.ilike.*${escLike(q)}*`,
         `postal_code.like.${escLike(q)}*`,
       ];
-      if (digits.length >= 3) terms.push(`apn_normalized.like.*${digits}*`);
+      // The map's names are searchable alongside the MLS's own: the rule is
+      // that MLS text is never shown as the community, not that it can't be
+      // searched for.
+      if (withMap) {
+        terms.push(`map_community.ilike.*${escLike(q)}*`);
+        terms.push(`map_area.ilike.*${escLike(q)}*`);
+      }
+      if (digits.length >= 3) {
+        terms.push(`${withMap ? 'resolved_apn' : 'apn_normalized'}.like.*${digits}*`);
+      }
       sel = sel.or(terms.join(','));
     }
-    sel = sel.order(SORTABLE[sortKey].col, { ascending, nullsFirst: false });
+    let sortCol = SORTABLE[sortKey].col;
+    // Nothing to sort by until the view exists.
+    if (!withMap && sortCol.startsWith('map_')) sortCol = 'address';
+    // Sorting by APN should put a recovered APN where it belongs, not with the
+    // blanks at the end.
+    if (withMap && sortCol === 'apn_normalized') sortCol = 'resolved_apn';
+    sel = sel.order(sortCol, { ascending, nullsFirst: false });
     // Ties need a stable tiebreaker or paging repeats and skips rows: sorting
     // by beds puts thousands of 4-bed homes in an order the database is free to
     // change between one page request and the next.
-    if (SORTABLE[sortKey].col !== 'group_key') sel = sel.order('group_key', { ascending: true });
+    if (sortCol !== 'group_key') sel = sel.order('group_key', { ascending: true });
     return sel;
   };
 
+  // The headline counts don't depend on which page is being looked at, so they
+  // are started here and collected at the end. Run one after another they cost
+  // more than the table itself: 2,867 ms for the four queries in sequence
+  // against 1,379 ms overlapped, measured four times over.
+  const totalsPromise = Promise.all([
+    supabaseAdmin.from('mls_parcels').select('group_key', { count: 'exact', head: true }).or(zipFilter),
+    supabaseAdmin.from('mls_parcels').select('group_key', { count: 'exact', head: true }).or(zipFilter)
+      .not('apn_normalized', 'is', null),
+    farmDb().from('properties').select('apn', { count: 'exact', head: true }),
+  ]).catch(() => null);
+
   let parcels = [];
   let matched = 0;
+  let usedMap = true;
   {
-    const { data, count, error } = await build().range(offset, offset + limit - 1);
+    let { data, count, error } = await build('mls_parcels_mapped', true).range(offset, offset + limit - 1);
+
+    // The joined view may not exist yet. Fall back to the plain parcel view so
+    // the page still works, and say plainly what is missing — but never fill
+    // the community in from MLS text to cover the gap.
+    if (error && (error.code === '42P01' || error.code === 'PGRST205' || error.code === '42703')) {
+      usedMap = false;
+      warnings.push('Community and Area are not joined yet: run add_mls_parcels_mapped_view.sql in the Supabase SQL editor. Until then they cannot be sorted or filtered.');
+      ({ data, count, error } = await build('mls_parcels', false).range(offset, offset + limit - 1));
+    }
     if (error) {
       // Tell these two apart by Postgres' own code, not by the message text:
       // "permission denied for view mls_parcels" also mentions the view, so
@@ -350,8 +455,22 @@ export async function GET(request) {
     matched = count ?? 0;
   }
 
+  // ---- the community and area for just the parcels on this page ----
+  const apns = parcels.map((p) => apnKey(p.resolved_apn ?? p.apn_normalized)).filter(Boolean);
+  let mapByApn = new Map();
+  if (apns.length && !usedMap) {
+    const { data, error } = await supabaseAdmin
+      .from('parcel_communities').select('apn,community,area').in('apn', apns);
+    if (error) {
+      warnings.push(error.code === '42P01' || error.code === 'PGRST205'
+        ? 'Communities are not tagged yet: run add_parcel_communities.sql, then tools/match_parcel_communities.cjs. Until then the Community and Area columns are blank — they are never filled from MLS text.'
+        : 'Community lookup unavailable: ' + error.message);
+    } else {
+      mapByApn = new Map((data || []).map((r) => [apnKey(r.apn), r]));
+    }
+  }
+
   // ---- owners for just the parcels on this page ----
-  const apns = parcels.map((p) => apnKey(p.apn_normalized)).filter(Boolean);
   let mailByApn = new Map();
   let farmByApn = new Map();
   if (apns.length) {
@@ -376,17 +495,35 @@ export async function GET(request) {
   }
 
   const rows = parcels.map((m) => {
-    const apn = apnKey(m.apn_normalized);
+    const apn = apnKey(m.resolved_apn ?? m.apn_normalized);
     const f = (apn && farmByApn.get(apn)) || null;
     const mail = (apn && mailByApn.get(apn)) || {};
+    // The view answers with null for both "outside every polygon" and "never
+    // tested"; map_tested is what tells the two apart, and the two want
+    // different words on screen.
+    const mapped = usedMap
+      ? { community: m.map_community, area: m.map_area, tested: m.map_tested === true }
+      : ((apn && mapByApn.get(apn)) || {});
     return {
       key: apn || m.group_key,
       apn: apn || null,
       address: f ? [f.address_line, f.unit].filter(Boolean).join(' ') : m.address,
       city: f?.city || null,
       zip: f?.zip || m.postal_code,
-      area: f?.area || null,
-      community: f?.community || m.community_name || m.subdivision || m.neighborhood || null,
+      // From the map, or nothing. No fallback to MLS text: that is the whole
+      // point of the community rule at the top of this file.
+      community: mapped.community || null,
+      area: mapped.area || null,
+      // Tested against the map and outside every polygon, as against never
+      // tested. In the fallback path '' carries the same meaning.
+      community_unmapped: usedMap
+        ? (mapped.tested && !mapped.community)
+        : mapped.community === '',
+      // Kept for the back end and for searching, never displayed as the
+      // community: these are the MLS's own words, not the map's.
+      mls_community: m.community_name || null,
+      mls_subdivision: m.subdivision || null,
+      mls_neighborhood: m.neighborhood || null,
       property_type: f?.property_type || m.property_sub_type,
       beds: m.beds_total,
       baths: m.baths_total,
@@ -395,8 +532,8 @@ export async function GET(request) {
       year_built: m.year_built,
       last_sale_date: f?.last_sale_date || m.last_close_date,
       last_sale_price: f?.last_sale_price ?? m.last_close_price,
-      lat: m.lat,
-      lng: m.lng,
+      lat: m.best_lat ?? m.lat,
+      lng: m.best_lng ?? m.lng,
       owner_names: mail.owner_names || null,
       mail_address_line: mail.mail_address_line || null,
       mail_city: mail.mail_city || null,
@@ -418,22 +555,15 @@ export async function GET(request) {
     };
   });
 
-  // ---- headline counts, independent of the current page ----
+  // ---- headline counts, started above, collected here ----
   const totals = {};
-  try {
-    const { count } = await supabaseAdmin.from('mls_parcels')
-      .select('group_key', { count: 'exact', head: true }).or(zipFilter);
-    totals.all = count ?? 0;
-    const { count: withApn } = await supabaseAdmin.from('mls_parcels')
-      .select('group_key', { count: 'exact', head: true }).or(zipFilter)
-      .not('apn_normalized', 'is', null);
-    totals.with_apn = withApn ?? 0;
-  } catch { /* counts are a nicety; the table still renders without them */ }
-  try {
-    const { count } = await farmDb().from('properties')
-      .select('apn', { count: 'exact', head: true });
-    totals.farm = count ?? 0;
-  } catch { totals.farm = 0; }
+  {
+    // A nicety: if any of them failed, the table still renders without it.
+    const [all, withApn, farmCount] = (await totalsPromise) || [];
+    if (all && !all.error) totals.all = all.count ?? 0;
+    if (withApn && !withApn.error) totals.with_apn = withApn.count ?? 0;
+    totals.farm = farmCount && !farmCount.error ? (farmCount.count ?? 0) : 0;
+  }
 
   // `source` narrows to what the farm has. With an empty farm the honest answer
   // is an empty list, not a silent fallback to every MLS parcel.
@@ -608,6 +738,22 @@ async function runUpload(body) {
 
   // ---- 3. properties: merge, never blank out what is already known ----
   const apns = [...new Set(placed.map((r) => r.apn))];
+
+  // The community comes from the map, not from the file. A title or skip-trace
+  // export has its own "subdivision" / "community" column; it stays in the raw
+  // import and goes no further. See the community rule at the top of this file.
+  const mappedCommunity = new Map();
+  for (const part of chunked(apns)) {
+    const { data, error } = await supabaseAdmin
+      .from('parcel_communities').select('apn,community').in('apn', part);
+    if (error) {
+      notes.push(error.code === '42P01' || error.code === 'PGRST205'
+        ? 'Communities were left blank: run add_parcel_communities.sql and tools/match_parcel_communities.cjs. They are never filled from the file\'s own community column.'
+        : 'Community lookup unavailable: ' + error.message);
+      break;
+    }
+    for (const r of data || []) if (r.community) mappedCommunity.set(apnKey(r.apn), r.community);
+  }
   const existing = new Map();
   for (const part of chunked(apns)) {
     const { data, error } = await db.from('properties').select('*').in('apn', part);
@@ -631,9 +777,13 @@ async function runUpload(body) {
       city: keep(r.city, prev?.city),
       state: r.state || prev?.state || 'CA',
       zip: keep(r.zip, prev?.zip),
+      // farm.properties.area is a coarse internal bucket with its own checked
+      // enum (carmel_valley / del_mar / rancho_santa_fe / other) that the mail
+      // views read. It is NOT the map's area -- that is
+      // parcel_communities.area, and that is the one the page shows.
       area: areaForZip(r.zip || prev?.zip) || prev?.area || 'other',
-      community: keep(r.community, prev?.community),
-      property_type: keep(propertyType(r.raw?.['Property Type'] || r.raw?.['Land Use'] || r.community), prev?.property_type),
+      community: mappedCommunity.get(apn) || prev?.community || null,
+      property_type: keep(propertyType(r.raw?.['Property Type'] || r.raw?.['Land Use']), prev?.property_type),
       beds: keep(r.beds, prev?.beds),
       baths: keep(r.baths, prev?.baths),
       living_sqft: keep(r.living_sqft, prev?.living_sqft),
