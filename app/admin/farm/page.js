@@ -7,6 +7,9 @@ import { supabaseBrowser } from '../../../lib/supabase-browser';
 // them in the Main Database at all.
 import { RealGeeksLeads, RealGeeksStyle } from '../../../components/admin/RealGeeksLeads';
 import { RealScoutLeads } from '../../../components/admin/RealScoutLeads';
+// Cutting the file up happens in the browser, next to the parser that reads it,
+// so the two can never disagree about where the header is.
+import { splitFarmCsv } from '../../../lib/farm/import';
 
 // The Main Database: one row per parcel, keyed by APN. It merges the homeowner
 // database (farm schema) with every parcel seen in an MLS export, so the page
@@ -73,7 +76,8 @@ const EMPTY = {
   sqftMin: '', sqftMax: '', beds: '', baths: '', builtFrom: '', builtTo: '',
   subTypes: [], lists: [], tags: [], source: 'all',
   // Which lead sources must point at a parcel for it to show: any of
-  // ['realscout', 'realgeeks'], or ['none'] for the parcels no lead points at.
+  // ['realscout', 'realgeeks'], '-realscout' / '-realgeeks' for the ones that
+  // must NOT, or ['none'] for the parcels no lead points at.
   leads: [],
 };
 
@@ -86,8 +90,8 @@ const EMPTY = {
 const DEFAULT_FILTERS = { ...EMPTY, zip: '92130', mapped: ['Sterling'] };
 
 // "Has a lead" is a fixed little list rather than something fetched: there are
-// only ever these three answers, and asking the server for them would be a
-// round trip to be told what we already know.
+// only ever these answers, and asking the server for them would be a round trip
+// to be told what we already know.
 // What the page opens on: the usual view, unless a ?q= arrived on the URL.
 function openingFilters() {
   if (typeof window === 'undefined') return DEFAULT_FILTERS;
@@ -97,11 +101,33 @@ function openingFilters() {
   return q ? { ...EMPTY, q } : DEFAULT_FILTERS;
 }
 
+// Both directions, because "everyone in RealScout who is not already in Real
+// Geeks" is the list a campaign is actually built from. Picking several of the
+// "has" options widens the answer (either one counts); picking a "not in"
+// narrows it, and they stack: Has a RealScout contact + Not in Real Geeks is
+// the homes only RealScout knows.
 const LEAD_OPTIONS = [
   { value: 'realscout', label: 'Has a RealScout contact' },
   { value: 'realgeeks', label: 'Has a Real Geeks lead' },
+  { value: '-realscout', label: 'Not in RealScout' },
+  { value: '-realgeeks', label: 'Not in Real Geeks' },
   { value: 'none', label: 'No lead at all' },
 ];
+
+// Keep the picks from contradicting each other: a parcel cannot both have a
+// RealScout contact and not have one, and "No lead at all" already says
+// everything the others could. Resolved in favour of what was just clicked, so
+// clicking never does nothing.
+function normalizeLeads(prev, next) {
+  const added = next.filter((v) => !prev.includes(v));
+  if (added.includes('none')) return ['none'];
+  let out = added.length ? next.filter((v) => v !== 'none') : next;
+  for (const a of added) {
+    const opposite = a.startsWith('-') ? a.slice(1) : '-' + a;
+    out = out.filter((v) => v !== opposite);
+  }
+  return out;
+}
 
 // Typed date entry, three boxes, as on the Off Market search. A date picker
 // is slower than typing when the date is already known.
@@ -514,7 +540,8 @@ function Table({ token }) {
             lookup rather than something computed per search. */}
         <MultiSelect placeholder="Any lead"
           options={LEAD_OPTIONS}
-          selected={draft.leads} onChange={set('leads')} />
+          selected={draft.leads}
+          onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
 
         <button className="f-searchbtn" type="submit" disabled={loading}>
           {loading ? 'Searching…' : 'Search'}
@@ -636,6 +663,28 @@ const SOURCES_IN = [
   ['manual', 'Hand-built list'],
 ];
 
+// How many rows go in one request. Vercel refuses a request body over 4.5 MB
+// outright, and a 19,000-row owner export is about 5 MB, so a whole file was
+// never reaching the code: the 413 it answered with is plain text, reading it
+// as JSON threw, and the page showed its catch-all "Upload error." A thousand
+// rows is roughly 150 KB and a few seconds of work -- well inside both the
+// size limit and the function's time limit, whatever the file turns out to be.
+// Measured on the 19,000-row owner export: looking up 1,000 addresses against
+// the county points took 8.7 seconds on a cold connection, which is already
+// past the platform's own 10-second default, so the piece is half that.
+const CHUNK_ROWS = 500;
+
+// A reply that isn't JSON is the platform answering, not the route: say what it
+// was rather than losing it in a catch.
+async function readReply(res) {
+  const text = await res.text();
+  try { return JSON.parse(text); } catch { /* not JSON: fall through */ }
+  if (res.status === 413) {
+    return { ok: false, error: 'That piece of the file was still too big for one request (413). Fewer rows per request would fix it.' };
+  }
+  return { ok: false, error: `The server answered ${res.status} with something that wasn't JSON${res.status === 504 ? ' — it ran out of time' : ''}.` };
+}
+
 function UploadTab({ token }) {
   const [dragOver, setDragOver] = useState(false);
   const [results, setResults] = useState([]);   // [{filename, status, summary, error}]
@@ -663,22 +712,47 @@ function UploadTab({ token }) {
     const files = Array.from(fileList).filter((f) => /\.csv$/i.test(f.name));
     if (!files.length) return;
     for (const file of files) {
-      setResults((rs) => [...rs, { filename: file.name, status: 'working' }]);
+      setResults((rs) => [...rs, { filename: file.name, status: 'working', done: 0, total: 0 }]);
+      const mark = (fields) => setResults((rs) => rs.map((r) => (
+        r.filename === file.name && r.status === 'working' ? { ...r, ...fields } : r)));
       try {
         const text = await file.text();
-        const res = await fetch('/api/farm', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-          body: JSON.stringify({ action: 'upload_csv', filename: file.name, csv_text: text, name: uploadName.trim(), source }),
-        });
-        const j = await res.json();
+        const { chunks, totalRows } = splitFarmCsv(text, CHUNK_ROWS);
+        mark({ total: totalRows });
+
+        // One batch, however many requests it takes. The first makes it; the
+        // rest name it, so the import reads as one file in the list below.
+        let batchId = null;
+        let summary = null;
+        let failure = null;
+        let done = 0;
+        for (const part of chunks) {
+          const res = await fetch('/api/farm', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body: JSON.stringify({
+              action: 'upload_csv', filename: file.name, csv_text: part.text,
+              name: uploadName.trim(), source,
+              batch_id: batchId, row_offset: part.row_offset,
+            }),
+          });
+          const j = await readReply(res);
+          if (!j.ok) { failure = j.error || 'Upload failed.'; summary = j.summary || summary; break; }
+          batchId = j.summary?.batch_id || batchId;
+          summary = j.summary;
+          done += part.rows;
+          mark({ done });
+        }
+
         setResults((rs) => rs.map((r) => (r.filename === file.name && r.status === 'working')
-          ? (j.ok ? { ...r, status: 'ok', summary: j.summary } : { ...r, status: 'error', error: j.error || 'Upload failed.', summary: j.summary })
+          ? (failure
+            ? { ...r, status: 'error', error: failure, summary, done, total: totalRows }
+            : { ...r, status: 'ok', summary })
           : r));
-        if (j.ok) loadPastUploads();
-      } catch {
+        if (!failure) loadPastUploads();
+      } catch (e) {
         setResults((rs) => rs.map((r) => (r.filename === file.name && r.status === 'working')
-          ? { ...r, status: 'error', error: 'Upload error.' } : r));
+          ? { ...r, status: 'error', error: e.message || 'Upload error.' } : r));
       }
     }
   };
@@ -722,7 +796,13 @@ function UploadTab({ token }) {
           {results.slice().reverse().map((r, i) => (
             <div className={'f-result' + (r.status === 'error' ? ' err' : '')} key={i}>
               <div className="f-resultname">{r.filename}</div>
-              {r.status === 'working' && <div className="f-resultstat">Uploading…</div>}
+              {r.status === 'working' && (
+                <div className="f-resultstat">
+                  {r.total
+                    ? `Uploading… ${r.done.toLocaleString()} of ${r.total.toLocaleString()} rows`
+                    : 'Reading the file…'}
+                </div>
+              )}
               {r.status === 'error' && <div className="f-resultstat">{r.error}</div>}
               {r.summary && (
                 <>

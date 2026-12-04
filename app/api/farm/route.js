@@ -301,12 +301,20 @@ export async function GET(request) {
   const filterListIds = splitCsv(url.searchParams.get('filter_list_id'));
 
   // "Parcels where I already know the owner": ?lead=realscout&lead=realgeeks
-  // narrows to parcels a lead has been matched to, and ?lead=none to the ones
-  // no lead points at. The match itself is made in lib/leadmatch.js and stored,
-  // so this is a lookup rather than a computation.
+  // narrows to parcels a lead has been matched to, ?lead=-realgeeks to the ones
+  // no Real Geeks lead points at, and ?lead=none to the ones neither source
+  // points at. The match itself is made in lib/leadmatch.js and stored, so this
+  // is a lookup rather than a computation.
+  //
+  // Several sources asked for together widen (either one counts); each
+  // exclusion narrows, and they combine -- lead=realscout&lead=-realgeeks is
+  // the homes RealScout knows and Real Geeks does not.
   const leadFilter = url.searchParams.getAll('lead').filter(Boolean);
   const wantNoLead = leadFilter.includes('none');
   const leadSources = leadFilter.filter((v) => LEAD_SOURCES.includes(v));
+  const leadExcluded = leadFilter
+    .filter((v) => v.startsWith('-') && LEAD_SOURCES.includes(v.slice(1)))
+    .map((v) => v.slice(1));
 
   const warnings = [];
 
@@ -402,7 +410,10 @@ export async function GET(request) {
       if (wantNoLead) sel = sel.eq('has_realscout', false).eq('has_realgeeks', false);
       else if (leadSources.length === 1) sel = sel.eq('has_' + leadSources[0], true);
       else if (leadSources.length > 1) sel = sel.or('has_realscout.eq.true,has_realgeeks.eq.true');
-    } else if (leadSources.length || wantNoLead) {
+      // Each exclusion is its own AND: asked for both, a parcel must be in
+      // neither, which is what "no lead at all" says in the long way round.
+      for (const s2 of new Set(leadExcluded)) sel = sel.eq('has_' + s2, false);
+    } else if (leadSources.length || leadExcluded.length || wantNoLead) {
       warnings.push('The lead filter needs add_mls_parcels_mapped_view.sql to be run again — it adds the column that answers it.');
     }
 
@@ -673,13 +684,22 @@ export async function POST(request) {
   return NextResponse.json(payload, { status });
 }
 
+// An owner file arrives as dozens of requests, each looking a few hundred
+// addresses up against the county's address points before it writes anything.
+// The platform's default is ten seconds, which a cold lookup alone can use.
+export const maxDuration = 60;
+
 // The import itself, with the authorization peeled off, so the data path can be
 // exercised directly against a real file.
-async function runUpload(body) {
+export async function runUpload(body) {
   const fail = (error, status = 400, extra = {}) => ({ status, payload: { ok: false, error, ...extra } });
 
   const csvText = (body.csv_text || '').toString();
   const filename = (body.filename || 'upload.csv').toString().slice(0, 200);
+  // A big file arrives in pieces: the first request makes the batch, the rest
+  // name it. See splitFarmCsv in lib/farm/import.js for why.
+  const batchIdIn = (body.batch_id || '').toString().trim() || null;
+  const rowOffset = Math.max(0, Number(body.row_offset) || 0);
   const name = (body.name || '').toString().trim().slice(0, 200);
   const source = ['title', 'county', 'mls', 'realgeeks', 'homesez', 'mojo', 'email', 'manual', 'other']
     .includes(body.source) ? body.source : 'title';
@@ -696,20 +716,24 @@ async function runUpload(body) {
   const notes = [];
 
   // ---- 1. the file itself, kept verbatim ----
-  const { data: batch, error: batchErr } = await db.from('import_batches')
-    .insert({ source, file_name: [name, filename].filter(Boolean).join(' — '), row_count: parsed.rows.length })
-    .select('id').single();
-  if (batchErr) {
-    const fix = batchErr.code === '42P01'
-      ? 'The farm schema is not installed. Run add_farm_schema.sql in the Supabase SQL editor.'
-      : batchErr.message;
-    return fail(fix, 503, { code: batchErr.code });
+  let batchId = batchIdIn;
+  if (!batchId) {
+    const { data: batch, error: batchErr } = await db.from('import_batches')
+      .insert({ source, file_name: [name, filename].filter(Boolean).join(' — '), row_count: parsed.rows.length })
+      .select('id').single();
+    if (batchErr) {
+      const fix = batchErr.code === '42P01'
+        ? 'The farm schema is not installed. Run add_farm_schema.sql in the Supabase SQL editor.'
+        : batchErr.message;
+      return fail(fix, 503, { code: batchErr.code });
+    }
+    batchId = batch.id;
   }
-  const batchId = batch.id;
 
   for (const part of chunked(parsed.rows, 500)) {
     const { error } = await db.from('import_rows').insert(
-      part.map((r) => ({ batch_id: batchId, row_number: r.row_number, data: r.raw })),
+      // Numbered as the line of the whole file, not of the piece it arrived in.
+      part.map((r) => ({ batch_id: batchId, row_number: r.row_number + rowOffset, data: r.raw })),
     );
     if (error) { notes.push('Some raw rows could not be stored: ' + error.message); break; }
   }
@@ -988,9 +1012,52 @@ async function runUpload(body) {
 
   // The whole summary rides along in notes: import_batches has no columns for
   // it, and a count nobody can look up later is a count nobody trusts.
+  //
+  // When the file came in pieces, what is stored and what is shown is the
+  // whole file's total, not the last piece's -- otherwise a 19,000-row import
+  // would report the 987 rows that happened to be in the final request.
+  let stored = summary;
+  let storedRows = parsed.rows.length;
+  if (batchIdIn) {
+    const { data: prev } = await db.from('import_batches')
+      .select('row_count,notes').eq('id', batchId).single();
+    let prevSummary = null;
+    try { prevSummary = prev?.notes ? JSON.parse(prev.notes) : null; } catch { prevSummary = null; }
+    stored = mergeSummaries(prevSummary, summary);
+    storedRows = (Number(prev?.row_count) || 0) + parsed.rows.length;
+  }
   await db.from('import_batches')
-    .update({ row_count: parsed.rows.length, notes: JSON.stringify(summary) })
+    .update({ row_count: storedRows, notes: JSON.stringify(stored) })
     .eq('id', batchId);
 
-  return { status: 200, payload: { ok: true, summary } };
+  return { status: 200, payload: { ok: true, summary: stored } };
+}
+
+// Counts add up across the pieces of one file; the things that describe the
+// file itself -- its header row, which columns were recognised, the sample --
+// are the same in every piece, so the first piece's are kept.
+const SUMMED = [
+  'read', 'usable', 'rejected', 'with_owner', 'with_mailing', 'owner_elsewhere',
+  'trusts', 'entities', 'with_sale_date', 'with_apn', 'needs_apn_lookup',
+  'with_phone', 'with_email', 'litigators', 'dnc_phones',
+  'properties_inserted', 'properties_updated', 'apn_from_address',
+  'apn_from_sangis', 'apn_from_mls', 'unplaced',
+  'owners_added', 'owners_matched', 'owners_updated', 'contacts_added',
+];
+
+function mergeSummaries(prev, next) {
+  if (!prev) return next;
+  const out = { ...prev, ...next };
+  for (const k of SUMMED) out[k] = (Number(prev[k]) || 0) + (Number(next[k]) || 0);
+  out.reasons = { ...(prev.reasons || {}) };
+  for (const [k, n] of Object.entries(next.reasons || {})) out.reasons[k] = (out.reasons[k] || 0) + n;
+  // A note says what happened to the file, so each distinct one is worth
+  // keeping once however many pieces it happened in.
+  out.notes = [...new Set([...(prev.notes || []), ...(next.notes || [])])];
+  out.problems = [...new Set([...(prev.problems || []), ...(next.problems || [])])];
+  out.unmapped = [...new Set([...(prev.unmapped || []), ...(next.unmapped || [])])];
+  out.mapped = prev.mapped || next.mapped;
+  out.header_row = prev.header_row ?? next.header_row;
+  out.sample = (prev.sample && prev.sample.length) ? prev.sample : next.sample;
+  return out;
 }
