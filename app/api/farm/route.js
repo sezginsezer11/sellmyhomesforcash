@@ -4,7 +4,7 @@ import { farmDb } from '../../../lib/farm/db';
 // Shared with the lead matcher: the same address must resolve to the same
 // parcel during an upload and on screen.
 import { resolveApnsByAddress, apnKey, chunked } from '../../../lib/farm/resolve-apn';
-import { matchedApns, LEAD_SOURCES } from '../../../lib/leadmatch';
+import { LEAD_SOURCES } from '../../../lib/leadmatch';
 import { parseFarmCsv, summarize, classifyOwner } from '../../../lib/farm/import';
 
 // ===== Main Database =====
@@ -84,7 +84,8 @@ const PARCEL_FIELDS = [
 // screen with no community and no owner, which is what happened to 11 of the
 // 25 parcels the MLS tagged Sterling.
 const MAPPED_FIELDS = PARCEL_FIELDS +
-  ',resolved_apn,map_community,map_area,map_tested,map_coord_source,best_lat,best_lng';
+  ',resolved_apn,map_community,map_area,map_tested,map_coord_source,best_lat,best_lng' +
+  ',has_realscout,has_realgeeks';
 
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
@@ -328,27 +329,6 @@ export async function GET(request) {
     }
   }
 
-  // The APNs a lead points at. Fetched once, before the query is built, and
-  // passed to the database as a list: lead_parcel_matches is a separate table
-  // and PostgREST has no sub-selects.
-  let leadApns = null;
-  if (leadSources.length || wantNoLead) {
-    const { apns, error } = await matchedApns(leadSources.length ? leadSources : undefined);
-    if (error) {
-      warnings.push(error.code === '42P01' || error.code === 'PGRST205'
-        ? 'Lead matching is not set up yet: run add_lead_parcel_matches.sql, then press Match on the RealScout or Real Geeks tab.'
-        : 'Lead filter ignored: ' + error.message);
-    } else {
-      leadApns = [...apns];
-      // Past a few thousand this becomes a URL no server will accept. Say so
-      // rather than truncating the list and returning the wrong parcels.
-      if (leadApns.length > 4000) {
-        warnings.push('Too many matched parcels to filter on (' + leadApns.length + '); the lead filter was ignored.');
-        leadApns = null;
-      }
-    }
-  }
-
   // ---- the parcel page, filtered and counted by the database ----
   const build = (table, withMap) => {
     let sel = supabaseAdmin
@@ -409,15 +389,16 @@ export async function GET(request) {
     if (tagIn.length) sel = sel.in('tag', tagIn);
     if (listGroupKeys) sel = sel.in('group_key', listGroupKeys);
 
-    // The APN a lead was matched to is the resolved one, so a parcel whose MLS
-    // export carried no APN is still found here.
-    if (leadApns) {
-      const col = withMap ? 'resolved_apn' : 'apn_normalized';
-      if (wantNoLead) {
-        if (leadApns.length) sel = sel.not(col, 'in', '(' + leadApns.join(',') + ')');
-      } else {
-        sel = leadApns.length ? sel.in(col, leadApns) : sel.eq(col, '0');
-      }
+    // Whether a lead points at this parcel is a column on the view, so the
+    // database filters and counts it like any other. It was briefly a list of
+    // matched APNs sent in the URL, which failed the moment there were more
+    // than about a thousand of them.
+    if (withMap) {
+      if (wantNoLead) sel = sel.eq('has_realscout', false).eq('has_realgeeks', false);
+      else if (leadSources.length === 1) sel = sel.eq('has_' + leadSources[0], true);
+      else if (leadSources.length > 1) sel = sel.or('has_realscout.eq.true,has_realgeeks.eq.true');
+    } else if (leadSources.length || wantNoLead) {
+      warnings.push('The lead filter needs add_mls_parcels_mapped_view.sql to be run again — it adds the column that answers it.');
     }
 
     if (q) {
@@ -575,6 +556,8 @@ export async function GET(request) {
       year_built: m.year_built,
       last_sale_date: f?.last_sale_date || m.last_close_date,
       last_sale_price: f?.last_sale_price ?? m.last_close_price,
+      has_realscout: m.has_realscout === true,
+      has_realgeeks: m.has_realgeeks === true,
       lat: m.best_lat ?? m.lat,
       lng: m.best_lng ?? m.lng,
       owner_names: mail.owner_names || null,

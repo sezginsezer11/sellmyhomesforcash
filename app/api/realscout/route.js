@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../lib/supabase';
 import { geocodeAddress } from '../../../lib/sheets';
-import { matchesForLeads, matchedLeadIds } from '../../../lib/leadmatch';
+import { matchesForLeads } from '../../../lib/leadmatch';
 
 // Server-side proxy to the RealScout Agent API — the token lives only in
 // this process's env (REALSCOUT_API_TOKEN), never sent to the browser.
@@ -233,15 +233,9 @@ export async function GET(request) {
       // 'yes' / 'no': whether this contact has been matched to a parcel in the
       // Main Database, by address or by email.
       const matchFilter = ['yes', 'no'].includes(url.searchParams.get('match')) ? url.searchParams.get('match') : '';
-      let matchIds = [];
-      if (matchFilter) {
-        const { ids, error: mErr } = await matchedLeadIds('realscout');
-        if (mErr) return NextResponse.json({ ok: false, error: 'Run add_lead_parcel_matches.sql in the Supabase SQL editor first.' });
-        matchIds = [...ids];
-      }
 
       const buildQuery = () => {
-        let q = supabaseAdmin.from('realscout_contacts').select('*');
+        let q = supabaseAdmin.from('v_realscout_contacts').select('*');
         if (name) q = q.or(`first_name.ilike.%${escLike(name)}%,last_name.ilike.%${escLike(name)}%,email.ilike.%${escLike(name)}%`);
         if (address) q = q.or(`street.ilike.%${escLike(address)}%,city.ilike.%${escLike(address)}%`);
         if (zips.length) q = q.in('zipcode', zips);
@@ -253,11 +247,10 @@ export async function GET(request) {
         // JSON.stringify, not the bare array: supabase-js renders an array
         // argument as a Postgres array literal ({a,b}), which jsonb rejects.
         if (tags.length && tagMode === 'all') q = q.contains('tags', JSON.stringify(tags));
-        // Matched ids as a list, since lead_parcel_matches is a separate table
-        // and PostgREST has no sub-selects. It is the matched count, not the
-        // contact count, so the URL stays short.
-        if (matchFilter === 'yes') q = matchIds.length ? q.in('id', matchIds) : q.eq('id', '\u0000none');
-        else if (matchFilter === 'no' && matchIds.length) q = q.not('id', 'in', '(' + matchIds.map((i) => '"' + i + '"').join(',') + ')');
+        // has_match is a column on v_realscout_contacts, so the database
+        // answers it. Sending the matched ids in the URL was the first
+        // attempt and does not survive 1,379 of them.
+        if (matchFilter) q = q.eq('has_match', matchFilter === 'yes');
         // id as a tiebreak keeps paging stable — without it rows with equal
         // sort values can repeat or vanish across page boundaries.
         return q.order(sort, { ascending: false, nullsFirst: false }).order('id', { ascending: true });

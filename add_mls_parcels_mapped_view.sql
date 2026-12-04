@@ -1,5 +1,6 @@
 -- Run this in Supabase > SQL Editor for the sellmyhomesforcash project.
--- Run add_parcel_communities.sql first. Safe to re-run: it rebuilds the view.
+-- Run add_parcel_communities.sql and add_lead_parcel_matches.sql first.
+-- Safe to re-run: it rebuilds the view.
 -- ===== mls_parcels, with the community and area from Sez's map attached =====
 --
 -- Without this view the Main Database has to read parcel_communities for each
@@ -54,7 +55,21 @@ select
   -- The best coordinate available: the county's address point where there is
   -- one (3.2 m from Google's at the median), otherwise the MLS geocode.
   coalesce(pc.lat, p.lat) as best_lat,
-  coalesce(pc.lng, p.lng) as best_lng
+  coalesce(pc.lng, p.lng) as best_lng,
+
+  -- Whether a lead points at this parcel, answered by the database rather
+  -- than by handing it a list of APNs. The list was the first attempt and it
+  -- does not survive contact with real data: 1,321 matched parcels makes a
+  -- URL of about 17 KB, and the request simply fails. A boolean the database
+  -- can also sort and count on costs nothing by comparison.
+  exists (
+    select 1 from public.lead_parcel_matches lm
+    where lm.apn = coalesce(p.apn_normalized, sa.apn) and lm.source = 'realscout'
+  ) as has_realscout,
+  exists (
+    select 1 from public.lead_parcel_matches lm
+    where lm.apn = coalesce(p.apn_normalized, sa.apn) and lm.source = 'realgeeks'
+  ) as has_realgeeks
 from public.mls_parcels p
 left join lateral (
   select s.apn
@@ -78,7 +93,9 @@ select
   count(*) filter (where map_tested and map_community is null) as outside_every_boundary,
   count(*) filter (where not map_tested)         as not_tested,
   count(*) filter (where apn_normalized is null and resolved_apn is not null) as apn_recovered,
-  count(*) filter (where best_lat is not null)   as with_a_coordinate
+  count(*) filter (where best_lat is not null)   as with_a_coordinate,
+  count(*) filter (where has_realscout)          as with_a_realscout_contact,
+  count(*) filter (where has_realgeeks)          as with_a_realgeeks_lead
 from public.mls_parcels_mapped
 where postal_code like '92130%'
    or postal_code like '92067%'
