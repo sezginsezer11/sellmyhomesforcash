@@ -178,6 +178,11 @@ if (require.main === module) {
     if (!dryRun) {
       const { count } = await db.from('sangis_address_points').select('id', { count: 'exact', head: true });
       console.log('rows in table now:', count);
+
+      // These points ARE the county half of the Main Database, so a fresh load
+      // means the stored parcel list is out of date until it is rebuilt.
+      const { data, error } = await db.rpc('refresh_parcel_universe');
+      console.log('parcel list     :', error ? 'NOT rebuilt — ' + error.message : data);
     }
   })().catch((e) => { console.error('ERR', e.message); process.exit(1); });
 }

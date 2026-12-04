@@ -3,6 +3,9 @@ import { supabaseAdmin } from '../../../lib/supabase';
 import { parseMlsCsv } from '../../../lib/mls';
 import { geocodeAddress } from '../../../lib/sheets';
 import { parseKml, matchCommunity } from '../../../lib/kml';
+// An upload is the only thing that adds parcels, so it is the only thing that
+// has to rebuild the stored list of them.
+import { refreshParcelUniverse } from '../../../lib/parcel-universe';
 
 // Geocodes a batch concurrently (a few at a time) instead of one address at a
 // time — each address is otherwise 2-4 sequential network round trips (cache
@@ -467,6 +470,9 @@ export async function POST(request) {
 
       const { error } = await supabaseAdmin.from('mls_listings').insert(insert);
       if (error) { console.error(error); return NextResponse.json({ ok: false, error: 'Could not save.' }, { status: 500 }); }
+      // A hand-entered sale is a parcel the county half may be holding as
+      // never listed; the rebuild moves it across.
+      await refreshParcelUniverse();
       return NextResponse.json({ ok: true, mls_number: insert.mls_number });
     }
 
@@ -475,6 +481,7 @@ export async function POST(request) {
       if (!mlsNumber.startsWith('MANUAL-')) return NextResponse.json({ ok: false, error: 'Invalid.' }, { status: 400 });
       const { error } = await supabaseAdmin.from('mls_listings').delete().eq('mls_number', mlsNumber);
       if (error) { console.error(error); return NextResponse.json({ ok: false, error: 'Could not remove.' }, { status: 500 }); }
+      await refreshParcelUniverse();
       return NextResponse.json({ ok: true });
     }
 
@@ -604,6 +611,11 @@ export async function POST(request) {
 
     const summary = { read: totalDataRows, inserted, updated, skipped, flagged };
     await recordUpload(summary);
+    // New parcels have to reach the Main Database's stored list, or a home
+    // uploaded today is missing from the county half until something else
+    // rebuilds it.
+    const refreshed = await refreshParcelUniverse();
+    if (refreshed.note) summary.note = refreshed.note;
     return NextResponse.json({ ok: true, summary });
   } catch (e) {
     console.error('market-data POST error:', e);
