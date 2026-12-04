@@ -32,6 +32,10 @@ const STATUS_LABEL = {
 
 const SOURCES = [
   ['all', 'All parcels'],
+  // The two halves of the parcel list: homes the MLS has seen, and homes only
+  // the county knows -- bought once and never sold again.
+  ['listed', 'Listed at some point'],
+  ['unlisted', 'Never listed'],
   ['farm', 'In homeowner database'],
   ['mls', 'MLS only (not imported)'],
   ['owned', 'Has owner on file'],
@@ -592,7 +596,9 @@ function Table({ token }) {
                     <td>
                       <span className={'f-pill f-' + r.source}>
                         {r.source === 'both' ? 'Imported + MLS'
-                          : r.source === 'farm' ? 'Imported' : 'MLS only'}
+                          : r.source === 'farm' ? 'Imported'
+                          : r.source === 'county' ? 'Never listed'
+                          : 'MLS only'}
                       </span>
                     </td>
                   </tr>

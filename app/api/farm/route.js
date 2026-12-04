@@ -85,7 +85,7 @@ const PARCEL_FIELDS = [
 // 25 parcels the MLS tagged Sterling.
 const MAPPED_FIELDS = PARCEL_FIELDS +
   ',resolved_apn,map_community,map_area,map_tested,map_coord_source,best_lat,best_lng' +
-  ',has_realscout,has_realgeeks';
+  ',has_realscout,has_realgeeks,parcel_source';
 
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
@@ -266,7 +266,7 @@ export async function GET(request) {
   }
 
   const q = (url.searchParams.get('q') || '').trim();
-  const source = url.searchParams.get('source') || 'all';   // all | farm | mls | owned
+  const source = url.searchParams.get('source') || 'all';   // all | farm | mls | owned | listed | unlisted
   const sortKey = SORTABLE[url.searchParams.get('sort')] ? url.searchParams.get('sort') : 'address';
   const dirParam = url.searchParams.get('dir');
   const ascending = dirParam === 'asc' ? true : dirParam === 'desc' ? false : SORTABLE[sortKey].asc;
@@ -388,6 +388,11 @@ export async function GET(request) {
     if (subTypes.length) sel = sel.in('property_sub_type', subTypes);
     if (tagIn.length) sel = sel.in('tag', tagIn);
     if (listGroupKeys) sel = sel.in('group_key', listGroupKeys);
+
+    // Listed as against never listed. Done in the database rather than over
+    // the fetched page, so the matched count is the real one.
+    if (withMap && source === 'listed') sel = sel.eq('parcel_source', 'mls');
+    if (withMap && source === 'unlisted') sel = sel.eq('parcel_source', 'county');
 
     // Whether a lead points at this parcel is a column on the view, so the
     // database filters and counts it like any other. It was briefly a list of
@@ -577,7 +582,10 @@ export async function GET(request) {
       hoa_fee_frequency: m.hoa_fee_frequency,
       mello_roos_annual: m.mello_roos_annual,
       mls_flagged: m.flagged,
-      source: f ? 'both' : 'mls',
+      // 'county' means San Diego County records this home and the MLS never
+      // has: no listing, no price, no history, because there has not been one.
+      never_listed: m.parcel_source === 'county',
+      source: f ? 'both' : (m.parcel_source === 'county' ? 'county' : 'mls'),
     };
   });
 
