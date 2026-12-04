@@ -85,7 +85,8 @@ const PARCEL_FIELDS = [
 // 25 parcels the MLS tagged Sterling.
 const MAPPED_FIELDS = PARCEL_FIELDS +
   ',resolved_apn,map_community,map_area,map_tested,map_coord_source,best_lat,best_lng' +
-  ',has_realscout,has_realgeeks,parcel_source';
+  ',has_realscout,has_realgeeks,parcel_source' +
+  ',in_homeowner_db,has_owner,has_phone,has_email,has_callable_phone';
 
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
@@ -257,6 +258,60 @@ export async function GET(request) {
     return NextResponse.json({ uploads });
   }
 
+  // ---- everything known about one home ----
+  //
+  // The table shows one line per parcel, which is all it can; this is what
+  // opening that line asks for. Phone numbers and email addresses are
+  // deliberately NOT part of the list query -- there are 79,000 of them, and
+  // fetching them for a hundred rows to show none of them would be waste.
+  const detailApn = apnKey(url.searchParams.get('detail') || '');
+  if (detailApn) {
+    const db = farmDb();
+    const out = { apn: detailApn, property: null, owners: [], warnings: [] };
+    try {
+      const [{ data: prop }, { data: links }] = await Promise.all([
+        db.from('properties').select('*').eq('apn', detailApn).maybeSingle(),
+        db.from('property_owners').select('owner_id,is_current').eq('apn', detailApn),
+      ]);
+      out.property = prop || null;
+      const ownerIds = [...new Set((links || []).map((l) => l.owner_id))];
+      if (ownerIds.length) {
+        const [{ data: owners }, { data: contacts, error: contactErr }] = await Promise.all([
+          db.from('owners').select('*').in('id', ownerIds),
+          db.from('owner_contacts').select('owner_id,kind,value,label,dnc,rank').in('owner_id', ownerIds),
+        ]);
+        // The contacts table arrived in a later migration than owners did, so
+        // say which half is missing rather than showing an owner with no way
+        // to reach them and letting it look like there is none.
+        if (contactErr) {
+          out.warnings.push(contactErr.code === '42P01' || contactErr.code === 'PGRST205'
+            ? 'Phone numbers and emails are not stored yet: run add_farm_owner_contacts.sql, then upload the owner file again.'
+            : 'Phone numbers and emails unavailable: ' + contactErr.message);
+        }
+        const byOwner = new Map();
+        for (const c of contacts || []) {
+          if (!byOwner.has(c.owner_id)) byOwner.set(c.owner_id, []);
+          byOwner.get(c.owner_id).push(c);
+        }
+        const rank = (c) => (c.rank == null ? 99 : c.rank);
+        out.owners = (owners || []).map((o) => {
+          const mine = byOwner.get(o.id) || [];
+          return {
+            ...o,
+            is_current: (links || []).find((l) => l.owner_id === o.id)?.is_current ?? null,
+            // Numbered as the file numbered them: Phone 1 first, because the
+            // export puts the most likely number there.
+            phones: mine.filter((c) => c.kind === 'phone').sort((a, b) => rank(a) - rank(b)),
+            emails: mine.filter((c) => c.kind === 'email').sort((a, b) => rank(a) - rank(b)),
+          };
+        });
+      }
+    } catch (e) {
+      return NextResponse.json({ error: e.message || 'Could not read the homeowner database.' }, { status: 500 });
+    }
+    return NextResponse.json(out);
+  }
+
   if (url.searchParams.get('options') === '1') {
     const opts = await filterOptions();
     if (opts.error) {
@@ -315,6 +370,21 @@ export async function GET(request) {
   const leadExcluded = leadFilter
     .filter((v) => v.startsWith('-') && LEAD_SOURCES.includes(v.slice(1)))
     .map((v) => v.slice(1));
+
+  // "Whose owner I can actually reach": ?contact=phone&contact=email. ANDed,
+  // not ORed -- asking for both means a parcel where you have both, which is
+  // the list a campaign that calls and emails is built from. Each one is a
+  // column on the view, filled from the homeowner database.
+  const CONTACT_COLUMNS = {
+    owner: 'has_owner',
+    phone: 'has_phone',
+    email: 'has_email',
+    callable: 'has_callable_phone',
+    'no-owner': 'has_owner',
+    'no-phone': 'has_phone',
+    'no-email': 'has_email',
+  };
+  const contactFilter = [...new Set(url.searchParams.getAll('contact').filter((v) => CONTACT_COLUMNS[v]))];
 
   const warnings = [];
 
@@ -401,6 +471,14 @@ export async function GET(request) {
     // the fetched page, so the matched count is the real one.
     if (withMap && source === 'listed') sel = sel.eq('parcel_source', 'mls');
     if (withMap && source === 'unlisted') sel = sel.eq('parcel_source', 'county');
+    // "In homeowner database" / "Has owner on file" / "MLS only" used to be
+    // applied to the hundred rows already fetched, which filtered the page but
+    // left the match count describing the rows the filter had not been applied
+    // to. They are columns now, so the database answers all four questions at
+    // once: which rows, how many, in what order, on which page.
+    if (withMap && source === 'farm') sel = sel.eq('in_homeowner_db', true);
+    if (withMap && source === 'owned') sel = sel.eq('has_owner', true);
+    if (withMap && source === 'mls') sel = sel.eq('in_homeowner_db', false);
 
     // Whether a lead points at this parcel is a column on the view, so the
     // database filters and counts it like any other. It was briefly a list of
@@ -413,7 +491,8 @@ export async function GET(request) {
       // Each exclusion is its own AND: asked for both, a parcel must be in
       // neither, which is what "no lead at all" says in the long way round.
       for (const s2 of new Set(leadExcluded)) sel = sel.eq('has_' + s2, false);
-    } else if (leadSources.length || leadExcluded.length || wantNoLead) {
+      for (const c of contactFilter) sel = sel.eq(CONTACT_COLUMNS[c], !c.startsWith('no-'));
+    } else if (leadSources.length || leadExcluded.length || wantNoLead || contactFilter.length) {
       warnings.push('The lead filter needs add_mls_parcels_mapped_view.sql to be run again — it adds the column that answers it.');
     }
 
@@ -455,10 +534,17 @@ export async function GET(request) {
   // are started here and collected at the end. Run one after another they cost
   // more than the table itself: 2,867 ms for the four queries in sequence
   // against 1,379 ms overlapped, measured four times over.
+  //
+  // Counted off the stored parcel list rather than public.mls_parcels: that
+  // view re-derives every parcel's latest listing with window functions over
+  // the whole listings table, and running it twice more alongside the search
+  // itself is how an ordinary search reached the 8-second limit. The stored
+  // list answers the same question from one table.
   const totalsPromise = Promise.all([
-    supabaseAdmin.from('mls_parcels').select('group_key', { count: 'exact', head: true }).or(zipFilter),
-    supabaseAdmin.from('mls_parcels').select('group_key', { count: 'exact', head: true }).or(zipFilter)
-      .not('apn_normalized', 'is', null),
+    supabaseAdmin.from('mls_parcel_universe').select('group_key', { count: 'exact', head: true })
+      .eq('parcel_source', 'mls').or(zipFilter),
+    supabaseAdmin.from('mls_parcel_universe').select('group_key', { count: 'exact', head: true })
+      .eq('parcel_source', 'mls').or(zipFilter).not('apn_normalized', 'is', null),
     farmDb().from('properties').select('apn', { count: 'exact', head: true }),
   ]).catch(() => null);
 
@@ -574,6 +660,9 @@ export async function GET(request) {
       last_sale_price: f?.last_sale_price ?? m.last_close_price,
       has_realscout: m.has_realscout === true,
       has_realgeeks: m.has_realgeeks === true,
+      has_phone: m.has_phone === true,
+      has_email: m.has_email === true,
+      has_callable_phone: m.has_callable_phone === true,
       lat: m.best_lat ?? m.lat,
       lng: m.best_lng ?? m.lng,
       owner_names: mail.owner_names || null,
@@ -610,12 +699,9 @@ export async function GET(request) {
     totals.farm = farmCount && !farmCount.error ? (farmCount.count ?? 0) : 0;
   }
 
-  // `source` narrows to what the farm has. With an empty farm the honest answer
-  // is an empty list, not a silent fallback to every MLS parcel.
-  const filtered = source === 'farm' || source === 'owned'
-    ? rows.filter((r) => (source === 'owned' ? r.owner_names : r.source === 'both'))
-    : source === 'mls' ? rows.filter((r) => r.source === 'mls')
-    : rows;
+  // `source` is applied in the query above, against columns the view carries,
+  // so what came back is already narrowed and already counted correctly.
+  const filtered = rows;
 
   return NextResponse.json({
     rows: filtered,
@@ -866,6 +952,9 @@ export async function runUpload(body) {
   const seenInFile = new Map();
   const seenContacts = new Set();
   const ownerUpdates = [];
+  // Which owner each row ended up being, whether they were added just now or
+  // were already on file. The litigator pass below needs both.
+  const ownerIdByRow = new Map();
   for (const r of ownerRows) {
     const cls = classifyOwner(r.owner_name);
     const fileKey = r.apn + '|' + r.owner_name.toUpperCase();
@@ -874,6 +963,7 @@ export async function runUpload(body) {
     // The id is generated here rather than read back, so the contact rows can
     // name their owner without a round trip per owner.
     const ownerId = known ? known.id : alreadyInFile || crypto.randomUUID();
+    ownerIdByRow.set(r, ownerId);
     // Where the mailing address is one we already know, keep the property's own
     // spelling of it, for the same reason as on insert.
     const mailingLine = r.mailing_address_line
@@ -959,31 +1049,52 @@ export async function runUpload(body) {
   // The litigator flag and company name live on owners, added by
   // add_farm_owner_contacts.sql. Written separately so an import still
   // succeeds before that migration has been run.
-  const flagged = ownerRows.filter((r) => r.litigator || r.company_name);
-  if (flagged.length && ownersAdded) {
-    const byName = new Map(newOwners.map((o) => [o.owner_name, o.id]));
-    for (const part of chunked(flagged, 200)) {
-      for (const r of part) {
-        const id = byName.get(r.owner_name);
-        if (!id) continue;
-        const { error } = await db.from('owners')
-          .update({ litigator: !!r.litigator, company_name: r.company_name || null }).eq('id', id);
-        if (error) {
-          notes.push(error.code === '42703'
-            ? 'Litigator flags were not stored: run add_farm_owner_contacts.sql in the Supabase SQL editor.'
-            : 'Litigator flags were not stored: ' + error.message);
-          break;
-        }
+  //
+  // Every flagged owner the file names, not only the ones added by this run:
+  // a litigator is still a litigator when a newer list names them again, and
+  // an owner already on file would otherwise keep whatever the first import
+  // decided. The first version of this also stopped after 200 of them -- it
+  // broke out of the chunk loop whether or not anything had failed.
+  const flagTargets = new Map();   // owner_id -> what to set
+  for (const r of ownerRows) {
+    if (!r.litigator && !r.company_name) continue;
+    const id = ownerIdByRow.get(r);
+    if (!id || flagTargets.has(id)) continue;
+    flagTargets.set(id, { litigator: !!r.litigator, company_name: r.company_name || null });
+  }
+  // Grouped by the value being written, so 457 litigators are a couple of
+  // requests rather than 457 of them.
+  const flagGroups = new Map();
+  for (const [id, v] of flagTargets) {
+    const key = v.litigator + '|' + (v.company_name || '');
+    if (!flagGroups.has(key)) flagGroups.set(key, { ...v, ids: [] });
+    flagGroups.get(key).ids.push(id);
+  }
+  let flagsWritten = 0;
+  outer:
+  for (const g of flagGroups.values()) {
+    for (const part of chunked(g.ids, 200)) {
+      const { error } = await db.from('owners')
+        .update({ litigator: g.litigator, company_name: g.company_name }).in('id', part);
+      if (error) {
+        notes.push(error.code === '42703'
+          ? 'Litigator flags were not stored: run add_farm_owner_contacts.sql in the Supabase SQL editor.'
+          : 'Litigator flags were not stored: ' + error.message);
+        break outer;
       }
-      break;   // one failure is enough to know the column isn't there
+      flagsWritten += part.length;
     }
   }
 
   let contactsAdded = 0;
   let contactsNote = null;
   for (const part of chunked(contacts, 500)) {
+    // Not ignoreDuplicates: a number already on file has to be able to CHANGE
+    // -- that is how a corrected DNC flag reaches a phone number that was
+    // already imported. Ignoring the duplicate would leave the old answer in
+    // place and make a re-upload look like it had worked.
     const { error } = await db.from('owner_contacts')
-      .upsert(part, { onConflict: 'owner_id,kind,value', ignoreDuplicates: true });
+      .upsert(part, { onConflict: 'owner_id,kind,value' });
     if (error) {
       contactsNote = error.code === '42P01' || error.code === 'PGRST205'
         ? `${contacts.length} phone numbers and email addresses are stored in the raw import only. Run add_farm_owner_contacts.sql in the Supabase SQL editor, then upload this file again to file them against each owner.`
@@ -1007,6 +1118,7 @@ export async function runUpload(body) {
     owners_matched: ownersMatched,
     owners_updated: ownersUpdated,
     contacts_added: contactsAdded,
+    owners_flagged: flagsWritten,
     notes,
   };
 
@@ -1043,6 +1155,7 @@ const SUMMED = [
   'properties_inserted', 'properties_updated', 'apn_from_address',
   'apn_from_sangis', 'apn_from_mls', 'unplaced',
   'owners_added', 'owners_matched', 'owners_updated', 'contacts_added',
+  'owners_flagged',
 ];
 
 function mergeSummaries(prev, next) {

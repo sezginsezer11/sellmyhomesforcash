@@ -5,12 +5,15 @@
 --
 -- This is what the Main Database shows, and it is two objects rather than one:
 --
---   mls_parcel_universe   a stored table, built from the county's address
---                         points. WHICH homes exist, and what each one's APN
---                         is. Expensive to work out and almost never changes.
+--   mls_parcel_universe   a stored table: one row per home, with everything
+--                         about it that is expensive to work out and almost
+--                         never changes on its own -- which homes exist, each
+--                         one's APN, and the MLS facts of its latest listing.
 --   mls_parcels_mapped    a plain view over it, joined to everything that DOES
---                         change -- flags, stars, tags, the map's names, which
---                         leads point at a parcel.
+--                         change between uploads -- your flags, stars and
+--                         tags, the map's names, which leads point at a
+--                         parcel, and whether you have the owner's phone
+--                         number or email.
 --
 -- They were one view until a search started timing out. The view rebuilt the
 -- whole county half from 35,654 address points on EVERY query: sorting them
@@ -21,6 +24,16 @@
 --
 -- Splitting it means that work happens when a file is uploaded, not when
 -- someone searches. What is left per query is a handful of joins.
+--
+-- Storing only the county half was not enough: searches still took 1.6 to 4.1
+-- seconds and the page runs several at once, so it kept timing out. The rest
+-- of the time was public.mls_parcels, itself a view that re-derives every
+-- parcel's latest listing with window functions over the whole listings table
+-- on every query. That is stored here too now.
+--
+-- What stays live is what you change by clicking: a flag, a star, a tag. Those
+-- are read from the one listing row the parcel's last_id points at, which is a
+-- primary-key lookup rather than a window function over everything.
 --
 -- The two halves of the list:
 --
@@ -55,13 +68,13 @@
 drop view if exists public.mls_parcels_mapped;
 drop materialized view if exists public.mls_parcel_universe;
 
--- ===== 1. which homes exist, and what their APNs are =====
+-- ===== 1. one row per home, and the facts that only change on upload =====
 
 create materialized view public.mls_parcel_universe as
 
 with mls_side as (
   select
-    p.group_key,
+    p.*,
     -- Some MLS exports carry no APN, so those rows key on 'addr:<address_key>'
     -- and cannot join to anything keyed by APN. The county's address points
     -- answer what the export did not.
@@ -124,43 +137,75 @@ indistinguishable as (
   having count(*) > 10 and count(addr_unit) = 0
 )
 
--- The county half first, so the untyped nulls in the MLS half below take their
--- types from real columns. The MLS half keeps only what is expensive to work
--- out -- everything else about an MLS parcel is read live, further down, so a
--- star or a tag shows the moment it is set rather than waiting for a refresh.
+select
+  'mls'::text as parcel_source,
+  m.group_key,
+  m.apn_normalized,
+  m.resolved_apn,
+  -- Which listing row the parcel's flag, star and tag are read from, live.
+  m.last_id, m.last_mls_number,
+  m.address, m.postal_code,
+  m.community_name, m.subdivision, m.neighborhood, m.mls_area,
+  m.property_sub_type,
+  m.beds_total, m.baths_total, m.living_area, m.lot_size_sqft, m.year_built,
+  m.last_status, m.last_list_price, m.last_current_price, m.last_close_price,
+  m.original_list_price, m.last_off_market_date,
+  m.total_listings, m.times_listed_without_selling, m.times_sold, m.last_close_date,
+  m.lat, m.lng,
+  m.elementary_school, m.middle_school, m.high_school,
+  m.hoa_fee, m.hoa_fee_frequency, m.hoa_fee_2, m.hoa_fee_2_frequency,
+  m.mello_roos_annual, m.hoa_mello_source_mls
+from mls_side m
+
+union all
+
 select
   'county'::text as parcel_source,
-  c.apn          as group_key,
-  c.apn          as resolved_apn,
+  c.apn as group_key,
+  c.apn as apn_normalized,
+  c.apn as resolved_apn,
+  null::uuid as last_id, null::text as last_mls_number,
   -- The unit is a separate column in the county file, so a condo would
   -- otherwise read as the building's address with nothing to tell the homes
   -- apart.
   c.address_line || coalesce(' #' || c.addr_unit, '') as address,
-  c.zip          as postal_code,
-  c.lat,
-  c.lng
+  c.zip as postal_code,
+  -- No MLS text for these, because there has never been an MLS record. The
+  -- community comes from the map, like every other row.
+  null::text as community_name, null::text as subdivision,
+  null::text as neighborhood, null::text as mls_area,
+  null::text as property_sub_type,
+  null::numeric as beds_total, null::numeric as baths_total,
+  null::numeric as living_area, null::numeric as lot_size_sqft,
+  null::integer as year_built,
+  -- last_status stays null rather than inventing a word like 'never listed'.
+  -- A status filter should simply not match these, and parcel_source is how
+  -- the screen says what they are.
+  null::text as last_status,
+  null::numeric as last_list_price, null::numeric as last_current_price,
+  null::numeric as last_close_price, null::numeric as original_list_price,
+  null::date as last_off_market_date,
+  0 as total_listings, 0 as times_listed_without_selling, 0 as times_sold,
+  null::date as last_close_date,
+  c.lat, c.lng,
+  null::text as elementary_school, null::text as middle_school, null::text as high_school,
+  null::numeric as hoa_fee, null::text as hoa_fee_frequency,
+  null::numeric as hoa_fee_2, null::text as hoa_fee_2_frequency,
+  null::numeric as mello_roos_annual, null::text as hoa_mello_source_mls
 from county_candidates c
 where not exists (
   select 1 from indistinguishable i
   where i.address_line = c.address_line
     and i.zip is not distinct from c.zip
-)
-
-union all
-
-select
-  'mls'::text as parcel_source,
-  m.group_key,
-  m.resolved_apn,
-  null, null, null, null
-from mls_side m;
+);
 
 -- Unique, because one parcel is one row in each half: mls_parcels is already
 -- one row per group_key, and the county half is one row per APN.
 create unique index mls_parcel_universe_key
   on public.mls_parcel_universe (parcel_source, group_key);
-create index mls_parcel_universe_apn
-  on public.mls_parcel_universe (resolved_apn);
+create index mls_parcel_universe_apn   on public.mls_parcel_universe (resolved_apn);
+create index mls_parcel_universe_zip   on public.mls_parcel_universe (postal_code);
+create index mls_parcel_universe_addr  on public.mls_parcel_universe (address);
 
 -- Autovacuum does not touch materialized views, so without this the planner
 -- has NO statistics for this table at all -- not stale ones, none. It showed:
@@ -173,72 +218,32 @@ analyze public.mls_parcel_universe;
 
 create view public.mls_parcels_mapped
 with (security_invoker = true) as
-
-with everything as (
-  select
-    p.group_key,
-    p.apn_normalized,
-    -- Left join, not inner: a parcel from an export uploaded since the last
-    -- refresh is still a parcel. It shows with whatever APN its own export
-    -- carried until the universe is rebuilt.
-    coalesce(p.apn_normalized, u.resolved_apn) as resolved_apn,
-    'mls'::text            as parcel_source,
-    p.flagged, p.starred, p.tag,
-    p.last_id, p.last_mls_number,
-    p.address, p.postal_code,
-    p.community_name, p.subdivision, p.neighborhood, p.mls_area,
-    p.property_sub_type,
-    p.beds_total, p.baths_total, p.living_area, p.lot_size_sqft, p.year_built,
-    p.last_status, p.last_list_price, p.last_current_price, p.last_close_price,
-    p.original_list_price, p.last_off_market_date, p.days_since_off_market,
-    p.total_listings, p.times_listed_without_selling, p.times_sold, p.last_close_date,
-    p.lat, p.lng,
-    p.elementary_school, p.middle_school, p.high_school,
-    p.hoa_fee, p.hoa_fee_frequency, p.hoa_fee_2, p.hoa_fee_2_frequency,
-    p.mello_roos_annual, p.hoa_mello_source_mls
-  from public.mls_parcels p
-  left join public.mls_parcel_universe u
-    on u.parcel_source = 'mls' and u.group_key = p.group_key
-
-  union all
-
-  select
-    c.group_key,
-    c.resolved_apn as apn_normalized,
-    c.resolved_apn,
-    'county'::text as parcel_source,
-    false as flagged, false as starred, null::text as tag,
-    null::uuid as last_id, null::text as last_mls_number,
-    c.address,
-    c.postal_code,
-    -- No MLS text for these, because there has never been an MLS record. The
-    -- community comes from the map below, like every other row.
-    null::text as community_name, null::text as subdivision,
-    null::text as neighborhood, null::text as mls_area,
-    null::text as property_sub_type,
-    null::numeric as beds_total, null::numeric as baths_total,
-    null::numeric as living_area, null::numeric as lot_size_sqft,
-    null::integer as year_built,
-    -- last_status stays null rather than inventing a word like 'never listed'.
-    -- A status filter should simply not match these, and parcel_source is how
-    -- the screen says what they are.
-    null::text as last_status,
-    null::numeric as last_list_price, null::numeric as last_current_price,
-    null::numeric as last_close_price, null::numeric as original_list_price,
-    null::date as last_off_market_date, null::integer as days_since_off_market,
-    0 as total_listings, 0 as times_listed_without_selling, 0 as times_sold,
-    null::date as last_close_date,
-    c.lat, c.lng,
-    null::text as elementary_school, null::text as middle_school, null::text as high_school,
-    null::numeric as hoa_fee, null::text as hoa_fee_frequency,
-    null::numeric as hoa_fee_2, null::text as hoa_fee_2_frequency,
-    null::numeric as mello_roos_annual, null::text as hoa_mello_source_mls
-  from public.mls_parcel_universe c
-  where c.parcel_source = 'county'
-)
-
 select
-  e.*,
+  u.group_key, u.apn_normalized, u.resolved_apn, u.parcel_source,
+
+  -- Yours, and read live: a star has to show the moment it is clicked, not
+  -- after the next upload. One primary-key lookup against the listing the
+  -- parcel's last_id names, not the window function that found it.
+  coalesce(l.flagged, false) as flagged,
+  coalesce(l.starred, false) as starred,
+  l.tag,
+
+  u.last_id, u.last_mls_number,
+  u.address, u.postal_code,
+  u.community_name, u.subdivision, u.neighborhood, u.mls_area,
+  u.property_sub_type,
+  u.beds_total, u.baths_total, u.living_area, u.lot_size_sqft, u.year_built,
+  u.last_status, u.last_list_price, u.last_current_price, u.last_close_price,
+  u.original_list_price, u.last_off_market_date,
+  -- Counted from today, so it cannot be stored: a stored one would be a day
+  -- out by tomorrow morning.
+  (current_date - u.last_off_market_date) as days_since_off_market,
+  u.total_listings, u.times_listed_without_selling, u.times_sold, u.last_close_date,
+  u.lat, u.lng,
+  u.elementary_school, u.middle_school, u.high_school,
+  u.hoa_fee, u.hoa_fee_frequency, u.hoa_fee_2, u.hoa_fee_2_frequency,
+  u.mello_roos_annual, u.hoa_mello_source_mls,
+
   nullif(pc.community, '') as map_community,
   nullif(pc.area, '')      as map_area,
   (pc.apn is not null)     as map_tested,
@@ -246,21 +251,46 @@ select
 
   -- The best coordinate available: the county's address point where there is
   -- one (3.2 m from Google's at the median), otherwise the MLS geocode.
-  coalesce(pc.lat, e.lat) as best_lat,
-  coalesce(pc.lng, e.lng) as best_lng,
+  coalesce(pc.lat, u.lat) as best_lat,
+  coalesce(pc.lng, u.lng) as best_lng,
 
   -- Joined against the distinct APNs rather than asked as "exists" per row:
-  -- the same answer, but one hash join instead of 63,000 index lookups.
+  -- the same answer, but one hash join instead of an index lookup per row.
   (rs.apn is not null) as has_realscout,
-  (rg.apn is not null) as has_realgeeks
-from everything e
-left join public.parcel_communities pc on pc.apn = e.resolved_apn
+  (rg.apn is not null) as has_realgeeks,
+
+  -- What the homeowner database knows about this parcel. Columns rather than
+  -- something worked out over the fetched page, so a search for "homes I can
+  -- email" is filtered, counted, sorted and paged by the database -- page-side
+  -- filtering would have left the match count describing unfiltered rows.
+  (fp.apn is not null) as in_homeowner_db,
+  (po.apn is not null) as has_owner,
+  (ph.apn is not null) as has_phone,
+  (em.apn is not null) as has_email,
+  -- A number nobody is allowed to call is not a number you can call. 44,381 of
+  -- the first owner file's phone numbers came marked Public DNC.
+  (cp.apn is not null) as has_callable_phone
+from public.mls_parcel_universe u
+left join public.mls_listings l on l.id = u.last_id
+left join public.parcel_communities pc on pc.apn = u.resolved_apn
 left join (
   select distinct apn from public.lead_parcel_matches where source = 'realscout'
-) rs on rs.apn = e.resolved_apn
+) rs on rs.apn = u.resolved_apn
 left join (
   select distinct apn from public.lead_parcel_matches where source = 'realgeeks'
-) rg on rg.apn = e.resolved_apn;
+) rg on rg.apn = u.resolved_apn
+left join (select apn from farm.properties) fp on fp.apn = u.resolved_apn
+left join (select distinct apn from farm.property_owners) po on po.apn = u.resolved_apn
+left join (
+  select distinct apn from farm.owner_contacts where kind = 'phone' and apn is not null
+) ph on ph.apn = u.resolved_apn
+left join (
+  select distinct apn from farm.owner_contacts where kind = 'email' and apn is not null
+) em on em.apn = u.resolved_apn
+left join (
+  select distinct apn from farm.owner_contacts
+  where kind = 'phone' and apn is not null and not dnc
+) cp on cp.apn = u.resolved_apn;
 
 -- "Automatically expose new tables" is off, so a new view arrives with no
 -- grants at all and the API answers 42501. Server only, as everywhere else.
@@ -270,10 +300,13 @@ grant select on public.mls_parcel_universe to service_role;
 -- ===== 3. rebuilding it =====
 --
 -- Called by the app after an MLS upload, which is the only thing that adds
--- parcels. Not CONCURRENTLY: that cannot run inside a function, because a
--- function is always inside a transaction. So searches wait the few seconds a
--- rebuild takes -- which is the right trade for something that happens after
--- an upload rather than on a keystroke.
+-- parcels or changes a listing's facts. Owner imports and lead matching do
+-- NOT need it: those are read live above.
+--
+-- Not CONCURRENTLY: that cannot run inside a function, because a function is
+-- always inside a transaction. So searches wait the few seconds a rebuild
+-- takes -- the right trade for something that happens after an upload rather
+-- than on a keystroke.
 create or replace function public.refresh_parcel_universe()
 returns text
 language plpgsql
@@ -298,7 +331,10 @@ select
   parcel_source,
   count(*)                                        as parcels,
   count(*) filter (where map_community is not null) as named_by_your_map,
-  count(*) filter (where best_lat is not null)    as with_a_coordinate,
+  count(*) filter (where has_owner)               as with_an_owner,
+  count(*) filter (where has_phone)               as with_a_phone,
+  count(*) filter (where has_callable_phone)      as with_a_callable_phone,
+  count(*) filter (where has_email)               as with_an_email,
   count(*) filter (where has_realscout)           as with_a_realscout_contact,
   count(*) filter (where has_realgeeks)           as with_a_realgeeks_lead
 from public.mls_parcels_mapped

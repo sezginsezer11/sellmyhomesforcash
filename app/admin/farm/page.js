@@ -75,6 +75,10 @@ const EMPTY = {
   zip: '', areas: [], statuses: [], offFrom: '', offTo: '', priceMin: '', priceMax: '',
   sqftMin: '', sqftMax: '', beds: '', baths: '', builtFrom: '', builtTo: '',
   subTypes: [], lists: [], tags: [], source: 'all',
+  // What you have to reach the owner with: any of ['owner','phone','email',
+  // 'callable'], or the 'no-' form of the first three. ANDed, so picking phone
+  // and email means both.
+  contacts: [],
   // Which lead sources must point at a parcel for it to show: any of
   // ['realscout', 'realgeeks'], '-realscout' / '-realgeeks' for the ones that
   // must NOT, or ['none'] for the parcels no lead points at.
@@ -106,6 +110,42 @@ function openingFilters() {
 // "has" options widens the answer (either one counts); picking a "not in"
 // narrows it, and they stack: Has a RealScout contact + Not in Real Geeks is
 // the homes only RealScout knows.
+// What the homeowner database holds for a parcel. These are ANDed: "Has a
+// phone number" + "Has an email address" is the list you can both call and
+// write to, not either.
+//
+// "not on DNC" is its own option because it has to be: 44,381 of the first
+// owner file's 79,000 phone numbers came marked Public DNC, so "has a phone
+// number" and "has a number you may call" are very different lists.
+const CONTACT_OPTIONS = [
+  { value: 'owner', label: 'Has an owner on file' },
+  { value: 'phone', label: 'Has a phone number' },
+  { value: 'callable', label: 'Has a phone not on DNC' },
+  { value: 'email', label: 'Has an email address' },
+  { value: 'no-phone', label: 'No phone number' },
+  { value: 'no-email', label: 'No email address' },
+  { value: 'no-owner', label: 'No owner on file' },
+];
+
+// Keep a pick and its opposite from being asked for at once, the same way the
+// lead filter does.
+function normalizeContacts(prev, next) {
+  const added = next.filter((v) => !prev.includes(v));
+  let out = next;
+  for (const a of added) {
+    const opposite = a.startsWith('no-') ? a.slice(3) : 'no-' + a;
+    out = out.filter((v) => v !== opposite);
+    // A parcel with no owner has nothing else either.
+    if (a === 'no-owner') out = out.filter((v) => v === 'no-owner' || v.startsWith('no-'));
+    if (a === 'owner' || a === 'phone' || a === 'callable' || a === 'email') out = out.filter((v) => v !== 'no-owner');
+    // Every callable number is a phone number, so asking for both says nothing
+    // the stricter one does not already say.
+    if (a === 'callable') out = out.filter((v) => v !== 'phone');
+    if (a === 'phone') out = out.filter((v) => v !== 'callable');
+  }
+  return out;
+}
+
 const LEAD_OPTIONS = [
   { value: 'realscout', label: 'Has a RealScout contact' },
   { value: 'realgeeks', label: 'Has a Real Geeks lead' },
@@ -127,6 +167,162 @@ function normalizeLeads(prev, next) {
     out = out.filter((v) => v !== opposite);
   }
   return out;
+}
+
+// ===== one home, everything on file =====
+//
+// The table has one line per parcel and cannot hold a person's four phone
+// numbers and three email addresses. Clicking the address asks for them.
+//
+// The DNC badge is not decoration. A number marked Public DNC is one the law
+// says not to call, and 44,381 of the first owner file's numbers carried that
+// mark -- so it is shown on the number itself, where the decision to dial is
+// made, not summarised somewhere above.
+function outsideLinks(row) {
+  const full = [row.address, row.city, row.zip].filter(Boolean).join(', ');
+  const q = encodeURIComponent(full || row.address || '');
+  return {
+    maps: `https://www.google.com/maps/search/?api=1&query=${q}`,
+    // Zillow has no public search API; this is its own search URL shape, so
+    // it lands on the home when Zillow knows the address and on a search for
+    // it when they don't.
+    zillow: `https://www.zillow.com/homes/${q}_rb/`,
+  };
+}
+
+function ParcelDetail({ token, row, onClose }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState('');
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  useEffect(() => {
+    let live = true;
+    setLoading(true); setErr(''); setData(null);
+    if (!row.apn) { setLoading(false); setErr('This parcel has no APN, so nothing in the homeowner database can be keyed to it.'); return; }
+    (async () => {
+      try {
+        const res = await fetch('/api/farm?detail=' + encodeURIComponent(row.apn), {
+          headers: { Authorization: 'Bearer ' + token },
+        });
+        const j = await res.json();
+        if (!live) return;
+        if (!res.ok) setErr(j.error || 'Could not load this home.');
+        else setData(j);
+      } catch (e) { if (live) setErr(e.message || 'Could not load this home.'); }
+      if (live) setLoading(false);
+    })();
+    return () => { live = false; };
+  }, [row.apn, token]);
+
+  const links = outsideLinks(row);
+  const owners = data?.owners || [];
+
+  return (
+    <div className="f-drawerwrap" onClick={onClose}>
+      <aside className="f-drawer" onClick={(e) => e.stopPropagation()}>
+        <div className="f-drawerhead">
+          <div>
+            <h3>{row.address || '—'}</h3>
+            <div className="f-drawersub">
+              {[row.city, row.zip].filter(Boolean).join(', ')}
+              {row.apn ? <span className="f-mono"> · APN {fmtApn(row.apn)}</span> : null}
+            </div>
+            <div className="f-drawersub">
+              {row.community || (row.community_unmapped ? 'Outside every map polygon' : 'Not tested against the map')}
+              {row.area ? ' · ' + row.area : ''}
+            </div>
+          </div>
+          <button type="button" className="f-drawerclose" onClick={onClose} aria-label="Close">✕</button>
+        </div>
+
+        <div className="f-drawerlinks">
+          <a href={links.maps} target="_blank" rel="noopener noreferrer">📍 Google Maps</a>
+          <a href={links.zillow} target="_blank" rel="noopener noreferrer">🏠 Zillow</a>
+        </div>
+
+        <div className="f-drawersection">
+          <h4>The home</h4>
+          <dl className="f-facts">
+            <div><dt>Beds</dt><dd>{row.beds ?? '—'}</dd></div>
+            <div><dt>Baths</dt><dd>{row.baths ?? '—'}</dd></div>
+            <div><dt>Living area</dt><dd>{fmtNum(row.living_sqft)}</dd></div>
+            <div><dt>Lot</dt><dd>{fmtNum(row.lot_sqft)}</dd></div>
+            <div><dt>Built</dt><dd>{row.year_built ?? '—'}</dd></div>
+            <div><dt>Type</dt><dd>{row.property_type || '—'}</dd></div>
+            <div><dt>Last sale</dt><dd>{fmtDate(row.last_sale_date)}</dd></div>
+            <div><dt>Sale price</dt><dd>{fmtMoney(row.last_sale_price)}</dd></div>
+            <div><dt>MLS status</dt><dd>{STATUS_LABEL[row.last_status] || (row.last_status || 'Never listed')}</dd></div>
+            <div><dt>Times listed</dt><dd>{row.total_listings ?? '—'}</dd></div>
+          </dl>
+          <div className="f-drawertags">
+            {row.never_listed && <span className="f-pill">Never listed</span>}
+            {row.has_realscout && <span className="f-pill on">RealScout contact</span>}
+            {row.has_realgeeks && <span className="f-pill on">Real Geeks lead</span>}
+          </div>
+        </div>
+
+        <div className="f-drawersection">
+          <h4>Owners {owners.length ? <span className="f-count">{owners.length}</span> : null}</h4>
+          {loading && <p className="f-drawernote">Loading…</p>}
+          {err && <p className="f-drawererr">{err}</p>}
+          {(data?.warnings || []).map((w) => <p className="f-drawererr" key={w}>{w}</p>)}
+          {!loading && !err && !owners.length && (
+            <p className="f-drawernote">
+              No owner on file for this parcel. Owners come from the files on the Upload tab;
+              a home the county knows but no owner file has covered shows nothing here.
+            </p>
+          )}
+          {owners.map((o) => (
+            <div className="f-ownercard" key={o.id}>
+              <div className="f-ownername">
+                {o.owner_name || '—'}
+                {o.litigator && <span className="f-pill warn" title="Has sued over unsolicited contact">Litigator</span>}
+                {o.is_trust && <span className="f-pill">Trust</span>}
+                {o.is_entity && <span className="f-pill">Entity</span>}
+                {o.is_current === false && <span className="f-pill">Former owner</span>}
+              </div>
+              {o.company_name && <div className="f-drawersub">{o.company_name}</div>}
+              {o.mailing_address_line && (
+                <div className="f-drawersub">
+                  Mail to: {o.mailing_address_line}
+                  {[o.mailing_city, o.mailing_state, o.mailing_zip].filter(Boolean).length
+                    ? ', ' + [o.mailing_city, o.mailing_state, o.mailing_zip].filter(Boolean).join(' ')
+                    : ''}
+                </div>
+              )}
+              {!!o.phones?.length && (
+                <ul className="f-contacts">
+                  {o.phones.map((c) => (
+                    <li key={c.value}>
+                      <a href={'tel:' + c.value.replace(/[^0-9+]/g, '')}>{c.value}</a>
+                      {c.label && <span className="f-contactlabel">{c.label}</span>}
+                      {c.dnc && <span className="f-pill warn">DNC</span>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {!!o.emails?.length && (
+                <ul className="f-contacts">
+                  {o.emails.map((c) => (
+                    <li key={c.value}><a href={'mailto:' + c.value}>{c.value}</a></li>
+                  ))}
+                </ul>
+              )}
+              {!o.phones?.length && !o.emails?.length && (
+                <div className="f-drawernote">No phone number or email on file.</div>
+              )}
+            </div>
+          ))}
+        </div>
+      </aside>
+    </div>
+  );
 }
 
 // Typed date entry, three boxes, as on the Off Market search. A date picker
@@ -302,6 +498,10 @@ export default function FarmPage() {
 function Table({ token }) {
   const [rows, setRows] = useState([]);
   const [matched, setMatched] = useState(0);
+  // The row whose detail drawer is open, or null. Holding the row itself, not
+  // an id, so the drawer can show what the table already knows while the
+  // owner's phone numbers are still being fetched.
+  const [detail, setDetail] = useState(null);
   const [totals, setTotals] = useState(null);
   const [zips, setZips] = useState(null);
   const [warnings, setWarnings] = useState([]);
@@ -373,6 +573,7 @@ function Table({ token }) {
       // Repeated params, not comma-joined — a hand-typed tag may contain a comma.
       for (const t of a.tags) p.append('tag_in', t);
       for (const v of a.leads) p.append('lead', v);
+      for (const v of a.contacts) p.append('contact', v);
       // dir is null right after switching column: leave it off so the server
       // applies that column's own default rather than receiving "null".
       if (dir) p.set('dir', dir);
@@ -542,6 +743,12 @@ function Table({ token }) {
           options={LEAD_OPTIONS}
           selected={draft.leads}
           onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
+        {/* What you hold for the owner: a name, a number, an address to write
+            to. Filled by the owner imports on the Upload tab. */}
+        <MultiSelect placeholder="Any contact info"
+          options={CONTACT_OPTIONS}
+          selected={draft.contacts}
+          onChange={(v) => set('contacts')(normalizeContacts(draft.contacts, v))} />
 
         <button className="f-searchbtn" type="submit" disabled={loading}>
           {loading ? 'Searching…' : 'Search'}
@@ -587,7 +794,12 @@ function Table({ token }) {
               <tbody>
                 {rows.map((r) => (
                   <tr key={r.key}>
-                    <td className="f-addr">{r.address || '—'}</td>
+                    <td className="f-addr">
+                      <button type="button" className="f-addrbtn" onClick={() => setDetail(r)}
+                        title="Everything on file for this home">
+                        {r.address || '—'}
+                      </button>
+                    </td>
                     <td className={'f-mono' + (r.apn ? '' : ' f-noapn')}>{fmtApn(r.apn)}</td>
                     <td className="f-owner">{r.owner_names || '—'}</td>
                     <td className="f-addr">
@@ -645,6 +857,8 @@ function Table({ token }) {
               Next →
             </button>
           </div>
+
+          {detail && <ParcelDetail token={token} row={detail} onClose={() => setDetail(null)} />}
         </>
       )}
     </>
@@ -672,7 +886,9 @@ const SOURCES_IN = [
 // Measured on the 19,000-row owner export: looking up 1,000 addresses against
 // the county points took 8.7 seconds on a cold connection, which is already
 // past the platform's own 10-second default, so the piece is half that.
-const CHUNK_ROWS = 500;
+// Measured on the real 19,000-row file: a 500-row piece took about 40 seconds
+// against a 60-second ceiling, which is too little room. Halved.
+const CHUNK_ROWS = 250;
 
 // A reply that isn't JSON is the platform answering, not the route: say what it
 // was rather than losing it in a catch.
@@ -751,8 +967,13 @@ function UploadTab({ token }) {
           : r));
         if (!failure) loadPastUploads();
       } catch (e) {
+        // Never a bare "Upload error." again. That message said nothing, and
+        // the one time it mattered it was hiding a 413 from the platform --
+        // so say what was thrown, and put the whole thing in the console.
+        console.error('farm upload failed:', e);
+        const why = (e && (e.message || e.name)) || String(e) || 'no reason given';
         setResults((rs) => rs.map((r) => (r.filename === file.name && r.status === 'working')
-          ? { ...r, status: 'error', error: e.message || 'Upload error.' } : r));
+          ? { ...r, status: 'error', error: 'Upload stopped: ' + why } : r));
       }
     }
   };
@@ -986,6 +1207,38 @@ const css = `
 
   .f-pasthead { font-size: 19px; font-weight: 600; margin: 28px 0 12px; }
 
+  /* The detail drawer: one home, everything on file. */
+  .f-addrbtn { border: 0; background: none; padding: 0; font: inherit; color: #296190; text-align: left; cursor: pointer; text-decoration: underline; text-decoration-color: #c6d4de; text-underline-offset: 3px; }
+  .f-addrbtn:hover { text-decoration-color: #296190; }
+  .f-drawerwrap { position: fixed; inset: 0; background: rgba(20,32,40,.35); z-index: 50; display: flex; justify-content: flex-end; }
+  .f-drawer { width: min(460px, 100%); background: #fff; height: 100%; overflow-y: auto; padding: 20px 22px 40px; box-shadow: -8px 0 28px rgba(20,32,40,.18); }
+  .f-drawerhead { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .f-drawerhead h3 { margin: 0 0 4px; font-size: 19px; color: #1a2630; }
+  .f-drawersub { color: #6a7a82; font-size: 13px; line-height: 1.5; }
+  .f-drawerclose { border: 0; background: none; font-size: 18px; color: #6a7a82; cursor: pointer; padding: 2px 4px; }
+  .f-drawerlinks { display: flex; gap: 10px; margin: 14px 0 4px; }
+  .f-drawerlinks a { flex: 1; text-align: center; padding: 9px 12px; border: 1px solid #c6d4de; border-radius: 8px; color: #296190; text-decoration: none; font-size: 14px; font-weight: 600; }
+  .f-drawerlinks a:hover { background: #f3f7fa; }
+  .f-drawersection { margin-top: 22px; border-top: 1px solid #eef2f4; padding-top: 16px; }
+  .f-drawersection h4 { margin: 0 0 10px; font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: #6a7a82; }
+  .f-count { background: #eef2f4; color: #4a5b66; border-radius: 10px; padding: 1px 7px; font-size: 12px; margin-left: 6px; letter-spacing: 0; }
+  .f-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; margin: 0; }
+  .f-facts div { display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px dotted #e6ecef; padding-bottom: 5px; }
+  .f-facts dt { color: #6a7a82; font-size: 13px; }
+  .f-facts dd { margin: 0; color: #1a2630; font-size: 13px; font-weight: 600; }
+  .f-drawertags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .f-pill { display: inline-block; background: #eef2f4; color: #4a5b66; border-radius: 10px; padding: 2px 8px; font-size: 12px; margin-left: 6px; }
+  .f-pill.on { background: #e4f0e6; color: #2f6b3a; }
+  .f-pill.warn { background: #fae7e4; color: #9d2f22; font-weight: 600; }
+  .f-ownercard { border: 1px solid #e6ecef; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+  .f-ownername { font-weight: 600; color: #1a2630; margin-bottom: 4px; }
+  .f-contacts { list-style: none; margin: 8px 0 0; padding: 0; }
+  .f-contacts li { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 14px; }
+  .f-contacts a { color: #296190; text-decoration: none; }
+  .f-contacts a:hover { text-decoration: underline; }
+  .f-contactlabel { color: #6a7a82; font-size: 12px; }
+  .f-drawernote { color: #6a7a82; font-size: 13px; line-height: 1.6; margin: 6px 0; }
+  .f-drawererr { color: #9d2f22; font-size: 13px; line-height: 1.6; margin: 6px 0; }
   .f-pager { display: flex; align-items: center; justify-content: center; gap: 16px; margin-top: 16px; }
   .f-pager button { padding: 7px 14px; border: 1px solid #d3dade; border-radius: 8px; background: #fff; color: #296190; font-family: inherit; font-size: 14px; cursor: pointer; }
   .f-pager button:disabled { opacity: .45; cursor: default; color: #6a7a82; }
