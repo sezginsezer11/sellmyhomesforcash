@@ -6,19 +6,33 @@ import { supabaseBrowser } from '../../lib/supabase-browser';
 function LoginInner() {
   const [email, setEmail] = useState('');
   const [pw, setPw] = useState('');
-  const [mode, setMode] = useState('login'); // login | reset
+  const [mode, setMode] = useState('login'); // login | reset | recovery
+  const [newPw, setNewPw] = useState('');
+  const [newPw2, setNewPw2] = useState('');
   const [status, setStatus] = useState('idle');
   const [err, setErr] = useState('');
   const [msg, setMsg] = useState('');
   const [next, setNext] = useState('/my-offer');
 
   useEffect(() => {
-    // already logged in? go straight to dashboard
+    // Arriving from a reset email carries a session, so the "already logged in"
+    // redirect below would send you to the dashboard and the reset link would
+    // quietly do nothing but sign you in. Recovery is checked first and wins.
+    const inHash = (window.location.hash || '').includes('type=recovery');
+    const inQuery = new URLSearchParams(window.location.search).get('type') === 'recovery';
+    const recovering = inHash || inQuery;
+    if (recovering) setMode('recovery');
+
     supabaseBrowser.auth.getSession().then(({ data }) => {
-      if (data.session) window.location.href = '/my-offer';
+      if (data.session && !recovering) window.location.href = '/my-offer';
     });
+    const { data: sub } = supabaseBrowser.auth.onAuthStateChange((e) => {
+      if (e === 'PASSWORD_RECOVERY') setMode('recovery');
+    });
+
     const p = new URLSearchParams(window.location.search).get('next');
     if (p && p.startsWith('/')) setNext(p);
+    return () => sub.subscription.unsubscribe();
   }, []);
 
   const login = async (e) => {
@@ -26,6 +40,20 @@ function LoginInner() {
     const { error } = await supabaseBrowser.auth.signInWithPassword({ email, password: pw });
     if (error) { setErr(error.message); setStatus('idle'); return; }
     window.location.href = next;
+  };
+
+  // Eight characters, not the twelve the admin screen asks for: that screen
+  // hands out every lead and owner record in the project, this one is a seller
+  // reaching their own offer.
+  const saveNewPassword = async (e) => {
+    e.preventDefault(); setErr(''); setMsg('');
+    if (newPw !== newPw2) { setErr('The two passwords are different.'); return; }
+    if (newPw.length < 8) { setErr('Use at least 8 characters.'); return; }
+    setStatus('working');
+    const { error } = await supabaseBrowser.auth.updateUser({ password: newPw });
+    if (error) { setErr(error.message); setStatus('idle'); return; }
+    if (window.history?.replaceState) window.history.replaceState({}, '', '/login');
+    window.location.href = '/my-offer';
   };
 
   const sendReset = async (e) => {
@@ -47,19 +75,25 @@ function LoginInner() {
 
       <div className="l-center">
         <div className="l-card">
-          <h1>{mode === 'login' ? 'Seller sign in' : 'Reset your password'}</h1>
+          <h1>
+            {mode === 'login' ? 'Seller sign in'
+              : mode === 'reset' ? 'Reset your password'
+              : 'Choose a new password'}
+          </h1>
           <p className="l-sub">
-            {mode === 'login'
-              ? 'Sign in to track your offer and see your dashboard.'
-              : "Enter your email and we'll send you a reset link."}
+            {mode === 'login' ? 'Sign in to track your offer and see your dashboard.'
+              : mode === 'reset' ? "Enter your email and we'll send you a reset link."
+              : 'Pick a new password for your account. At least 8 characters.'}
           </p>
 
-          <form onSubmit={mode === 'login' ? login : sendReset}>
-            <div className="l-field">
-              <label>Email</label>
-              <input type="email" value={email} onChange={(e) => setEmail(e.target.value)}
-                autoComplete="email" required />
-            </div>
+          <form onSubmit={mode === 'login' ? login : mode === 'reset' ? sendReset : saveNewPassword}>
+            {mode !== 'recovery' && (
+              <div className="l-field">
+                <label>Email</label>
+                <input type="email" value={email} onChange={(e) => setEmail(e.target.value)}
+                  autoComplete="email" required />
+              </div>
+            )}
             {mode === 'login' && (
               <div className="l-field">
                 <label>Password</label>
@@ -67,12 +101,29 @@ function LoginInner() {
                   autoComplete="current-password" required />
               </div>
             )}
+            {mode === 'recovery' && (
+              <>
+                <div className="l-field">
+                  <label>New password</label>
+                  <input type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)}
+                    autoComplete="new-password" minLength={8} required autoFocus />
+                </div>
+                <div className="l-field">
+                  <label>Again</label>
+                  <input type="password" value={newPw2} onChange={(e) => setNewPw2(e.target.value)}
+                    autoComplete="new-password" minLength={8} required />
+                </div>
+              </>
+            )}
 
             {err && <p className="l-err" role="alert">{err}</p>}
             {msg && <p className="l-msg">{msg}</p>}
 
             <button type="submit" className="l-btn" disabled={status === 'working'}>
-              {status === 'working' ? 'Please wait…' : (mode === 'login' ? 'Sign in' : 'Send reset link')}
+              {status === 'working' ? 'Please wait…'
+                : mode === 'login' ? 'Sign in'
+                : mode === 'reset' ? 'Send reset link'
+                : 'Save password'}
             </button>
           </form>
 
@@ -84,13 +135,13 @@ function LoginInner() {
               <span className="l-sep">·</span>
               <a className="l-textbtn" href="/get-offer">Need an offer? Start here</a>
             </div>
-          ) : (
+          ) : mode === 'reset' ? (
             <div className="l-links">
               <button className="l-textbtn" onClick={() => { setMode('login'); setErr(''); setMsg(''); }}>
                 ← Back to sign in
               </button>
             </div>
-          )}
+          ) : null}
         </div>
         <p className="l-agent"><a href="/admin">Agent login</a></p>
       </div>

@@ -15,7 +15,22 @@ export default function AdminPage() {
   const [checking, setChecking] = useState(true);
   const [email, setEmail] = useState('');
   const [pw, setPw] = useState('');
+  const [pw2, setPw2] = useState('');
+  const [code, setCode] = useState('');
   const [loginErr, setLoginErr] = useState('');
+  // The sign-in card has three faces: the password form, the "email me a link"
+  // form, and the "choose a new password" form you land on from that email.
+  const [authMode, setAuthMode] = useState('signin');   // signin | reset
+  const [resetMsg, setResetMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [recovery, setRecovery] = useState(false);
+  const [newPw, setNewPw] = useState('');
+  const [newPw2, setNewPw2] = useState('');
+  const [pwErr, setPwErr] = useState('');
+  // Signed in, but the address is not on the admin list. Without this the page
+  // renders an empty Leads table, which reads as "you have no leads" rather
+  // than "this account cannot see them".
+  const [notAdmin, setNotAdmin] = useState(false);
   const [leads, setLeads] = useState([]);
   const [loading, setLoading] = useState(false);
 
@@ -32,6 +47,16 @@ export default function AdminPage() {
 
   useEffect(() => {
     let done = false;
+    // Arriving from a reset email: Supabase puts the recovery session in the
+    // URL and fires PASSWORD_RECOVERY. Both are checked, because the event can
+    // fire before this listener is attached, and without the check you would
+    // simply be signed in and dropped on the dashboard with no way to set the
+    // password the email promised.
+    if (typeof window !== 'undefined') {
+      const inHash = (window.location.hash || '').includes('type=recovery');
+      const inQuery = new URLSearchParams(window.location.search).get('type') === 'recovery';
+      if (inHash || inQuery) setRecovery(true);
+    }
     supabaseBrowser.auth.getSession().then(({ data }) => {
       if (done) return;
       setSession(data.session); setChecking(false);
@@ -39,7 +64,8 @@ export default function AdminPage() {
     });
     // Safety: never hang on "Loading…" — show login after 6s if auth stalls.
     const t = setTimeout(() => { if (!done) setChecking(false); }, 6000);
-    const { data: sub } = supabaseBrowser.auth.onAuthStateChange((_e, s) => {
+    const { data: sub } = supabaseBrowser.auth.onAuthStateChange((e, s) => {
+      if (e === 'PASSWORD_RECOVERY') setRecovery(true);
       setSession(s); if (s) loadLeads(s.access_token);
     });
     return () => { done = true; clearTimeout(t); sub.subscription.unsubscribe(); };
@@ -52,12 +78,67 @@ export default function AdminPage() {
   };
   const logout = () => supabaseBrowser.auth.signOut();
 
+  // Creating an account is not the same as being let in: access is decided by
+  // the ADMIN_EMAILS list, which this form cannot change. The card says so
+  // before you sign up rather than after.
+  const signup = async (e) => {
+    e.preventDefault(); setLoginErr(''); setResetMsg('');
+    if (pw !== pw2) { setLoginErr('The two passwords are different.'); return; }
+    if (pw.length < 12) { setLoginErr('Use at least 12 characters.'); return; }
+    setBusy(true);
+    try {
+      // Through the server, not supabaseBrowser.auth.signUp: the invite code is
+      // checked where the page cannot see it.
+      const res = await fetch('/api/admin-signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.trim(), password: pw, code: code.trim() }),
+      });
+      const j = await res.json().catch(() => null);
+      if (!res.ok || !j?.ok) { setLoginErr((j && j.error) || `Could not create the account (${res.status}).`); setBusy(false); return; }
+      setPw(''); setPw2(''); setCode('');
+      setAuthMode('signin');
+      setResetMsg(j.has_admin_access
+        ? 'Account created. You can sign in now.'
+        : 'Account created, but that address is not on the admin list yet, so it will not be able to see anything until Sez adds it.');
+    } catch (e2) {
+      setLoginErr('Could not create the account: ' + ((e2 && e2.message) || 'the request failed'));
+    }
+    setBusy(false);
+  };
+
+  // Deliberately says the same thing whether or not the address has an account:
+  // a sign-in page that confirms which emails exist is a list of who to attack.
+  const sendReset = async (e) => {
+    e.preventDefault(); setLoginErr(''); setResetMsg(''); setBusy(true);
+    const { error } = await supabaseBrowser.auth.resetPasswordForEmail(email.trim(), {
+      redirectTo: window.location.origin + '/admin',
+    });
+    setBusy(false);
+    if (error) { setLoginErr(error.message); return; }
+    setResetMsg('If that address has an account, a reset link is on its way. Opening it brings you back here to choose a new password.');
+  };
+
+  const saveNewPassword = async (e) => {
+    e.preventDefault(); setPwErr('');
+    if (newPw !== newPw2) { setPwErr('The two passwords are different.'); return; }
+    if (newPw.length < 12) { setPwErr('Use at least 12 characters.'); return; }
+    setBusy(true);
+    const { error } = await supabaseBrowser.auth.updateUser({ password: newPw });
+    setBusy(false);
+    if (error) { setPwErr(error.message); return; }
+    setNewPw(''); setNewPw2(''); setRecovery(false);
+    // Drop the recovery token out of the address bar once it has been used.
+    if (window.history?.replaceState) window.history.replaceState({}, '', '/admin');
+  };
+
   const loadLeads = async (token) => {
     setLoading(true);
     try {
       const res = await fetch('/api/lead?admin=1', { headers: { Authorization: 'Bearer ' + token } });
-      const data = await res.json();
-      if (data.ok) setLeads(data.leads || []);
+      setNotAdmin(res.status === 401 || res.status === 403);
+      const data = await res.json().catch(() => null);
+      if (data?.ok) setLeads(data.leads || []);
     } catch {}
     setLoading(false);
   };
@@ -150,16 +231,92 @@ export default function AdminPage() {
 
   if (checking) return <div className="a-wrap"><p>Loading…</p><style>{css}</style></div>;
 
-  if (!session) {
+  if (recovery) {
     return (
       <div className="a-wrap a-center">
-        <form className="a-login" onSubmit={login}>
-          <h1>Admin sign in</h1>
-          <input type="email" placeholder="Email" value={email} onChange={e=>setEmail(e.target.value)} required />
-          <input type="password" placeholder="Password" value={pw} onChange={e=>setPw(e.target.value)} required />
-          <button type="submit">Sign in</button>
-          {loginErr && <p className="a-err">{loginErr}</p>}
+        <form className="a-login" onSubmit={saveNewPassword}>
+          <h1>Choose a new password</h1>
+          <p className="a-note">
+            {session?.user?.email ? `For ${session.user.email}.` : 'For your account.'} At least 12 characters.
+          </p>
+          <input type="password" placeholder="New password" value={newPw} autoComplete="new-password"
+            minLength={12} required autoFocus onChange={e=>setNewPw(e.target.value)} />
+          <input type="password" placeholder="Again" value={newPw2} autoComplete="new-password"
+            minLength={12} required onChange={e=>setNewPw2(e.target.value)} />
+          <button type="submit" disabled={busy}>{busy ? 'Saving…' : 'Save password'}</button>
+          {pwErr && <p className="a-err">{pwErr}</p>}
         </form>
+        <style>{css}</style>
+      </div>
+    );
+  }
+
+  if (!session) {
+    const go = (m) => () => { setAuthMode(m); setLoginErr(''); setResetMsg(''); setPw(''); setPw2(''); setCode(''); };
+    const titles = { signin: 'Admin sign in', reset: 'Reset your password', signup: 'Create an account' };
+    const submits = { signin: login, reset: sendReset, signup: signup };
+    const buttons = { signin: 'Sign in', reset: 'Send reset link', signup: 'Create account' };
+    return (
+      <div className="a-wrap a-center">
+        <form className="a-login" onSubmit={submits[authMode]}>
+          <h1>{titles[authMode]}</h1>
+          {authMode === 'reset' && (
+            <p className="a-note">Enter your address and we&apos;ll email you a link to set a new password.</p>
+          )}
+          {authMode === 'signup' && (
+            <p className="a-note">
+              You need an invite code from Sez. An account on its own also sees nothing —
+              access is decided separately, by the admin list.
+            </p>
+          )}
+          <input type="email" placeholder="Email" value={email} autoComplete="username"
+            required onChange={e=>setEmail(e.target.value)} />
+          {authMode !== 'reset' && (
+            <input type="password" placeholder="Password" value={pw}
+              autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+              minLength={authMode === 'signup' ? 12 : undefined}
+              required onChange={e=>setPw(e.target.value)} />
+          )}
+          {authMode === 'signup' && (
+            <>
+              <input type="password" placeholder="Password again" value={pw2} autoComplete="new-password"
+                minLength={12} required onChange={e=>setPw2(e.target.value)} />
+              <input type="text" placeholder="Invite code" value={code} autoComplete="off"
+                required onChange={e=>setCode(e.target.value)} />
+            </>
+          )}
+          <button type="submit" disabled={busy}>{busy ? 'Please wait…' : buttons[authMode]}</button>
+          {loginErr && <p className="a-err">{loginErr}</p>}
+          {resetMsg && <p className="a-msg">{resetMsg}</p>}
+          <div className="a-links">
+            {authMode === 'signin' ? (
+              <>
+                <button type="button" className="a-textbtn" onClick={go('reset')}>Forgot password?</button>
+                <span className="a-sep">·</span>
+                <button type="button" className="a-textbtn" onClick={go('signup')}>Create an account</button>
+              </>
+            ) : (
+              <button type="button" className="a-textbtn" onClick={go('signin')}>← Back to sign in</button>
+            )}
+          </div>
+        </form>
+        <style>{css}</style>
+      </div>
+    );
+  }
+
+  // Signed in, but this address is not on the admin list.
+  if (notAdmin) {
+    return (
+      <div className="a-wrap a-center">
+        <div className="a-login">
+          <h1>No access</h1>
+          <p className="a-note">
+            You are signed in as <b>{session.user.email}</b>, but that address is not on the
+            admin list, so none of the tools will load. Ask Sez to add it to ADMIN_EMAILS.
+          </p>
+          <button type="button" onClick={logout}>Sign out</button>
+        </div>
         <style>{css}</style>
       </div>
     );
@@ -176,6 +333,7 @@ export default function AdminPage() {
           <a className="a-tool" href="/admin/realscout">RealScout</a>
           <a className="a-tool" href="/admin/realgeeks">Real Geeks</a>
           <a className="a-tool" href="/fix-and-flip-calculator" target="_blank" rel="noopener">Fix &amp; Flip Calculator ↗</a>
+          <a className="a-tool" href="/admin/users">Accounts</a>
           <span className="a-me">{session.user.email}</span>
           <button className="a-logout" onClick={logout}>Sign out</button>
         </div>
@@ -325,6 +483,15 @@ const css = `
   .a-login input { width: 100%; padding: 11px 12px; margin-bottom: 12px; border: 1px solid #d5dbdf; border-radius: 6px; font-size: 15px; box-sizing: border-box; }
   .a-login button { width: 100%; padding: 12px; background: #296190; color: #fff; border: 0; border-radius: 6px; font-size: 16px; font-weight: 600; cursor: pointer; }
   .a-err { color: #8a2020; font-size: 14px; margin: 10px 0 0; }
+  .a-note { color: #6a7a82; font-size: 13.5px; line-height: 1.5; margin: -6px 0 14px; }
+  .a-msg { color: #1c5b34; font-size: 13.5px; line-height: 1.5; margin: 10px 0 0; }
+  .a-links { margin-top: 14px; text-align: center; }
+  .a-sep { color: #c9d3da; margin: 0 8px; font-size: 13px; }
+  /* Outranks the .a-login button rule above, which would otherwise paint this
+     text link as a second full-width blue button. */
+  .a-login button.a-textbtn { background: none; border: 0; color: #296190; font: inherit;
+    font-size: 13.5px; font-weight: 400; cursor: pointer; padding: 0; width: auto; }
+  .a-login button.a-textbtn:hover { text-decoration: underline; }
   .a-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
   .a-head h1 { font-family: 'Cormorant Garamond',serif; font-size: 30px; margin: 0; }
   .a-head-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
