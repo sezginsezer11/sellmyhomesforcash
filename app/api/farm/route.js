@@ -119,10 +119,18 @@ const SORTABLE = {
 // request, which repeats some rows and skips others — measured at 27 of 100 on
 // this very view. The order matters even here, where only distinct values are
 // wanted: a skipped page is a missing option in the filter list.
+//
+// Read from the stored list, not from mls_parcels. mls_parcels re-derives every
+// parcel's latest listing with window functions, so building the pick-lists off
+// it measured 14 to 31 seconds — long enough for the request to die on the way
+// back, which is what an empty "No options." in the filter bar actually was.
+// The same 15,017 rows come out of mls_parcel_universe in about a quarter of a
+// second.
 async function readAllParcels(fields, cap = 25000) {
   const pageSize = 1000;
   const { count, error: countErr } = await supabaseAdmin
-    .from('mls_parcels').select('group_key', { count: 'exact', head: true }).or(zipFilter);
+    .from('mls_parcel_universe').select('group_key', { count: 'exact', head: true })
+    .eq('parcel_source', 'mls').or(zipFilter);
   if (countErr) return { data: null, error: countErr };
 
   const total = Math.min(count ?? 0, cap);
@@ -133,7 +141,8 @@ async function readAllParcels(fields, cap = 25000) {
   // took 10.7 seconds against the live view, which is too long to sit in front
   // of a filter bar.
   const pages = await Promise.all(starts.map((from) => supabaseAdmin
-    .from('mls_parcels').select(fields).or(zipFilter)
+    .from('mls_parcel_universe').select(fields)
+    .eq('parcel_source', 'mls').or(zipFilter)
     .order('group_key', { ascending: true })
     .range(from, from + pageSize - 1)));
 
@@ -147,9 +156,17 @@ async function readAllParcels(fields, cap = 25000) {
 // worse than no option at all.
 async function filterOptions() {
   const { data, error } = await readAllParcels(
-    'community_name,subdivision,property_sub_type,elementary_school,middle_school,high_school,last_status,tag',
+    'community_name,subdivision,property_sub_type,elementary_school,middle_school,high_school,last_status',
   );
   if (error) return { error };
+
+  // Tags are the one pick-list that cannot come from the stored list: a tag is
+  // typed by hand onto a listing and has to read live. There are only ever a
+  // handful of tagged parcels, so this asks for those rows alone rather than
+  // carrying a tag column through all 15,017.
+  const { data: tagRows } = await supabaseAdmin
+    .from('mls_parcels_mapped').select('tag')
+    .not('tag', 'is', null).neq('tag', '').or(zipFilter).limit(5000);
 
   const uniq = (key) => {
     const seen = new Set();
@@ -159,12 +176,18 @@ async function filterOptions() {
   // Tags carry a count, as they do on the Off Market page: a tag on four
   // parcels is worth picking, one on none is a typo.
   const tagCounts = new Map();
-  let neverListed = 0;
-  for (const r of data || []) {
+  for (const r of tagRows || []) {
     const t = (r.tag || '').toString().trim();
     if (t) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
-    if (!r.last_status) neverListed++;
   }
+  // "Never listed" is the county half of the stored list: a parcel with no MLS
+  // record at all. Counted straight off the list rather than from the rows read
+  // above, which are the listed half and so can only ever count zero -- which
+  // is why the option never appeared even though 15,955 parcels qualify.
+  const { count: neverListedCount } = await supabaseAdmin
+    .from('mls_parcel_universe').select('group_key', { count: 'exact', head: true })
+    .eq('parcel_source', 'county').or(zipFilter);
+  const neverListed = neverListedCount || 0;
 
   // Communities and areas come from the map, so the pick-list is the same set
   // of names the Community and Area columns show. The MLS's own community text

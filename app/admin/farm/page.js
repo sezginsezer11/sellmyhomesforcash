@@ -364,7 +364,7 @@ function TypedDateInput({ value, onChange, title }) {
 
 // Checkbox list in a popover — several communities, schools or statuses at
 // once, which a <select> can't do without becoming a multi-line box.
-function MultiSelect({ placeholder, options, selected, onChange, pending }) {
+function MultiSelect({ placeholder, options, selected, onChange, pending, error }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const ref = useRef(null);
@@ -402,7 +402,9 @@ function MultiSelect({ placeholder, options, selected, onChange, pending }) {
       {open && (
         <div className="f-multiselectpanel">
           {options.length === 0 && (
-            <div className="f-multiselectempty">{pending ? 'Loading…' : 'No options.'}</div>
+            <div className="f-multiselectempty">
+              {pending ? 'Loading…' : error ? error : 'No options.'}
+            </div>
           )}
           {options.length > 5 && (
             <input ref={searchRef} type="text" className="f-multiselectsearch" placeholder="Type to search…"
@@ -526,25 +528,38 @@ function Table({ token }) {
     schools: { elementary: [], middle: [], high: [] }, never_listed: 0,
   });
   const [optsPending, setOptsPending] = useState(false);
+  const [optsError, setOptsError] = useState('');
   const [sortable, setSortable] = useState(null);
   const optsRequested = useRef(false);
 
   const set = (key) => (v) => setDraft((d) => ({ ...d, [key]: v }));
 
   // The pick-lists come from the parcels themselves, so they only ever offer
-  // values that match something — but building them means reading every parcel
-  // in the four ZIPs, which takes about seven seconds. That is not worth
-  // spending on a page that opens on a saved search, so it waits until the
-  // filter bar is actually touched, and then happens once per visit.
+  // values that match something. Building them reads every parcel in the four
+  // ZIPs, so it waits until the filter bar is actually touched rather than
+  // spending the time on a page that opens on a saved search, and then happens
+  // once per visit.
+  //
+  // A failure here used to leave every list silently empty, which reads as
+  // "there are no communities" when it actually means "the request died". The
+  // reason is kept and shown in the empty popover instead.
   const ensureOptions = useCallback(async () => {
     if (optsRequested.current) return;
     optsRequested.current = true;
     setOptsPending(true);
+    setOptsError('');
     try {
       const res = await fetch('/api/farm?options=1', { headers: { Authorization: 'Bearer ' + token } });
-      const j = await res.json();
-      if (res.ok) setOpts((o) => ({ ...o, ...j }));
-    } catch { /* the bar still works with empty pick-lists */ }
+      const j = await res.json().catch(() => null);
+      if (res.ok && j) setOpts((o) => ({ ...o, ...j }));
+      else {
+        setOptsError((j && j.error) || `Could not load the lists (${res.status}). Reload to try again.`);
+        optsRequested.current = false;
+      }
+    } catch (e) {
+      setOptsError('Could not load the lists: ' + ((e && e.message) || 'the request failed') + '. Reload to try again.');
+      optsRequested.current = false;
+    }
     setOptsPending(false);
   }, [token]);
 
@@ -676,25 +691,25 @@ function Table({ token }) {
             source as the Community and Area columns. */}
         <MultiSelect placeholder="Any community (your map)"
           options={opts.communities.map((c) => ({ value: c.name, label: `${c.name} (${c.count})` }))}
-          selected={draft.mapped} onChange={set('mapped')} pending={optsPending} />
+          selected={draft.mapped} onChange={set('mapped')} pending={optsPending} error={optsError} />
         <MultiSelect placeholder="Any area (your map)"
           options={opts.areas.map((a) => ({ value: a.name, label: `${a.name} (${a.count})` }))}
-          selected={draft.areas} onChange={set('areas')} pending={optsPending} />
+          selected={draft.areas} onChange={set('areas')} pending={optsPending} error={optsError} />
         <MultiSelect placeholder="Any elementary school"
           options={opts.schools.elementary.map((s) => ({ value: s, label: s }))}
-          selected={draft.elementary} onChange={set('elementary')} pending={optsPending} />
+          selected={draft.elementary} onChange={set('elementary')} pending={optsPending} error={optsError} />
         <MultiSelect placeholder="Any middle school"
           options={opts.schools.middle.map((s) => ({ value: s, label: s }))}
-          selected={draft.middle} onChange={set('middle')} pending={optsPending} />
+          selected={draft.middle} onChange={set('middle')} pending={optsPending} error={optsError} />
         <MultiSelect placeholder="Any high school"
           options={opts.schools.high.map((s) => ({ value: s, label: s }))}
-          selected={draft.high} onChange={set('high')} pending={optsPending} />
+          selected={draft.high} onChange={set('high')} pending={optsPending} error={optsError} />
         <input className="f-zipinput" placeholder="Zip(s)…"
           title="One or more zip codes, separated by commas or spaces"
           value={draft.zip} onChange={(e) => set('zip')(e.target.value)} />
 
         <MultiSelect placeholder="All statuses" options={statusOptions}
-          selected={draft.statuses} onChange={set('statuses')} pending={optsPending} />
+          selected={draft.statuses} onChange={set('statuses')} pending={optsPending} error={optsError} />
         <div className="f-datefield">
           <span className="f-datelabel">Off-market date</span>
           <div className="f-daterange">
@@ -726,13 +741,13 @@ function Table({ token }) {
           onChange={(e) => set('builtTo')(e.target.value)} />
         <MultiSelect placeholder="Any property type"
           options={opts.sub_types.map((t) => ({ value: t, label: t }))}
-          selected={draft.subTypes} onChange={set('subTypes')} pending={optsPending} />
+          selected={draft.subTypes} onChange={set('subTypes')} pending={optsPending} error={optsError} />
         <MultiSelect placeholder="Any list"
           options={opts.lists.map((l) => ({ value: l.id, label: `${l.name} (${l.item_count})` }))}
-          selected={draft.lists} onChange={set('lists')} pending={optsPending} />
+          selected={draft.lists} onChange={set('lists')} pending={optsPending} error={optsError} />
         <MultiSelect placeholder="Any tag"
           options={opts.tags.map((t) => ({ value: t.tag, label: `${t.tag} (${t.count})` }))}
-          selected={draft.tags} onChange={set('tags')} pending={optsPending} />
+          selected={draft.tags} onChange={set('tags')} pending={optsPending} error={optsError} />
         <select value={draft.source} onChange={(e) => set('source')(e.target.value)}>
           {SOURCES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
