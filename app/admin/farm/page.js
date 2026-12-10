@@ -15,7 +15,11 @@ import { splitFarmCsv } from '../../../lib/farm/import';
 // database (farm schema) with every parcel seen in an MLS export, so the page
 // is useful before the first title import and shows import coverage after.
 
-const PAGE = 100;
+// How many rows a page holds. 50 by default because that is a screenful you
+// can actually read; the larger sizes are there for the times you want to
+// scan or export a whole community at once. 500 is the server's own cap.
+const PAGE_SIZES = [50, 100, 250, 500];
+const PAGE = 50;
 
 const fmtDate = (v) => (v ? new Date(v + 'T00:00:00').toLocaleDateString() : '—');
 const fmtMoney = (v) => (v == null ? '—' : '$' + Number(v).toLocaleString());
@@ -522,6 +526,9 @@ function Table({ token }) {
   const [sort, setSort] = useState('address');
   const [dir, setDir] = useState('asc');
   const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(PAGE);
+  const [mailing, setMailing] = useState(false);
+  const [mailNote, setMailNote] = useState('');
 
   const [opts, setOpts] = useState({
     communities: [], areas: [], sub_types: [], statuses: [], tags: [], lists: [],
@@ -563,35 +570,44 @@ function Table({ token }) {
     setOptsPending(false);
   }, [token]);
 
+  // Everything the filter bar is asking for, as a query string. Shared by the
+  // table and by the mailing export, so the file can never describe a
+  // different set of homes than the one on screen.
+  const filterParams = useCallback(() => {
+    const a = applied;
+    const p = new URLSearchParams({
+      q: a.q, address: a.address, community: a.community, zip: a.zip,
+      mapped_community: a.mapped.join(','),
+      area: a.areas.join(','),
+      elementary_school: a.elementary.join(','),
+      middle_school: a.middle.join(','),
+      high_school: a.high.join(','),
+      status: a.statuses.join(','),
+      off_from: a.offFrom, off_to: a.offTo,
+      price_min: a.priceMin, price_max: a.priceMax,
+      sqft_min: a.sqftMin, sqft_max: a.sqftMax,
+      beds: a.beds, baths: a.baths,
+      built_from: a.builtFrom, built_to: a.builtTo,
+      sub_type: a.subTypes.join(','),
+      filter_list_id: a.lists.join(','),
+      source: a.source, sort,
+    });
+    // Repeated params, not comma-joined — a hand-typed tag may contain a comma.
+    for (const t of a.tags) p.append('tag_in', t);
+    for (const v of a.leads) p.append('lead', v);
+    for (const v of a.contacts) p.append('contact', v);
+    // dir is null right after switching column: leave it off so the server
+    // applies that column's own default rather than receiving "null".
+    if (dir) p.set('dir', dir);
+    return p;
+  }, [applied, sort, dir]);
+
   const load = useCallback(async () => {
     setLoading(true); setErr('');
     try {
-      const a = applied;
-      const p = new URLSearchParams({
-        q: a.q, address: a.address, community: a.community, zip: a.zip,
-        mapped_community: a.mapped.join(','),
-        area: a.areas.join(','),
-        elementary_school: a.elementary.join(','),
-        middle_school: a.middle.join(','),
-        high_school: a.high.join(','),
-        status: a.statuses.join(','),
-        off_from: a.offFrom, off_to: a.offTo,
-        price_min: a.priceMin, price_max: a.priceMax,
-        sqft_min: a.sqftMin, sqft_max: a.sqftMax,
-        beds: a.beds, baths: a.baths,
-        built_from: a.builtFrom, built_to: a.builtTo,
-        sub_type: a.subTypes.join(','),
-        filter_list_id: a.lists.join(','),
-        source: a.source, sort,
-        limit: String(PAGE), offset: String(page * PAGE),
-      });
-      // Repeated params, not comma-joined — a hand-typed tag may contain a comma.
-      for (const t of a.tags) p.append('tag_in', t);
-      for (const v of a.leads) p.append('lead', v);
-      for (const v of a.contacts) p.append('contact', v);
-      // dir is null right after switching column: leave it off so the server
-      // applies that column's own default rather than receiving "null".
-      if (dir) p.set('dir', dir);
+      const p = filterParams();
+      p.set('limit', String(pageSize));
+      p.set('offset', String(page * pageSize));
       const res = await fetch('/api/farm?' + p.toString(), {
         headers: { Authorization: 'Bearer ' + token },
       });
@@ -614,7 +630,7 @@ function Table({ token }) {
     } finally {
       setLoading(false);
     }
-  }, [token, applied, sort, dir, page]);
+  }, [token, filterParams, page, pageSize]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -646,7 +662,7 @@ function Table({ token }) {
     return Array.isArray(v) ? v.length > 0 : !!v;
   }).length;
 
-  const lastPage = Math.max(Math.ceil(matched / PAGE) - 1, 0);
+  const lastPage = Math.max(Math.ceil(matched / pageSize) - 1, 0);
 
   const exportCSV = () => {
     const cols = ['apn', 'address', 'city', 'zip', 'community', 'property_type', 'owner_names',
@@ -663,6 +679,55 @@ function Table({ token }) {
     a.download = 'main-database-page-' + (page + 1) + '-' + new Date().toISOString().slice(0, 10) + '.csv';
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  // The mailing list, in the six columns a mail house merges against:
+  // Name, Address1, Address2, city, state, zip. Built on the server from
+  // every parcel the filters match -- not the page -- because a mail drop
+  // is the whole search or it is nothing.
+  //
+  // It cannot be a plain download link: this screen authenticates with a
+  // bearer token, and a browser download sends no headers. So the file is
+  // fetched like any other request and handed to the browser as a blob.
+  const exportMailing = async () => {
+    setMailing(true); setMailNote('');
+    try {
+      const p = filterParams();
+      p.set('export', 'mailing');
+      const res = await fetch('/api/farm?' + p.toString(), {
+        headers: { Authorization: 'Bearer ' + token },
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => null);
+        setMailNote((j && j.error) || `Could not build the mailing list (${res.status}).`);
+        return;
+      }
+      const h = (k) => Number(res.headers.get(k) || 0);
+      const kept = h('X-Mailing-Rows');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'mailing-list-' + new Date().toISOString().slice(0, 10) + '.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+
+      // Say what was left out and why. A mailing list that quietly drops a
+      // third of the search is the kind of thing you find out about from the
+      // mail house, which is far too late.
+      const dropped = [];
+      if (h('X-Mailing-No-Owner')) dropped.push(`${fmtNum(h('X-Mailing-No-Owner'))} with no owner on file`);
+      if (h('X-Mailing-No-Apn')) dropped.push(`${fmtNum(h('X-Mailing-No-Apn'))} with no APN to match on`);
+      if (h('X-Mailing-Unmailable')) dropped.push(`${fmtNum(h('X-Mailing-Unmailable'))} with an incomplete address`);
+      setMailNote(
+        `${fmtNum(kept)} address${kept === 1 ? '' : 'es'} of ${fmtNum(h('X-Mailing-Matched'))} matching parcels`
+        + (dropped.length ? ' — skipped ' + dropped.join(', ') + '.' : '.'),
+      );
+    } catch (e) {
+      setMailNote('Could not build the mailing list: ' + ((e && e.message) || 'the request failed'));
+    } finally {
+      setMailing(false);
+    }
   };
 
   return (
@@ -775,6 +840,12 @@ function Table({ token }) {
         {rows.length > 0 && (
           <button className="f-exportbtn" type="button" onClick={exportCSV}>Export page CSV</button>
         )}
+        {matched > 0 && (
+          <button className="f-exportbtn" type="button" onClick={exportMailing} disabled={mailing}
+            title="Name, Address1, Address2, city, state, zip — every parcel these filters match, addressed to the owner's mailing address">
+            {mailing ? 'Building…' : 'Export mailing list'}
+          </button>
+        )}
       </form>
 
       <div className="f-resultbar">
@@ -786,6 +857,8 @@ function Table({ token }) {
           </span>
         )}
       </div>
+
+      {mailNote && <p className="f-mailnote">{mailNote}</p>}
 
       {err && <p className="f-err">{err}</p>}
 
@@ -866,11 +939,18 @@ function Table({ token }) {
               ← Previous
             </button>
             <span className="f-dim">
-              {fmtNum(page * PAGE + 1)}–{fmtNum(Math.min((page + 1) * PAGE, matched))} of {fmtNum(matched)}
+              {fmtNum(page * pageSize + 1)}–{fmtNum(Math.min((page + 1) * pageSize, matched))} of {fmtNum(matched)}
             </span>
             <button onClick={() => setPage((p) => p + 1)} disabled={page >= lastPage || loading}>
               Next →
             </button>
+            <label className="f-pagesize">
+              Rows
+              <select value={pageSize} onChange={(e) => { setPageSize(Number(e.target.value)); setPage(0); }}
+                disabled={loading}>
+                {PAGE_SIZES.map((n) => <option key={n} value={n}>{n}</option>)}
+              </select>
+            </label>
           </div>
 
           {detail && <ParcelDetail token={token} row={detail} onClose={() => setDetail(null)} />}
@@ -1130,6 +1210,9 @@ const css = `
   .f-zipinput { width: 140px; }
   .f-searchbtn { padding: 8px 18px; border: none; border-radius: 8px; background: #296190; color: #fff; font-size: 14px; font-family: inherit; cursor: pointer; }
   .f-searchbtn:disabled { opacity: .6; cursor: default; }
+  .f-mailnote { margin: 8px 0 0; padding: 8px 12px; border-radius: 8px; background: #eef5fa; color: #28526f; font-size: 13px; }
+  .f-pagesize { display: inline-flex; align-items: center; gap: 6px; margin-left: 12px; color: #69757c; font-size: 13px; }
+  .f-pagesize select { padding: 4px 6px; border: 1px solid #d3dade; border-radius: 6px; background: #fff; color: #46535a; font-size: 13px; font-family: inherit; }
   .f-resetbtn, .f-exportbtn { padding: 8px 16px; border: 1px solid #d3dade; border-radius: 8px; background: #fff; color: #46535a; font-size: 14px; font-family: inherit; cursor: pointer; }
   .f-resetbtn:hover, .f-exportbtn:hover { border-color: #296190; color: #296190; }
   .f-exportbtn { color: #296190; }

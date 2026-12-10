@@ -39,6 +39,28 @@ async function fetchAllPaginated(buildQuery, cap = 5000) {
   return { data: all, error: null };
 }
 
+// Every email address Real Geeks holds, lower-cased, including the second
+// address a lead can carry. Null if the table isn't there or won't read --
+// the caller then says so rather than reporting "not on Real Geeks" for
+// everybody, which is the same answer a working empty list would give.
+let rgEmailCache = { at: 0, set: null };
+async function realGeeksEmails() {
+  // A sync changes this a few times a day at most, and the cost of being 60
+  // seconds stale is that a lead imported in the last minute isn't flagged.
+  if (rgEmailCache.set && Date.now() - rgEmailCache.at < 60000) return rgEmailCache.set;
+  const { data, error } = await fetchAllPaginated(() =>
+    supabaseAdmin.from('realgeeks_leads').select('email,second_email').order('id', { ascending: true }), 20000);
+  if (error) return null;
+  const set = new Set();
+  for (const r of data || []) {
+    for (const e of [r.email, r.second_email]) {
+      if (e && e.trim()) set.add(e.trim().toLowerCase());
+    }
+  }
+  rgEmailCache = { at: Date.now(), set };
+  return set;
+}
+
 async function realscoutFetch(path, searchParams) {
   const token = process.env.REALSCOUT_API_TOKEN;
   if (!token) return { ok: false, status: 0, error: 'not_configured' };
@@ -233,6 +255,12 @@ export async function GET(request) {
       // 'yes' / 'no': whether this contact has been matched to a parcel in the
       // Main Database, by address or by email.
       const matchFilter = ['yes', 'no'].includes(url.searchParams.get('match')) ? url.searchParams.get('match') : '';
+      // 'yes' / 'no': whether this contact is ALSO a Real Geeks lead. The two
+      // systems share no id, so the join is the email address -- the one
+      // field a person types the same way into both. Real Geeks keeps a
+      // second email per lead (a spouse, usually), and that counts too.
+      const rgParam = url.searchParams.get('on_realgeeks');
+      const rgFilter = ['yes', 'no'].includes(rgParam) ? rgParam : '';
 
       const buildQuery = () => {
         let q = supabaseAdmin.from('v_realscout_contacts').select('*');
@@ -269,6 +297,23 @@ export async function GET(request) {
         contacts = contacts.filter((c) => (c.tags || []).some((t) => want.has(t)));
       }
 
+      // Which of these are on the Real Geeks list too. Two thousand leads is
+      // three pages, so the set is built on every load rather than only when
+      // the filter is on: the flag rides back on each contact, which is what
+      // lets the screen mark the row as well as hide it.
+      const rgEmails = await realGeeksEmails();
+      if (rgEmails) {
+        contacts = contacts.map((c) => ({
+          ...c,
+          on_realgeeks: !!(c.email && rgEmails.has(c.email.trim().toLowerCase())),
+        }));
+        if (rgFilter) contacts = contacts.filter((c) => c.on_realgeeks === (rgFilter === 'yes'));
+      } else if (rgFilter) {
+        // Better to say the filter did nothing than to return a list that
+        // silently ignored it.
+        return NextResponse.json({ ok: false, error: 'realgeeks_unavailable' });
+      }
+
       const { count } = await supabaseAdmin.from('realscout_contacts').select('*', { count: 'exact', head: true });
       const newest = contacts.reduce((acc, r) => (r.synced_at > acc ? r.synced_at : acc), '');
 
@@ -277,7 +322,16 @@ export async function GET(request) {
       const byLead = await matchesForLeads('realscout', contacts.map((c) => c.id));
       const withMatches = contacts.map((c) => ({ ...c, matches: byLead.get(c.id) || [] }));
 
-      return NextResponse.json({ ok: true, contacts: withMatches, total: count || 0, lastSyncedAt: newest || null });
+      return NextResponse.json({
+        ok: true,
+        contacts: withMatches,
+        // Two different numbers, and the screen shows both: `matched` is how
+        // many the filters kept, `total` is how many are synced at all.
+        matched: withMatches.length,
+        total: count || 0,
+        onRealGeeks: withMatches.filter((c) => c.on_realgeeks).length,
+        lastSyncedAt: newest || null,
+      });
     }
 
     return NextResponse.json({ ok: false, error: 'Unknown action.' }, { status: 400 });

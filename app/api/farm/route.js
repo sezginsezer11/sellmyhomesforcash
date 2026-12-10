@@ -6,6 +6,7 @@ import { farmDb } from '../../../lib/farm/db';
 import { resolveApnsByAddress, apnKey, chunked } from '../../../lib/farm/resolve-apn';
 import { LEAD_SOURCES } from '../../../lib/leadmatch';
 import { parseFarmCsv, summarize, classifyOwner } from '../../../lib/farm/import';
+import { mailingRow, mailingCsv, isMailable } from '../../../lib/mailing-csv';
 
 // ===== Main Database =====
 // One row per parcel, keyed by APN and address. Two sources:
@@ -431,10 +432,10 @@ export async function GET(request) {
   }
 
   // ---- the parcel page, filtered and counted by the database ----
-  const build = (table, withMap) => {
+  const build = (table, withMap, fields) => {
     let sel = supabaseAdmin
       .from(table)
-      .select(withMap ? MAPPED_FIELDS : PARCEL_FIELDS, { count: 'exact' })
+      .select(fields || (withMap ? MAPPED_FIELDS : PARCEL_FIELDS), { count: 'exact' })
       .or(zipFilter);
 
     // The community and area filters read the map, the same column the table
@@ -552,6 +553,16 @@ export async function GET(request) {
     if (sortCol !== 'group_key') sel = sel.order('group_key', { ascending: true });
     return sel;
   };
+
+  // ---- the mailing list, for every parcel the filters match ----
+  //
+  // Not the page: a mail drop is the whole search or it is nothing. The
+  // filters are the same ones the table is looking at, so what comes out of
+  // here is exactly what is on screen, 15,000 rows of it if that is what is
+  // selected.
+  if (url.searchParams.get('export') === 'mailing') {
+    return mailingExport(build, warnings);
+  }
 
   // The headline counts don't depend on which page is being looked at, so they
   // are started here and collected at the end. Run one after another they cost
@@ -736,6 +747,143 @@ export async function GET(request) {
     sortable: Object.keys(SORTABLE),
     warnings,
   });
+}
+
+// ---------------------------------------------------------------------
+// Mailing-list export
+// ---------------------------------------------------------------------
+//
+// Six columns -- Name, Address1, Address2, city, state, zip -- because that
+// is what a mail house merges against. Everything else the table knows is
+// left out on purpose: a letter shop that is handed thirty columns bills for
+// the ones it has to strip.
+//
+// The address is the OWNER'S mailing address, not the house. Those are the
+// same line for most of the farm and deliberately different for the rest --
+// an absentee owner in Escondido gets the letter in Escondido, which is the
+// whole reason the mailing address is stored apart from the property.
+//
+// farm.v_mail_recipients already drops anyone on the mail suppression list,
+// so opting out is honoured here by using the view rather than the tables
+// under it. Phone numbers never come into this: DNC governs calls, and this
+// file is paper.
+const MAIL_FIELDS = 'resolved_apn,apn_normalized,group_key';
+const MAIL_CAP = 50000;
+
+async function mailingExport(build, warnings) {
+  // ---- which parcels, in the same order the table shows them ----
+  let usedMap = true;
+  let first = await build('mls_parcels_mapped', true, MAIL_FIELDS).range(0, 999);
+  if (first.error && ['42P01', 'PGRST205', '42703'].includes(first.error.code)) {
+    usedMap = false;
+    first = await build('mls_parcels', false, 'apn_normalized,group_key').range(0, 999);
+  }
+  if (first.error) {
+    return NextResponse.json({ error: first.error.message, code: first.error.code }, { status: 500 });
+  }
+
+  const matched = first.count ?? 0;
+  const table = usedMap ? 'mls_parcels_mapped' : 'mls_parcels';
+  const fields = usedMap ? MAIL_FIELDS : 'apn_normalized,group_key';
+  const wanted = Math.min(matched, MAIL_CAP);
+  const starts = [];
+  for (let from = 1000; from < wanted; from += 1000) starts.push(from);
+  const rest = await Promise.all(
+    starts.map((from) => build(table, usedMap, fields).range(from, from + 999)),
+  );
+  const failed = rest.find((r) => r.error);
+  if (failed) {
+    return NextResponse.json({ error: failed.error.message, code: failed.error.code }, { status: 500 });
+  }
+  const parcels = (first.data || []).concat(...rest.map((r) => r.data || []));
+
+  // ---- the owner behind each one ----
+  //
+  // A parcel with no APN cannot be joined to an owner at all: the MLS export
+  // it came from shipped without one. Counted, not hidden.
+  const apns = [];
+  let noApn = 0;
+  const seen = new Set();
+  for (const p of parcels) {
+    const a = apnKey(p.resolved_apn ?? p.apn_normalized);
+    if (!a) { noApn += 1; continue; }
+    if (seen.has(a)) continue;
+    seen.add(a);
+    apns.push(a);
+  }
+
+  // Two ways to ask, and the cheaper one depends on how much of the farm the
+  // filters kept. Reading the whole view is 16 parallel pages and about two
+  // seconds flat; asking for named APNs is one request per 500 of them, which
+  // wins easily on a narrow search and loses badly on "show all".
+  const byApn = new Map();
+  let viewError = null;
+  try {
+    const db = farmDb();
+    const cols = 'apn,owner_names,mail_address_line,mail_city,mail_state,mail_zip,owner_lives_elsewhere';
+    if (apns.length > 5000) {
+      const pages = [];
+      for (let from = 0; from < apns.length + 1000; from += 1000) pages.push(from);
+      const got = await Promise.all(pages.map((from) => db.from('v_mail_recipients')
+        .select(cols).order('apn', { ascending: true }).range(from, from + 999)));
+      const bad = got.find((g) => g.error);
+      if (bad) throw new Error(bad.error.message);
+      for (const g of got) for (const r of g.data || []) byApn.set(apnKey(r.apn), r);
+    } else {
+      const chunks = [];
+      for (let i = 0; i < apns.length; i += 500) chunks.push(apns.slice(i, i + 500));
+      const got = await Promise.all(chunks.map((c) => db.from('v_mail_recipients').select(cols).in('apn', c)));
+      const bad = got.find((g) => g.error);
+      if (bad) throw new Error(bad.error.message);
+      for (const g of got) for (const r of g.data || []) byApn.set(apnKey(r.apn), r);
+    }
+  } catch (e) {
+    viewError = e.message || 'Could not read the homeowner database.';
+  }
+  if (viewError) {
+    return NextResponse.json({ error: 'No mailing list: ' + viewError }, { status: 503 });
+  }
+
+  // ---- six columns ----
+  const rows = [];
+  let noOwner = 0;
+  let unmailable = 0;
+  for (const apn of apns) {
+    const m = byApn.get(apn);
+    // Known to the MLS, absent from the homeowner database, or on the mail
+    // suppression list the view applies. Nothing to address a letter to.
+    if (!m || !m.owner_names) { noOwner += 1; continue; }
+    const row = mailingRow({
+      name: m.owner_names,
+      address: m.mail_address_line,
+      city: m.mail_city,
+      state: m.mail_state,
+      zip: m.mail_zip,
+    });
+    if (!isMailable(row)) { unmailable += 1; continue; }
+    rows.push(row);
+  }
+
+  const csv = mailingCsv(rows);
+  const stamp = new Date().toISOString().slice(0, 10);
+  // The counts ride in headers rather than the body so the body stays a
+  // clean CSV: the screen reads them to say what it left out, and anything
+  // that just saves the file is none the wiser.
+  const headers = {
+    'Content-Type': 'text/csv; charset=utf-8',
+    'Content-Disposition': `attachment; filename="mailing-list-${stamp}.csv"`,
+    'Cache-Control': 'no-store',
+    'X-Mailing-Matched': String(matched),
+    'X-Mailing-Rows': String(rows.length),
+    'X-Mailing-No-Apn': String(noApn),
+    'X-Mailing-No-Owner': String(noOwner),
+    'X-Mailing-Unmailable': String(unmailable),
+    'X-Mailing-Capped': matched > MAIL_CAP ? '1' : '0',
+    'Access-Control-Expose-Headers':
+      'X-Mailing-Matched,X-Mailing-Rows,X-Mailing-No-Apn,X-Mailing-No-Owner,X-Mailing-Unmailable,X-Mailing-Capped',
+  };
+  if (warnings.length) headers['X-Mailing-Warning'] = warnings.join(' | ').slice(0, 500);
+  return new NextResponse(csv, { headers });
 }
 
 // =====================================================================

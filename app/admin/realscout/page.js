@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { supabaseBrowser } from '../../../lib/supabase-browser';
+import { mailingRow, mailingCsv, isMailable } from '../../../lib/mailing-csv';
 
 const MAPS_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY;
 // Carmel Valley — where the map sits before anything is plotted.
@@ -32,6 +33,63 @@ const SHOWN_TAGS = 2;
 const tagLabel = (t) => t.replace(/^RealScout /, '');
 
 const TYPE_LABEL = { SELLER: 'Seller', BUYER: 'Buyer', BUYER_SELLER: 'Buyer & Seller', OTHER: 'Other' };
+
+// How many rows a page holds. 50 to start: a screenful you can read without
+// scrolling past what you came for. The bigger sizes are for scanning or for
+// picking a whole segment to export in one go.
+const PAGE_SIZES = [50, 100, 250, 500];
+
+// Which value each header sorts on. The whole filtered list is already in the
+// browser -- the API sends every match, not a page -- so sorting is done here
+// and lands instantly, and it sorts ALL the matches rather than reordering
+// whatever happens to be on the current page.
+const SORT_KEYS = {
+  name: (c) => [c.last_name, c.first_name].filter(Boolean).join(' ').toLowerCase(),
+  address: (c) => (c.street || cityLine(c) || '').toLowerCase(),
+  type: (c) => TYPE_LABEL[c.contact_type] || '',
+  email: (c) => (c.email || '').toLowerCase(),
+  phone: (c) => (c.primary_mobile_phone || '').replace(/\D/g, ''),
+  realgeeks: (c) => (c.on_realgeeks ? 1 : 0),
+  tags: (c) => (c.tags || []).length,
+  scout_score: (c) => c.scout_score,
+  last_active_at: (c) => c.last_active_at,
+  rs_created_at: (c) => c.rs_created_at,
+};
+// Text reads A-Z first; scores, dates and counts are nearly always wanted
+// biggest or most recent first.
+const SORT_ASC_FIRST = new Set(['name', 'address', 'type', 'email', 'phone']);
+
+// Missing values sort last whichever way the column is pointing: a contact
+// with no phone number is not "the smallest phone number", it is an absence,
+// and it belongs at the bottom of the list either way.
+function compareBy(key, dir) {
+  const get = SORT_KEYS[key];
+  const sign = dir === 'asc' ? 1 : -1;
+  return (a, b) => {
+    const x = get(a), y = get(b);
+    const xe = x == null || x === '';
+    const ye = y == null || y === '';
+    if (xe && ye) return 0;
+    if (xe) return 1;
+    if (ye) return -1;
+    if (x < y) return -sign;
+    if (x > y) return sign;
+    return 0;
+  };
+}
+
+function Th({ sortKey, label, cls, sort, dir, onSort }) {
+  const className = [cls, sortKey ? 'r-sortable' : null].filter(Boolean).join(' ') || undefined;
+  if (!sortKey) return <th className={className}>{label}</th>;
+  const on = sort === sortKey;
+  return (
+    <th className={className} aria-sort={on ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+      <button type="button" className={'r-sortbtn' + (on ? ' on' : '')} onClick={() => onSort(sortKey)}>
+        {label}{on ? <span className="r-arrow">{dir === 'asc' ? '\u25B2' : '\u25BC'}</span> : null}
+      </button>
+    </th>
+  );
+}
 
 // "San Diego, CA 92130" — from whichever of the three the contact has.
 const cityLine = (c) => [[c.city, c.state].filter(Boolean).join(', '), c.zipcode].filter(Boolean).join(' ');
@@ -82,6 +140,8 @@ function Contacts({ token }) {
 
   const [contacts, setContacts] = useState([]);
   const [total, setTotal] = useState(0);
+  const [matched, setMatched] = useState(0);
+  const [rgCount, setRgCount] = useState(0);
   const [lastSyncedAt, setLastSyncedAt] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -90,7 +150,16 @@ function Contacts({ token }) {
   const [zip, setZip] = useState('');
   const [contactType, setContactType] = useState('');
   const [minScore, setMinScore] = useState('');
+  // '' | 'yes' | 'no' — whether this contact is also a Real Geeks lead.
+  const [onRealGeeks, setOnRealGeeks] = useState('');
+  // Sorting and paging happen in the browser: the API sends every match, so
+  // reordering or turning a page costs nothing and never refetches.
   const [sort, setSort] = useState('last_active_at');
+  const [dir, setDir] = useState('desc');
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(PAGE_SIZES[0]);
+  const [selected, setSelected] = useState(() => new Set());
+  const [exportNote, setExportNote] = useState('');
   const [tags, setTags] = useState([]);
   const [tagMode, setTagMode] = useState('any');
   const [tagOptions, setTagOptions] = useState([]);
@@ -100,6 +169,86 @@ function Contacts({ token }) {
   const [view, setView] = useState('table'); // table | map
   const [geocoding, setGeocoding] = useState(false);
   const [geoProgress, setGeoProgress] = useState(null);
+
+  // ---- sorted, paged, selected ----
+  //
+  // All three are derived, not stored. The list the API sent is the single
+  // source of truth; sorting re-orders a copy, the page is a slice of that,
+  // and the selection is a set of ids that survives both.
+  const sorted = useMemo(
+    () => (SORT_KEYS[sort] ? [...contacts].sort(compareBy(sort, dir)) : contacts),
+    [contacts, sort, dir],
+  );
+  const lastPage = Math.max(Math.ceil(sorted.length / pageSize) - 1, 0);
+  const pageRows = useMemo(
+    () => sorted.slice(page * pageSize, page * pageSize + pageSize),
+    [sorted, page, pageSize],
+  );
+
+  const setSorting = (key) => {
+    if (key === sort) setDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    else { setSort(key); setDir(SORT_ASC_FIRST.has(key) ? 'asc' : 'desc'); }
+    setPage(0);
+  };
+
+  const toggleOne = (id) => setSelected((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  // The header checkbox acts on this page, not on all 2,594 matches. "Select
+  // every match" is its own button next to the count, so the two can never be
+  // confused with each other.
+  const pageAllSelected = pageRows.length > 0 && pageRows.every((c) => selected.has(c.id));
+  const togglePage = () => setSelected((prev) => {
+    const next = new Set(prev);
+    if (pageAllSelected) for (const c of pageRows) next.delete(c.id);
+    else for (const c of pageRows) next.add(c.id);
+    return next;
+  });
+  const selectAllMatches = () => setSelected(new Set(sorted.map((c) => c.id)));
+  const clearSelection = () => setSelected(new Set());
+
+  // What an export writes out: the selection if there is one, otherwise
+  // everything the filters matched. Never just the page -- a page is where
+  // you are looking, not what you picked.
+  const exportSet = () => (selected.size ? sorted.filter((c) => selected.has(c.id)) : sorted);
+
+  const download = (text, type, name) => {
+    const url = URL.createObjectURL(new Blob([text], { type }));
+    const a = document.createElement('a');
+    a.href = url; a.download = name; a.click();
+    URL.revokeObjectURL(url);
+  };
+  const stamp = () => new Date().toISOString().slice(0, 10);
+
+  // The mailing list: the same six columns the Main Database exports, so one
+  // mail drop can be built from both lists without reconciling two shapes.
+  const exportMailing = () => {
+    const rows = exportSet()
+      .map((c) => mailingRow({
+        name: [c.first_name, c.last_name].filter(Boolean).join(' '),
+        address: c.street,
+        city: c.city,
+        state: c.state,
+        zip: c.zipcode,
+      }))
+      .filter(isMailable);
+    download(mailingCsv(rows), 'text/csv;charset=utf-8', `realscout-mailing-${stamp()}.csv`);
+    setExportNote(`${rows.length} mailable address${rows.length === 1 ? '' : 'es'} of ${exportSet().length} selected.`);
+  };
+
+  // Everything on screen, for a spreadsheet rather than a mail house.
+  const exportFull = () => {
+    const cols = ['first_name', 'last_name', 'email', 'primary_mobile_phone', 'street', 'city', 'state',
+      'zipcode', 'contact_type', 'status', 'lead_source', 'scout_score', 'on_realgeeks', 'tags',
+      'last_active_at', 'rs_created_at', 'realscout_url'];
+    const esc = (v) => '"' + (v == null ? '' : String(Array.isArray(v) ? v.join('; ') : v).replace(/"/g, '""')) + '"';
+    const rows = exportSet();
+    const body = [cols.join(',')].concat(rows.map((c) => cols.map((k) => esc(c[k])).join(',')));
+    download(body.join('\r\n') + '\r\n', 'text/csv;charset=utf-8', `realscout-contacts-${stamp()}.csv`);
+    setExportNote(`${rows.length} contact${rows.length === 1 ? '' : 's'} exported.`);
+  };
 
   const mappable = useMemo(() => contacts.filter((c) => c.lat && c.lng), [contacts]);
   const needsGeocode = useMemo(() => contacts.filter((c) => c.lat == null && c.street).length, [contacts]);
@@ -149,18 +298,30 @@ function Contacts({ token }) {
   const loadContacts = async () => {
     setLoading(true); setError(null);
     try {
-      const params = new URLSearchParams({ action: 'synced', sort });
+      // The server's sort is only the order the rows arrive in; the headers
+      // re-sort them here. It still goes in because paging through 5,000
+      // rows server-side needs a stable order to page by.
+      const params = new URLSearchParams({ action: 'synced', sort: 'last_active_at' });
       if (name.trim()) params.set('name', name.trim());
       if (address.trim()) params.set('address', address.trim());
       if (zip.trim()) params.set('zip', zip.trim());
       if (contactType) params.set('contact_type', contactType);
       if (minScore) params.set('min_score', minScore);
+      if (onRealGeeks) params.set('on_realgeeks', onRealGeeks);
       for (const t of tags) params.append('tag', t);
       if (tags.length > 1) params.set('tag_mode', tagMode);
       const res = await fetch('/api/realscout?' + params.toString(), { headers: { Authorization: 'Bearer ' + token() } });
       const j = await res.json();
       if (!j.ok) { setError(j); setContacts([]); setLoading(false); return; }
-      setContacts(j.contacts); setTotal(j.total); setLastSyncedAt(j.lastSyncedAt);
+      setContacts(j.contacts);
+      setMatched(j.matched ?? j.contacts.length);
+      setRgCount(j.onRealGeeks || 0);
+      setTotal(j.total);
+      setLastSyncedAt(j.lastSyncedAt);
+      // A new result set makes the old selection meaningless — the ids in it
+      // may not even be on the list any more.
+      setSelected(new Set());
+      setPage(0);
     } catch { setError({ error: 'network_error' }); }
     setLoading(false);
   };
@@ -168,7 +329,7 @@ function Contacts({ token }) {
   useEffect(() => {
     if (account?.ok) loadContacts();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [account?.ok, sort]);
+  }, [account?.ok]);
 
   useEffect(() => {
     if (account?.ok) loadTagOptions();
@@ -274,6 +435,15 @@ function Contacts({ token }) {
           <option value="40">Score 40+</option>
           <option value="60">Score 60+ (most active)</option>
         </select>
+        {/* Matched on the email address: it is the only field a person types
+            the same way into both systems, and Real Geeks' second email
+            (usually a spouse's) counts as the same lead. */}
+        <select value={onRealGeeks} onChange={(e) => setOnRealGeeks(e.target.value)}
+          title="Whether this contact is also a lead in Real Geeks, matched on email address">
+          <option value="">Real Geeks: either</option>
+          <option value="yes">Also on Real Geeks</option>
+          <option value="no">Not on Real Geeks</option>
+        </select>
         <select value={contactType} onChange={(e) => setContactType(e.target.value)}>
           <option value="">Any type</option>
           <option value="SELLER">Seller</option>
@@ -293,11 +463,6 @@ function Contacts({ token }) {
             <option value="all">All of these tags</option>
           </select>
         )}
-        <select value={sort} onChange={(e) => setSort(e.target.value)}>
-          <option value="last_active_at">Sort: Last active</option>
-          <option value="rs_created_at">Sort: Created</option>
-          <option value="scout_score">Sort: Scout Score</option>
-        </select>
         <button type="submit" className="r-searchbtn" disabled={loading}>{loading ? 'Searching…' : 'Search'}</button>
       </form>
 
@@ -307,8 +472,53 @@ function Contacts({ token }) {
           <p>The <code>realscout_contacts</code> table doesn't exist yet. Run <code>add_realscout_contacts.sql</code> in the Supabase SQL editor, then hit Sync.</p>
         </div>
       ) : error ? (
-        <p className="r-err">{error.status === 429 ? 'Rate limited — try again shortly.' : 'Could not load contacts.'}</p>
+        <p className="r-err">
+          {error.error === 'realgeeks_unavailable'
+            ? 'Could not read the Real Geeks list, so that filter could not be applied. Clear it to see the rest.'
+            : error.status === 429 ? 'Rate limited — try again shortly.'
+            : 'Could not load contacts.'}
+        </p>
       ) : null}
+
+      <div className="r-resultbar">
+        <span>
+          <b>{matched.toLocaleString()}</b> lead{matched === 1 ? '' : 's'} match
+          {total > matched && <span className="r-dim"> of {total.toLocaleString()} synced</span>}
+        </span>
+        {rgCount > 0 && !onRealGeeks && (
+          <button type="button" className="r-chip" onClick={() => { setOnRealGeeks('yes'); }}
+            title="Show only the ones that are also Real Geeks leads">
+            {rgCount.toLocaleString()} also on Real Geeks
+          </button>
+        )}
+        {selected.size > 0 ? (
+          <>
+            <span className="r-selcount">{selected.size.toLocaleString()} selected</span>
+            {selected.size < sorted.length && (
+              <button type="button" className="r-textbtn" onClick={selectAllMatches}>
+                Select all {sorted.length.toLocaleString()}
+              </button>
+            )}
+            <button type="button" className="r-textbtn" onClick={clearSelection}>Clear</button>
+          </>
+        ) : matched > 0 && (
+          <button type="button" className="r-textbtn" onClick={selectAllMatches}>Select all</button>
+        )}
+        <span className="r-spacer" />
+        {matched > 0 && (
+          <>
+            <button type="button" className="r-exportbtn" onClick={exportMailing}
+              title="Name, Address1, Address2, city, state, zip — the shape a mail house merges against">
+              Export mailing list
+            </button>
+            <button type="button" className="r-exportbtn" onClick={exportFull}
+              title="Every column on screen, for a spreadsheet">
+              Export all columns
+            </button>
+          </>
+        )}
+      </div>
+      {exportNote && <p className="r-exportnote">{exportNote}</p>}
 
       <div className="r-viewbar">
         <div className="r-toggle">
@@ -335,13 +545,31 @@ function Contacts({ token }) {
         <table className="r-table">
           <thead>
             <tr>
-              <th className="r-name">Name</th><th>Address</th><th>Type</th><th>Email</th><th>Phone</th><th>Tags</th>
-              <th className="r-r">Scout Score</th><th>Last active</th><th>Created</th><th></th>
+              <th className="r-check">
+                <input type="checkbox" checked={pageAllSelected} onChange={togglePage}
+                  aria-label="Select every lead on this page"
+                  title="Select every lead on this page" />
+              </th>
+              <Th sortKey="name" label="Name" cls="r-name" sort={sort} dir={dir} onSort={setSorting} />
+              <Th sortKey="address" label="Address" sort={sort} dir={dir} onSort={setSorting} />
+              <Th sortKey="type" label="Type" sort={sort} dir={dir} onSort={setSorting} />
+              <Th sortKey="email" label="Email" sort={sort} dir={dir} onSort={setSorting} />
+              <Th sortKey="phone" label="Phone" sort={sort} dir={dir} onSort={setSorting} />
+              <Th sortKey="realgeeks" label="Real Geeks" sort={sort} dir={dir} onSort={setSorting} />
+              <Th sortKey="tags" label="Tags" sort={sort} dir={dir} onSort={setSorting} />
+              <Th sortKey="scout_score" label="Scout Score" cls="r-r" sort={sort} dir={dir} onSort={setSorting} />
+              <Th sortKey="last_active_at" label="Last active" sort={sort} dir={dir} onSort={setSorting} />
+              <Th sortKey="rs_created_at" label="Created" sort={sort} dir={dir} onSort={setSorting} />
+              <th />
             </tr>
           </thead>
           <tbody>
-            {contacts.map((c) => (
-              <tr key={c.id}>
+            {pageRows.map((c) => (
+              <tr key={c.id} className={selected.has(c.id) ? 'r-on' : undefined}>
+                <td className="r-check">
+                  <input type="checkbox" checked={selected.has(c.id)} onChange={() => toggleOne(c.id)}
+                    aria-label={'Select ' + ([c.first_name, c.last_name].filter(Boolean).join(' ') || 'this lead')} />
+                </td>
                 <td className="r-name">{[c.first_name, c.last_name].filter(Boolean).join(' ') || '—'}</td>
                 <td className="r-addr">
                   {c.street || cityLine(c) ? (
@@ -354,6 +582,7 @@ function Contacts({ token }) {
                 <td>{TYPE_LABEL[c.contact_type] || '—'}</td>
                 <td>{c.email || '—'}</td>
                 <td>{c.primary_mobile_phone || '—'}</td>
+                <td>{c.on_realgeeks ? <span className="r-pill">Yes</span> : <span className="r-dim">—</span>}</td>
                 <td className="r-tags" title={(c.tags || []).join(', ')}>
                   {(c.tags || []).length === 0 ? '—' : (
                     <>
@@ -369,11 +598,27 @@ function Contacts({ token }) {
               </tr>
             ))}
             {!loading && contacts.length === 0 && !error && (
-              <tr><td colSpan={10} className="r-dim">{total > 0 ? 'No contacts match those filters.' : 'Nothing synced yet.'}</td></tr>
+              <tr><td colSpan={12} className="r-dim">{total > 0 ? 'No contacts match those filters.' : 'Nothing synced yet.'}</td></tr>
             )}
           </tbody>
         </table>
       </div>
+      )}
+      {view === 'table' && matched > 0 && (
+        <div className="r-pager">
+          <button onClick={() => setPage((n) => Math.max(n - 1, 0))} disabled={page === 0}>← Previous</button>
+          <span className="r-dim">
+            {(page * pageSize + 1).toLocaleString()}–{Math.min((page + 1) * pageSize, sorted.length).toLocaleString()}
+            {' of '}{sorted.length.toLocaleString()}
+          </span>
+          <button onClick={() => setPage((n) => n + 1)} disabled={page >= lastPage}>Next →</button>
+          <label className="r-pagesize">
+            Rows
+            <select value={pageSize} onChange={(e) => { setPageSize(Number(e.target.value)); setPage(0); }}>
+              {PAGE_SIZES.map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </label>
+        </div>
       )}
       {contacts.length >= 5000 && <p className="r-dim">Showing the first 5,000 matches — narrow the filters to see the rest.</p>}
     </div>
@@ -618,8 +863,49 @@ const css = `
   .r-addr2 { color: #6a7a82; font-size: 12px; }
   .r-more { color: #8b979d; }
   /* Keep the person visible while scrolling the rest sideways. */
-  .r-table .r-name { position: sticky; left: 0; z-index: 1; background: #fff; }
+  /* The checkbox column is now the one pinned to the left edge, so the name
+     column is pinned just past it rather than underneath it. */
+  .r-table .r-check { width: 44px; padding-right: 0; position: sticky; left: 0; z-index: 1; background: #fff; }
+  .r-table th.r-check { background: #f7f9fa; z-index: 2; }
+  .r-table .r-check input { cursor: pointer; margin: 0; }
+  .r-table .r-name { position: sticky; left: 44px; z-index: 1; background: #fff; }
   .r-table th.r-name { background: #f7f9fa; z-index: 2; }
+  .r-table tr.r-on td { background: #f2f8fc; }
+  .r-table tr.r-on td.r-name, .r-table tr.r-on td.r-check { background: #f2f8fc; }
+
+  /* Sortable headers: a button that looks like the header text it replaces. */
+  .r-table th.r-sortable { padding: 0; }
+  .r-sortbtn { width: 100%; padding: 9px 12px; border: 0; background: none; font: inherit; font-weight: 600;
+    color: #46535a; text-align: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+  .r-sortbtn:hover { color: #296190; }
+  .r-sortbtn.on { color: #296190; }
+  .r-arrow { font-size: 9px; }
+  .r-table th.r-r .r-sortbtn { justify-content: flex-end; }
+
+  .r-resultbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 4px 0 12px;
+    font-size: 14px; color: #46535a; }
+  .r-resultbar .r-spacer { flex: 1; }
+  .r-selcount { padding: 3px 10px; border-radius: 999px; background: #296190; color: #fff; font-size: 13px; }
+  .r-chip { padding: 3px 10px; border: 1px solid #cfe0ec; border-radius: 999px; background: #eef5fa;
+    color: #28526f; font-size: 13px; font-family: inherit; cursor: pointer; }
+  .r-chip:hover { border-color: #296190; }
+  .r-textbtn { border: 0; background: none; padding: 0; color: #296190; font-size: 13px; font-family: inherit;
+    cursor: pointer; text-decoration: underline; }
+  .r-exportbtn { padding: 7px 14px; border: 1px solid #d3dade; border-radius: 8px; background: #fff;
+    color: #296190; font-size: 13px; font-family: inherit; cursor: pointer; }
+  .r-exportbtn:hover { border-color: #296190; }
+  .r-exportnote { margin: 0 0 12px; padding: 8px 12px; border-radius: 8px; background: #eef5fa;
+    color: #28526f; font-size: 13px; }
+  .r-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #e8f3ea;
+    color: #2d6a3d; font-size: 12px; }
+
+  .r-pager { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+  .r-pager button { padding: 7px 14px; border: 1px solid #d3dade; border-radius: 8px; background: #fff;
+    color: #46535a; font-size: 13px; font-family: inherit; cursor: pointer; }
+  .r-pager button:disabled { opacity: .45; cursor: default; }
+  .r-pagesize { display: inline-flex; align-items: center; gap: 6px; margin-left: 4px; color: #69757c; font-size: 13px; }
+  .r-pagesize select { padding: 4px 6px; border: 1px solid #d3dade; border-radius: 6px; background: #fff;
+    color: #46535a; font-size: 13px; font-family: inherit; }
 
   .r-viewbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
   .r-toggle { display: inline-flex; border: 1px solid #d3dade; border-radius: 8px; overflow: hidden; }
