@@ -78,6 +78,56 @@ function compareBy(key, dir) {
   };
 }
 
+// The three things you can ask of the Real Geeks column, from the column
+// itself: sort it, or keep only one side of it. The options are the same
+// three the filter bar offers and they drive the same state, so the two
+// controls can never disagree about what is on screen.
+const RG_OPTIONS = [
+  ['', 'Any \u2014 Real Geeks or not'],
+  ['yes', 'Also on Real Geeks'],
+  ['no', 'Not on Real Geeks'],
+];
+
+function RealGeeksTh({ sort, dir, onSort, value, onFilter }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    const onEsc = (e) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onEsc);
+    return () => { document.removeEventListener('mousedown', onDoc); document.removeEventListener('keydown', onEsc); };
+  }, [open]);
+
+  const on = sort === 'realgeeks';
+  return (
+    <th className="r-sortable r-rgth" aria-sort={on ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+      <span className="r-rgwrap" ref={ref}>
+        <button type="button" className={'r-sortbtn' + (on ? ' on' : '')} onClick={() => onSort('realgeeks')}>
+          Real Geeks{on ? <span className="r-arrow">{dir === 'asc' ? '\u25B2' : '\u25BC'}</span> : null}
+        </button>
+        <button type="button" className={'r-filtbtn' + (value ? ' on' : '')} onClick={() => setOpen((o) => !o)}
+          aria-haspopup="menu" aria-expanded={open}
+          title={value ? 'Filtered — click to change' : 'Filter by Real Geeks'}>
+          {'\u25BE'}
+        </button>
+        {open && (
+          <div className="r-filtmenu" role="menu">
+            {RG_OPTIONS.map(([v, label]) => (
+              <button key={v || 'any'} type="button" role="menuitemradio" aria-checked={value === v}
+                className={'r-filtopt' + (value === v ? ' on' : '')}
+                onClick={() => { onFilter(v); setOpen(false); }}>
+                <span className="r-tick">{value === v ? '\u2713' : ''}</span>{label}
+              </button>
+            ))}
+          </div>
+        )}
+      </span>
+    </th>
+  );
+}
+
 function Th({ sortKey, label, cls, sort, dir, onSort }) {
   const className = [cls, sortKey ? 'r-sortable' : null].filter(Boolean).join(' ') || undefined;
   if (!sortKey) return <th className={className}>{label}</th>;
@@ -140,7 +190,6 @@ function Contacts({ token }) {
 
   const [contacts, setContacts] = useState([]);
   const [total, setTotal] = useState(0);
-  const [matched, setMatched] = useState(0);
   const [rgCount, setRgCount] = useState(0);
   const [lastSyncedAt, setLastSyncedAt] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -175,15 +224,25 @@ function Contacts({ token }) {
   // All three are derived, not stored. The list the API sent is the single
   // source of truth; sorting re-orders a copy, the page is a slice of that,
   // and the selection is a set of ids that survives both.
-  const sorted = useMemo(
-    () => (SORT_KEYS[sort] ? [...contacts].sort(compareBy(sort, dir)) : contacts),
-    [contacts, sort, dir],
+  // Narrowed by the Real Geeks filter, whichever of the three controls set it.
+  const visible = useMemo(
+    () => (onRealGeeks ? contacts.filter((c) => c.on_realgeeks === (onRealGeeks === 'yes')) : contacts),
+    [contacts, onRealGeeks],
   );
+  const sorted = useMemo(
+    () => (SORT_KEYS[sort] ? [...visible].sort(compareBy(sort, dir)) : visible),
+    [visible, sort, dir],
+  );
+  const matched = visible.length;
   const lastPage = Math.max(Math.ceil(sorted.length / pageSize) - 1, 0);
   const pageRows = useMemo(
     () => sorted.slice(page * pageSize, page * pageSize + pageSize),
     [sorted, page, pageSize],
   );
+
+  // A different slice of the list means the page you were on and the rows you
+  // had ticked no longer describe anything.
+  const applyRealGeeks = (v) => { setOnRealGeeks(v); setPage(0); setSelected(new Set()); };
 
   const setSorting = (key) => {
     if (key === sort) setDir((d) => (d === 'asc' ? 'desc' : 'asc'));
@@ -307,14 +366,15 @@ function Contacts({ token }) {
       if (zip.trim()) params.set('zip', zip.trim());
       if (contactType) params.set('contact_type', contactType);
       if (minScore) params.set('min_score', minScore);
-      if (onRealGeeks) params.set('on_realgeeks', onRealGeeks);
+      // Deliberately NOT sent to the server. The flag rides on every row, so
+      // this one narrows in the browser -- see `visible` below. Sending it
+      // would mean a refetch to answer a question the page can already answer.
       for (const t of tags) params.append('tag', t);
       if (tags.length > 1) params.set('tag_mode', tagMode);
       const res = await fetch('/api/realscout?' + params.toString(), { headers: { Authorization: 'Bearer ' + token() } });
       const j = await res.json();
       if (!j.ok) { setError(j); setContacts([]); setLoading(false); return; }
       setContacts(j.contacts);
-      setMatched(j.matched ?? j.contacts.length);
       setRgCount(j.onRealGeeks || 0);
       setTotal(j.total);
       setLastSyncedAt(j.lastSyncedAt);
@@ -438,11 +498,9 @@ function Contacts({ token }) {
         {/* Matched on the email address: it is the only field a person types
             the same way into both systems, and Real Geeks' second email
             (usually a spouse's) counts as the same lead. */}
-        <select value={onRealGeeks} onChange={(e) => setOnRealGeeks(e.target.value)}
-          title="Whether this contact is also a lead in Real Geeks, matched on email address">
-          <option value="">Real Geeks: either</option>
-          <option value="yes">Also on Real Geeks</option>
-          <option value="no">Not on Real Geeks</option>
+        <select value={onRealGeeks} onChange={(e) => applyRealGeeks(e.target.value)}
+          title="This page is always your RealScout leads. This narrows them to the ones that are also Real Geeks leads, or the ones that are not — matched on email address.">
+          {RG_OPTIONS.map(([v, label]) => <option key={v || 'any'} value={v}>{label}</option>)}
         </select>
         <select value={contactType} onChange={(e) => setContactType(e.target.value)}>
           <option value="">Any type</option>
@@ -485,8 +543,14 @@ function Contacts({ token }) {
           <b>{matched.toLocaleString()}</b> lead{matched === 1 ? '' : 's'} match
           {total > matched && <span className="r-dim"> of {total.toLocaleString()} synced</span>}
         </span>
+        {onRealGeeks && (
+          <button type="button" className="r-chip on" onClick={() => applyRealGeeks('')}
+            title="Clear the Real Geeks filter">
+            {onRealGeeks === 'yes' ? 'Also on Real Geeks' : 'Not on Real Geeks'} ✕
+          </button>
+        )}
         {rgCount > 0 && !onRealGeeks && (
-          <button type="button" className="r-chip" onClick={() => { setOnRealGeeks('yes'); }}
+          <button type="button" className="r-chip" onClick={() => applyRealGeeks('yes')}
             title="Show only the ones that are also Real Geeks leads">
             {rgCount.toLocaleString()} also on Real Geeks
           </button>
@@ -555,7 +619,8 @@ function Contacts({ token }) {
               <Th sortKey="type" label="Type" sort={sort} dir={dir} onSort={setSorting} />
               <Th sortKey="email" label="Email" sort={sort} dir={dir} onSort={setSorting} />
               <Th sortKey="phone" label="Phone" sort={sort} dir={dir} onSort={setSorting} />
-              <Th sortKey="realgeeks" label="Real Geeks" sort={sort} dir={dir} onSort={setSorting} />
+              <RealGeeksTh sort={sort} dir={dir} onSort={setSorting}
+                value={onRealGeeks} onFilter={applyRealGeeks} />
               <Th sortKey="tags" label="Tags" sort={sort} dir={dir} onSort={setSorting} />
               <Th sortKey="scout_score" label="Scout Score" cls="r-r" sort={sort} dir={dir} onSort={setSorting} />
               <Th sortKey="last_active_at" label="Last active" sort={sort} dir={dir} onSort={setSorting} />
@@ -881,6 +946,25 @@ const css = `
   .r-sortbtn.on { color: #296190; }
   .r-arrow { font-size: 9px; }
   .r-table th.r-r .r-sortbtn { justify-content: flex-end; }
+
+  /* The Real Geeks header carries its own filter, so the sort button and the
+     chevron sit side by side and the menu hangs off the pair. */
+  .r-table th.r-rgth { padding: 0; position: relative; }
+  .r-rgwrap { display: inline-flex; align-items: center; }
+  .r-rgwrap .r-sortbtn { width: auto; padding-right: 4px; }
+  .r-filtbtn { border: 0; background: none; padding: 9px 10px 9px 2px; font-size: 10px; line-height: 1;
+    color: #8b979d; font-family: inherit; cursor: pointer; }
+  .r-filtbtn:hover { color: #296190; }
+  .r-filtbtn.on { color: #296190; }
+  .r-filtmenu { position: absolute; top: 100%; left: 0; z-index: 20; min-width: 200px; padding: 4px;
+    border: 1px solid #d3dade; border-radius: 8px; background: #fff; box-shadow: 0 6px 20px rgba(20,40,55,.14); }
+  .r-filtopt { display: flex; align-items: center; gap: 6px; width: 100%; padding: 7px 8px; border: 0;
+    border-radius: 6px; background: none; font: inherit; font-weight: 400; font-size: 13px; color: #46535a;
+    text-align: left; white-space: nowrap; cursor: pointer; }
+  .r-filtopt:hover { background: #f1f5f8; }
+  .r-filtopt.on { color: #296190; font-weight: 600; }
+  .r-tick { width: 12px; color: #296190; }
+  .r-chip.on { background: #296190; border-color: #296190; color: #fff; }
 
   .r-resultbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 4px 0 12px;
     font-size: 14px; color: #46535a; }
