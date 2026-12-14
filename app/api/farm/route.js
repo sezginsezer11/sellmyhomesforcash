@@ -155,19 +155,71 @@ async function readAllParcels(fields, cap = 25000) {
 // The pick-lists behind the filter bar, built from the parcels actually in the
 // farm rather than from the whole county — an option that matches nothing is
 // worse than no option at all.
-async function filterOptions() {
-  const { data, error } = await readAllParcels(
-    'community_name,subdivision,property_sub_type,elementary_school,middle_school,high_school,last_status',
-  );
-  if (error) return { error };
+// The pick-lists are the same for everyone looking at the page and change only
+// when a file is uploaded or the map is rebuilt, so the answer is kept for a
+// couple of minutes rather than rebuilt for every open of the filter bar. An
+// upload clears it, so a new community shows up as soon as it exists.
+let optionsCache = { at: 0, value: null };
+const OPTIONS_TTL = 120000;
 
-  // Tags are the one pick-list that cannot come from the stored list: a tag is
-  // typed by hand onto a listing and has to read live. There are only ever a
-  // handful of tagged parcels, so this asks for those rows alone rather than
-  // carrying a tag column through all 15,017.
-  const { data: tagRows } = await supabaseAdmin
-    .from('mls_parcels_mapped').select('tag')
-    .not('tag', 'is', null).neq('tag', '').or(zipFilter).limit(5000);
+// Every community and area the map has tagged, read the way readAllParcels
+// reads parcels: count first, then all the pages at once. Nineteen pages one
+// after another took 2.8 seconds of the four the filter bar used to sit
+// through, for a list of about forty names.
+async function readTaggedCommunities() {
+  // The filters go after select(), not before it: from() alone has no neq().
+  const tagged = (cols, opts) => supabaseAdmin.from('parcel_communities')
+    .select(cols, opts).neq('community', '').not('community', 'is', null);
+  try {
+    const { count, error } = await tagged('apn', { count: 'exact', head: true });
+    if (error) return [];     // not tagged yet; the bar still works without it
+    const starts = [];
+    for (let from = 0; from < Math.min(count ?? 0, 60000); from += 1000) starts.push(from);
+    const pages = await Promise.all(starts.map((from) => tagged('community,area')
+      .order('apn', { ascending: true }).range(from, from + 999)));
+    if (pages.some((pg) => pg.error)) return [];
+    return pages.flatMap((pg) => pg.data || []);
+  } catch { return []; }
+}
+
+async function filterOptions() {
+  // Five independent reads. Run one after another they are about four seconds,
+  // which is long enough to watch; overlapped they cost whatever the slowest
+  // one costs.
+  const [parcelRes, tagRes, neverRes, mapRows, listRes] = await Promise.all([
+    readAllParcels(
+      'community_name,subdivision,property_sub_type,elementary_school,middle_school,high_school,last_status',
+    ),
+    // Tags are the one pick-list that cannot come from the stored list: a tag
+    // is typed by hand onto a listing and has to read live. There are only
+    // ever a handful of tagged parcels, so this asks for those rows alone
+    // rather than carrying a tag column through all 15,017.
+    supabaseAdmin.from('mls_parcels_mapped').select('tag')
+      .not('tag', 'is', null).neq('tag', '').or(zipFilter).limit(5000),
+    // "Never listed" is the county half of the stored list: a parcel with no
+    // MLS record at all. Counted straight off the list rather than from the
+    // rows read above, which are the listed half and so can only ever count
+    // zero -- which is why the option never appeared even though 15,955
+    // parcels qualify.
+    supabaseAdmin.from('mls_parcel_universe').select('group_key', { count: 'exact', head: true })
+      .eq('parcel_source', 'county').or(zipFilter),
+    readTaggedCommunities(),
+    // Lists are shared with the Off Market page -- the same hand-built
+    // selections of parcels, keyed by group_key, so they filter this table too.
+    (async () => {
+      try {
+        const [{ data: ls }, { data: items }] = await Promise.all([
+          supabaseAdmin.from('mls_lists').select('id,name').order('updated_at', { ascending: false }),
+          supabaseAdmin.from('mls_list_items').select('list_id').limit(20000),
+        ]);
+        return { ls, items };
+      } catch { return { ls: [], items: [] }; }   // optional here; the rest of the bar still works
+    })(),
+  ]);
+
+  const { data, error } = parcelRes;
+  if (error) return { error };
+  const tagRows = tagRes.data;
 
   const uniq = (key) => {
     const seen = new Set();
@@ -181,56 +233,27 @@ async function filterOptions() {
     const t = (r.tag || '').toString().trim();
     if (t) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
   }
-  // "Never listed" is the county half of the stored list: a parcel with no MLS
-  // record at all. Counted straight off the list rather than from the rows read
-  // above, which are the listed half and so can only ever count zero -- which
-  // is why the option never appeared even though 15,955 parcels qualify.
-  const { count: neverListedCount } = await supabaseAdmin
-    .from('mls_parcel_universe').select('group_key', { count: 'exact', head: true })
-    .eq('parcel_source', 'county').or(zipFilter);
-  const neverListed = neverListedCount || 0;
+  const neverListed = neverRes.count || 0;
 
   // Communities and areas come from the map, so the pick-list is the same set
   // of names the Community and Area columns show. The MLS's own community text
   // is deliberately not offered here — it is reachable through the "Community
   // (MLS text search)" box, which says what it searches.
-  let communities = [];
-  let areas = [];
-  let mappedParcels = 0;
-  {
-    let rows = [];
-    for (let from = 0; ; from += 1000) {
-      const { data, error } = await supabaseAdmin
-        .from('parcel_communities').select('community,area')
-        .neq('community', '').not('community', 'is', null)
-        .order('apn', { ascending: true }).range(from, from + 999);
-      if (error) break;     // not tagged yet; the bar still works without it
-      rows = rows.concat(data || []);
-      if (!data || data.length < 1000) break;
-    }
-    mappedParcels = rows.length;
-    const cs = new Map();
-    const as = new Map();
-    for (const r of rows) {
-      if (r.community) cs.set(r.community, (cs.get(r.community) || 0) + 1);
-      if (r.area) as.set(r.area, (as.get(r.area) || 0) + 1);
-    }
-    communities = [...cs.entries()].map(([name, count]) => ({ name, count }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-    areas = [...as.entries()].map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count);
+  const cs = new Map();
+  const as = new Map();
+  for (const r of mapRows) {
+    if (r.community) cs.set(r.community, (cs.get(r.community) || 0) + 1);
+    if (r.area) as.set(r.area, (as.get(r.area) || 0) + 1);
   }
+  const mappedParcels = mapRows.length;
+  const communities = [...cs.entries()].map(([name, count]) => ({ name, count }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const areas = [...as.entries()].map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count);
 
-  // Lists are shared with the Off Market page — the same hand-built selections
-  // of parcels, keyed by group_key, so they filter this table too.
-  let lists = [];
-  try {
-    const { data: ls } = await supabaseAdmin.from('mls_lists').select('id,name').order('updated_at', { ascending: false });
-    const { data: items } = await supabaseAdmin.from('mls_list_items').select('list_id').limit(20000);
-    const counts = {};
-    for (const it of items || []) counts[it.list_id] = (counts[it.list_id] || 0) + 1;
-    lists = (ls || []).map((l) => ({ id: l.id, name: l.name, item_count: counts[l.id] || 0 }));
-  } catch { /* the lists tables are optional here; the rest of the bar still works */ }
+  const listCounts = {};
+  for (const it of listRes.items || []) listCounts[it.list_id] = (listCounts[it.list_id] || 0) + 1;
+  const lists = (listRes.ls || []).map((l) => ({ id: l.id, name: l.name, item_count: listCounts[l.id] || 0 }));
 
   return {
     communities,
@@ -337,11 +360,15 @@ export async function GET(request) {
   }
 
   if (url.searchParams.get('options') === '1') {
+    if (optionsCache.value && Date.now() - optionsCache.at < OPTIONS_TTL) {
+      return NextResponse.json(optionsCache.value, { headers: { 'X-Options-Cache': 'hit' } });
+    }
     const opts = await filterOptions();
     if (opts.error) {
       return NextResponse.json({ error: opts.error.message, code: opts.error.code }, { status: 500 });
     }
-    return NextResponse.json(opts);
+    optionsCache = { at: Date.now(), value: opts };
+    return NextResponse.json(opts, { headers: { 'X-Options-Cache': 'miss' } });
   }
 
   const q = (url.searchParams.get('q') || '').trim();
@@ -946,6 +973,10 @@ const propertyType = (raw) => {
 export async function POST(request) {
   const user = await requireAdmin(request);
   if (!user) return NextResponse.json({ ok: false, error: 'Not authorized' }, { status: 401 });
+
+  // Anything that writes can add a community, a school or a sub-type, so the
+  // held pick-lists stop being the truth the moment an upload starts.
+  optionsCache = { at: 0, value: null };
 
   let body;
   try { body = await request.json(); } catch { return NextResponse.json({ ok: false, error: 'Bad request body.' }, { status: 400 }); }

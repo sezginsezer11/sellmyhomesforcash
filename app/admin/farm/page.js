@@ -698,6 +698,13 @@ function Table({ token }) {
 
   useEffect(() => { load(); }, [load]);
 
+  // The pick-lists are wanted the moment the filter bar is touched, and
+  // building them is the slowest thing this page asks for. Started as soon as
+  // the table is on screen, they are usually there before the popover is
+  // opened -- and a page opened only to read a saved search still pays nothing
+  // for them until its rows have arrived. ensureOptions only ever runs once.
+  useEffect(() => { if (!loading && !err) ensureOptions(); }, [loading, err, ensureOptions]);
+
   const setSorting = (key) => {
     if (key === sort) setDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     else { setSort(key); setDir(null); }   // null = let the server pick the sensible default
