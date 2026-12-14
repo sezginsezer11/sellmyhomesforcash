@@ -1,6 +1,9 @@
 'use client';
 
 import { Fragment, useState, useEffect, useRef, useCallback } from 'react';
+// The same six columns the Main Database writes, so one mail drop can be built
+// out of parcels and leads together without reconciling two shapes.
+import { mailingRow, mailingCsv, isMailable } from '../../lib/mailing-csv';
 
 // ===== Real Geeks leads, as components =====
 //
@@ -165,7 +168,60 @@ export function RealGeeksLeads({ token, compact = false }) {
   const [open, setOpen] = useState(null);         // id of the expanded row
   const [matching, setMatching] = useState(false);
   const [matchSummary, setMatchSummary] = useState(null);
+  const [picked, setPicked] = useState(() => new Set());   // ids ticked for export
+  const [exportNote, setExportNote] = useState('');
   const askedForOptions = useRef(false);
+
+  // ---- the ticked leads ----
+  const toggleOne = (id) => setPicked((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  const allPicked = leads.length > 0 && leads.every((l) => picked.has(l.id));
+  const toggleAll = () => setPicked(allPicked ? new Set() : new Set(leads.map((l) => l.id)));
+  const clearPicked = () => setPicked(new Set());
+  // What an export writes: the ticked ones if any are ticked, otherwise
+  // everything the filters matched.
+  const exportSet = () => (picked.size ? leads.filter((l) => picked.has(l.id)) : leads);
+
+  const download = (text, name) => {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = name; a.click();
+    URL.revokeObjectURL(url);
+  };
+  const stamp = () => new Date().toISOString().slice(0, 10);
+
+  const exportMailing = () => {
+    const set = exportSet();
+    const rows = set
+      .map((l) => mailingRow({
+        name: [l.first_name, l.last_name].filter(Boolean).join(' '),
+        address: l.street,
+        city: l.city,
+        state: l.state,
+        zip: l.zip,
+      }))
+      .filter(isMailable);
+    download(mailingCsv(rows), `realgeeks-mailing-${stamp()}.csv`);
+    // A line with an address but no name still mails -- the mail house prints
+    // it to the occupant -- but it is not something to find out about later.
+    const nameless = rows.filter((r) => !r.Name).length;
+    setExportNote(`${fmtNum(rows.length)} mailable address${rows.length === 1 ? '' : 'es'} of ${fmtNum(set.length)} lead${set.length === 1 ? '' : 's'}`
+      + (nameless ? ` — ${fmtNum(nameless)} of them with no name on file.` : '.'));
+  };
+
+  const exportFull = () => {
+    const cols = ['first_name', 'last_name', 'email', 'phone', 'alternate_phone', 'street', 'city', 'state',
+      'zip', 'lead_type', 'status', 'urgency', 'timeframe', 'source', 'assigned_agent', 'area',
+      'home_type', 'min_price', 'max_price', 'tags', 'last_active_at', 'lead_manager_url'];
+    const esc = (v) => '"' + (v == null ? '' : String(Array.isArray(v) ? v.join('; ') : v).replace(/"/g, '""')) + '"';
+    const set = exportSet();
+    const body = [cols.join(',')].concat(set.map((l) => cols.map((k) => esc(l[k])).join(',')));
+    download(body.join('\r\n') + '\r\n', `realgeeks-leads-${stamp()}.csv`);
+    setExportNote(`${fmtNum(set.length)} lead${set.length === 1 ? '' : 's'} exported.`);
+  };
 
   // Recomputes which parcel each lead belongs to and stores the answer. Run
   // after uploading leads, and again after uploading owner contacts -- the
@@ -217,7 +273,8 @@ export function RealGeeksLeads({ token, compact = false }) {
   }, []);
 
   const run = useCallback(async (f, sortKey, dirVal) => {
-    setLoading(true); setError('');
+    // A new search is a new list, so the ticks from the last one go with it.
+    setLoading(true); setError(''); setPicked(new Set()); setExportNote('');
     try {
       const res = await fetch('/api/realgeeks?' + params(f, sortKey, dirVal).toString(),
         { headers: { Authorization: 'Bearer ' + token() } });
@@ -344,7 +401,32 @@ export function RealGeeksLeads({ token, compact = false }) {
         <span>Matched <b>{fmtNum(matched)}</b></span>
         {options && <span>Leads on file <b>{fmtNum(options.total)}</b></span>}
         {leads.length < matched && <span className="rg-dim">showing the first {fmtNum(leads.length)}</span>}
+        {picked.size > 0 && (
+          <>
+            <span className="rg-selcount">{fmtNum(picked.size)} selected</span>
+            {picked.size < leads.length && (
+              <button type="button" className="rg-textbtn" onClick={toggleAll}>
+                Select all {fmtNum(leads.length)}
+              </button>
+            )}
+            <button type="button" className="rg-textbtn" onClick={clearPicked}>Clear</button>
+          </>
+        )}
+        <span className="rg-spacer" />
+        {leads.length > 0 && (
+          <>
+            <button type="button" className="rg-btn rg-ghost" onClick={exportMailing}
+              title="Name, Address1, Address2, city, state, zip — the shape a mail house merges against">
+              {picked.size ? `Mailing list for ${fmtNum(picked.size)}` : 'Export mailing list'}
+            </button>
+            <button type="button" className="rg-btn rg-ghost" onClick={exportFull}
+              title="Every column on screen, for a spreadsheet">
+              {picked.size ? `Export ${fmtNum(picked.size)} selected` : 'Export all columns'}
+            </button>
+          </>
+        )}
       </div>
+      {exportNote && <p className="rg-exportnote">{exportNote}</p>}
 
       {error && <p className="rg-warn">{error}</p>}
       {loading ? <p className="rg-dim">Loading…</p> : leads.length === 0 ? (
@@ -354,6 +436,11 @@ export function RealGeeksLeads({ token, compact = false }) {
           <table className="rg-table">
             <thead>
               <tr>
+                <th className="rg-check">
+                  <input type="checkbox" checked={allPicked} onChange={toggleAll}
+                    ref={(el) => { if (el) el.indeterminate = !allPicked && picked.size > 0; }}
+                    title={allPicked ? 'Unpick every lead' : 'Pick every lead that matched'} />
+                </th>
                 <th />
                 <Th sortKey="last_name" label="Name" sort={sort} dir={dir} onSort={onSort} sortable={sortable} />
                 <th>Phone</th>
@@ -381,7 +468,11 @@ export function RealGeeksLeads({ token, compact = false }) {
                 ].filter(Boolean);
                 return (
                   <Fragment key={l.id}>
-                    <tr className={isOpen ? 'rg-open' : undefined}>
+                    <tr className={[isOpen ? 'rg-open' : null, picked.has(l.id) ? 'rg-picked' : null].filter(Boolean).join(' ') || undefined}>
+                      <td className="rg-check">
+                        <input type="checkbox" checked={picked.has(l.id)} onChange={() => toggleOne(l.id)}
+                          title="Pick this lead for the export" />
+                      </td>
                       <td className="rg-expand">
                         <button type="button" className="rg-expandbtn" onClick={() => setOpen(isOpen ? null : l.id)}
                           title={isOpen ? 'Hide details' : 'Show notes, second contact and what they are looking for'}>
@@ -428,7 +519,7 @@ export function RealGeeksLeads({ token, compact = false }) {
                     </tr>
                     {isOpen && (
                       <tr className="rg-detailrow">
-                        <td colSpan={15}>
+                        <td colSpan={16}>
                           <div className="rg-detail">
                             <div className="rg-detailcol">
                               <h4>Looking for</h4>
@@ -718,6 +809,13 @@ const css = `
   .rg-sortbtn.on { color: #1c5b34; }
   .rg-arrow { font-size: 9px; margin-left: 4px; }
   .rg-open td { background: #f4f8f6; }
+  .rg-picked td { background: #eef5f0; }
+  .rg-check { width: 34px; padding-right: 0 !important; }
+  .rg-check input { cursor: pointer; margin: 0; }
+  .rg-spacer { flex: 1; }
+  .rg-selcount { font-weight: 600; color: #1c5b34; }
+  .rg-textbtn { background: none; border: none; padding: 0; color: #296190; font-size: 13.5px; cursor: pointer; text-decoration: underline; }
+  .rg-exportnote { font-size: 13px; color: #46535a; margin: -6px 0 12px; }
 
   .rg-expand { width: 28px; padding-right: 0; }
   .rg-expandbtn { width: 20px; height: 20px; line-height: 1; border: 1px solid #cfd8dd; border-radius: 5px; background: #fff; color: #5a6a72; cursor: pointer; font-size: 13px; }

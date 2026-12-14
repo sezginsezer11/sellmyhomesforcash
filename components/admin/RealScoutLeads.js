@@ -1,6 +1,9 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { Fragment, useState, useEffect, useCallback } from 'react';
+// The same six columns the Main Database writes, so one mail drop can be built
+// out of parcels and contacts together without reconciling two shapes.
+import { mailingRow, mailingCsv, isMailable } from '../../lib/mailing-csv';
 
 // ===== RealScout contacts, as a list that can be matched to parcels =====
 //
@@ -41,9 +44,13 @@ export function RealScoutLeads({ token }) {
   const [error, setError] = useState('');
   const [matching, setMatching] = useState(false);
   const [matchSummary, setMatchSummary] = useState(null);
+  const [open, setOpen] = useState(null);                  // id of the row opened in place
+  const [picked, setPicked] = useState(() => new Set());   // ids ticked for export
+  const [exportNote, setExportNote] = useState('');
 
   const run = useCallback(async (f) => {
-    setLoading(true); setError('');
+    // A new search is a new list, so the ticks from the last one go with it.
+    setLoading(true); setError(''); setOpen(null); setPicked(new Set()); setExportNote('');
     const p = new URLSearchParams({ action: 'synced', sort: f.sort });
     if (f.name) p.set('name', f.name);
     if (f.address) p.set('address', f.address);
@@ -73,6 +80,57 @@ export function RealScoutLeads({ token }) {
 
   // Recomputes which parcel each contact belongs to. Matching by email needs
   // owner contacts on file; matching by address does not.
+  // ---- the ticked contacts ----
+  const toggleOne = (id) => setPicked((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  const allPicked = contacts.length > 0 && contacts.every((c) => picked.has(c.id));
+  const toggleAll = () => setPicked(allPicked ? new Set() : new Set(contacts.map((c) => c.id)));
+  const clearPicked = () => setPicked(new Set());
+  // What an export writes: the ticked ones if any are ticked, otherwise
+  // everything the filters matched.
+  const exportSet = () => (picked.size ? contacts.filter((c) => picked.has(c.id)) : contacts);
+
+  const download = (text, name) => {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = name; a.click();
+    URL.revokeObjectURL(url);
+  };
+  const stamp = () => new Date().toISOString().slice(0, 10);
+
+  const exportMailing = () => {
+    const set = exportSet();
+    const rows = set
+      .map((c) => mailingRow({
+        name: [c.first_name, c.last_name].filter(Boolean).join(' '),
+        address: c.street,
+        city: c.city,
+        state: c.state,
+        zip: c.zipcode,
+      }))
+      .filter(isMailable);
+    download(mailingCsv(rows), `realscout-mailing-${stamp()}.csv`);
+    // A line with an address but no name still mails -- the mail house prints
+    // it to the occupant -- but it is not something to find out about later.
+    const nameless = rows.filter((r) => !r.Name).length;
+    setExportNote(`${fmtNum(rows.length)} mailable address${rows.length === 1 ? '' : 'es'} of ${fmtNum(set.length)} contact${set.length === 1 ? '' : 's'}`
+      + (nameless ? ` — ${fmtNum(nameless)} of them with no name on file.` : '.'));
+  };
+
+  const exportFull = () => {
+    const cols = ['first_name', 'last_name', 'email', 'primary_mobile_phone', 'street', 'city', 'state',
+      'zipcode', 'contact_type', 'lead_source', 'scout_score', 'on_realgeeks', 'tags',
+      'last_active_at', 'rs_created_at', 'realscout_url'];
+    const esc = (v) => '"' + (v == null ? '' : String(Array.isArray(v) ? v.join('; ') : v).replace(/"/g, '""')) + '"';
+    const set = exportSet();
+    const body = [cols.join(',')].concat(set.map((c) => cols.map((k) => esc(c[k])).join(',')));
+    download(body.join('\r\n') + '\r\n', `realscout-contacts-${stamp()}.csv`);
+    setExportNote(`${fmtNum(set.length)} contact${set.length === 1 ? '' : 's'} exported.`);
+  };
+
   const runMatch = async () => {
     setMatching(true); setMatchSummary(null);
     try {
@@ -132,7 +190,32 @@ export function RealScoutLeads({ token }) {
       <div className="rs-stats">
         <span>Showing <b>{fmtNum(contacts.length)}</b></span>
         <span>Contacts on file <b>{fmtNum(total)}</b></span>
+        {picked.size > 0 && (
+          <>
+            <span className="rs-selcount">{fmtNum(picked.size)} selected</span>
+            {picked.size < contacts.length && (
+              <button type="button" className="rs-textbtn" onClick={toggleAll}>
+                Select all {fmtNum(contacts.length)}
+              </button>
+            )}
+            <button type="button" className="rs-textbtn" onClick={clearPicked}>Clear</button>
+          </>
+        )}
+        <span className="rs-spacer" />
+        {contacts.length > 0 && (
+          <>
+            <button type="button" className="rs-btn rs-ghost" onClick={exportMailing}
+              title="Name, Address1, Address2, city, state, zip — the shape a mail house merges against">
+              {picked.size ? `Mailing list for ${fmtNum(picked.size)}` : 'Export mailing list'}
+            </button>
+            <button type="button" className="rs-btn rs-ghost" onClick={exportFull}
+              title="Every column on screen, for a spreadsheet">
+              {picked.size ? `Export ${fmtNum(picked.size)} selected` : 'Export all columns'}
+            </button>
+          </>
+        )}
       </div>
+      {exportNote && <p className="rs-exportnote">{exportNote}</p>}
 
       {error && <p className="rs-warn">{error}</p>}
       {loading ? <p className="rs-dim">Loading…</p> : contacts.length === 0 ? (
@@ -142,13 +225,32 @@ export function RealScoutLeads({ token }) {
           <table className="rs-table">
             <thead>
               <tr>
+                <th className="rs-check">
+                  <input type="checkbox" checked={allPicked} onChange={toggleAll}
+                    ref={(el) => { if (el) el.indeterminate = !allPicked && picked.size > 0; }}
+                    title={allPicked ? 'Unpick every contact' : 'Pick every contact that matched'} />
+                </th>
+                <th className="rs-expand" />
                 <th>Name</th><th>Phone</th><th>Email</th><th>Address</th><th>City</th><th>Zip</th>
                 <th>Type</th><th className="rs-r">Score</th><th>Last active</th><th>Main Database</th><th>Tags</th>
               </tr>
             </thead>
             <tbody>
-              {contacts.map((c) => (
-                <tr key={c.id}>
+              {contacts.map((c) => {
+                const isOpen = open === c.id;
+                return (
+                <Fragment key={c.id}>
+                <tr className={[isOpen ? 'rs-open' : null, picked.has(c.id) ? 'rs-picked' : null].filter(Boolean).join(' ') || undefined}>
+                  <td className="rs-check">
+                    <input type="checkbox" checked={picked.has(c.id)} onChange={() => toggleOne(c.id)}
+                      title="Pick this contact for the export" />
+                  </td>
+                  <td className="rs-expand">
+                    <button type="button" className="rs-expandbtn" onClick={() => setOpen(isOpen ? null : c.id)}
+                      title={isOpen ? 'Hide the rest' : 'Show the rest of what RealScout holds on this contact'}>
+                      {isOpen ? '−' : '+'}
+                    </button>
+                  </td>
                   <td className="rs-name">{[c.first_name, c.last_name].filter(Boolean).join(' ') || '—'}</td>
                   <td>{c.primary_mobile_phone ? <a href={'tel:' + c.primary_mobile_phone}>{fmtPhone(c.primary_mobile_phone)}</a> : '—'}</td>
                   <td className="rs-email">{c.email ? <a href={'mailto:' + c.email}>{c.email}</a> : '—'}</td>
@@ -177,7 +279,55 @@ export function RealScoutLeads({ token }) {
                     )}
                   </td>
                 </tr>
-              ))}
+                {isOpen && (
+                  <tr className="rs-detailrow">
+                    <td colSpan={13}>
+                      <div className="rs-detail">
+                        <div className="rs-detailcol">
+                          <h4>Contact</h4>
+                          <dl>
+                            <dt>Email</dt><dd>{c.email || '—'}</dd>
+                            <dt>Mobile</dt><dd>{c.primary_mobile_phone ? fmtPhone(c.primary_mobile_phone) : '—'}</dd>
+                            <dt>Address</dt><dd>{[c.street, c.city, c.state, c.zipcode].filter(Boolean).join(', ') || '—'}</dd>
+                            <dt>Type</dt><dd>{TYPE_LABEL[c.contact_type] || c.contact_type || '—'}</dd>
+                            <dt>Source</dt><dd>{c.lead_source || '—'}</dd>
+                            <dt>Also on Real Geeks</dt><dd>{c.on_realgeeks ? 'Yes' : 'No'}</dd>
+                          </dl>
+                        </div>
+                        <div className="rs-detailcol">
+                          <h4>Activity</h4>
+                          <dl>
+                            <dt>Scout Score</dt><dd>{c.scout_score ?? '—'}</dd>
+                            <dt>Last active</dt><dd>{fmtDate(c.last_active_at)}</dd>
+                            <dt>In RealScout since</dt><dd>{fmtDate(c.rs_created_at)}</dd>
+                            <dt>Last synced</dt><dd>{fmtDate(c.synced_at)}</dd>
+                          </dl>
+                          {c.realscout_url && (
+                            <p><a href={c.realscout_url} target="_blank" rel="noopener">Open in RealScout ↗</a></p>
+                          )}
+                        </div>
+                        <div className="rs-detailcol rs-detailwide">
+                          <h4>Main Database</h4>
+                          {(c.matches || []).length === 0
+                            ? <p className="rs-dim">No parcel matched. Matching by email needs owner contacts on file; matching by address does not.</p>
+                            : (c.matches || []).map((m) => (
+                                <p key={m.method + m.apn}>
+                                  <a className={'rs-matchpill ' + m.method} href={'/admin/farm?q=' + m.apn}>{m.apn}</a>
+                                  <span className="rs-dim"> by {m.method} — {m.matched_on}</span>
+                                </p>
+                              ))}
+                          <h4>Tags</h4>
+                          {(c.tags || []).length === 0 ? <p className="rs-dim">None.</p> : (
+                            <p>{(c.tags || []).map((t) => <span className="rs-tag" key={t}>{tagLabel(t)}</span>)}</p>
+                          )}
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -217,4 +367,24 @@ const css = `
   .rs-matchpill.email { background: #e6edf2; color: #2a5878; }
   .rs-matchnote { background: #f1f7f3; border: 1px solid #cfe2d6; border-radius: 8px; padding: 9px 13px; font-size: 13.5px; color: #24503a; margin-bottom: 12px; }
   .rs-matchwarn { display: block; margin-top: 5px; color: #6a5a20; font-size: 13px; }
+  .rs-spacer { flex: 1; }
+  .rs-selcount { font-weight: 600; color: #1c5b34; }
+  .rs-textbtn { background: none; border: none; padding: 0; color: #296190; font-size: 13.5px; cursor: pointer; text-decoration: underline; }
+  .rs-exportnote { font-size: 13px; color: #46535a; margin: -6px 0 12px; }
+  .rs-check { width: 34px; padding-right: 0 !important; }
+  .rs-check input { cursor: pointer; margin: 0; }
+  .rs-expand { width: 30px; padding-left: 8px !important; padding-right: 4px !important; }
+  .rs-expandbtn { width: 20px; height: 20px; line-height: 1; border: 1px solid #cfd8dd; border-radius: 5px; background: #fff; color: #5a6a72; cursor: pointer; font-size: 13px; padding: 0; }
+  .rs-expandbtn:hover { border-color: #1c5b34; color: #1c5b34; }
+  .rs-table tr.rs-picked td { background: #eef5f0; }
+  .rs-table tr.rs-open td { background: #f4f8f6; }
+  .rs-detailrow td { background: #fbfcfd; white-space: normal; }
+  .rs-detail { display: flex; gap: 28px; flex-wrap: wrap; padding: 6px 2px 10px; }
+  .rs-detailcol { min-width: 230px; flex: 1 1 230px; }
+  .rs-detailwide { flex: 2 1 360px; }
+  .rs-detail h4 { margin: 8px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: #1c5b34; }
+  .rs-detail dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0; font-size: 13px; }
+  .rs-detail dt { color: #6a7a82; }
+  .rs-detail dd { margin: 0; color: #1a2630; }
+  .rs-detail p { margin: 6px 0 0; font-size: 13px; }
 `;

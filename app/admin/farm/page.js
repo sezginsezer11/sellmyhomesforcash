@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { Fragment, useState, useEffect, useRef, useCallback } from 'react';
 import { supabaseBrowser } from '../../../lib/supabase-browser';
 // The lead lists are mounted here as tabs, and on their own pages, from one
 // copy -- seeing a lead beside the parcel it matches is the point of having
@@ -10,6 +10,9 @@ import { RealScoutLeads } from '../../../components/admin/RealScoutLeads';
 // Cutting the file up happens in the browser, next to the parser that reads it,
 // so the two can never disagree about where the header is.
 import { splitFarmCsv } from '../../../lib/farm/import';
+// The six columns a mail house merges against, built the same way here as on
+// the lead lists so one mail drop can come from both.
+import { mailingRow, mailingCsv, isMailable } from '../../../lib/mailing-csv';
 
 // The Main Database: one row per parcel, keyed by APN. It merges the homeowner
 // database (farm schema) with every parcel seen in an MLS export, so the page
@@ -194,24 +197,21 @@ function outsideLinks(row) {
   };
 }
 
-function ParcelDetail({ token, row, onClose }) {
+// Everything on file for one parcel, fetched once per APN. The drawer and the
+// row that opens under the table both run this, so the two can never end up
+// describing the same home differently.
+function useParcelDetail(token, apn) {
   const [data, setData] = useState(null);
   const [err, setErr] = useState('');
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  useEffect(() => {
     let live = true;
     setLoading(true); setErr(''); setData(null);
-    if (!row.apn) { setLoading(false); setErr('This parcel has no APN, so nothing in the homeowner database can be keyed to it.'); return; }
+    if (!apn) { setLoading(false); setErr('This parcel has no APN, so nothing in the homeowner database can be keyed to it.'); return; }
     (async () => {
       try {
-        const res = await fetch('/api/farm?detail=' + encodeURIComponent(row.apn), {
+        const res = await fetch('/api/farm?detail=' + encodeURIComponent(apn), {
           headers: { Authorization: 'Bearer ' + token },
         });
         const j = await res.json();
@@ -222,10 +222,137 @@ function ParcelDetail({ token, row, onClose }) {
       if (live) setLoading(false);
     })();
     return () => { live = false; };
-  }, [row.apn, token]);
+  }, [apn, token]);
 
+  return { data, err, loading };
+}
+
+function ParcelFacts({ row }) {
+  return (
+    <>
+      <dl className="f-facts">
+        <div><dt>Beds</dt><dd>{row.beds ?? '—'}</dd></div>
+        <div><dt>Baths</dt><dd>{row.baths ?? '—'}</dd></div>
+        <div><dt>Living area</dt><dd>{fmtNum(row.living_sqft)}</dd></div>
+        <div><dt>Lot</dt><dd>{fmtNum(row.lot_sqft)}</dd></div>
+        <div><dt>Built</dt><dd>{row.year_built ?? '—'}</dd></div>
+        <div><dt>Type</dt><dd>{row.property_type || '—'}</dd></div>
+        <div><dt>Last sale</dt><dd>{fmtDate(row.last_sale_date)}</dd></div>
+        <div><dt>Sale price</dt><dd>{fmtMoney(row.last_sale_price)}</dd></div>
+        <div><dt>MLS status</dt><dd>{STATUS_LABEL[row.last_status] || (row.last_status || 'Never listed')}</dd></div>
+        <div><dt>Times listed</dt><dd>{row.total_listings ?? '—'}</dd></div>
+      </dl>
+      <div className="f-drawertags">
+        {row.never_listed && <span className="f-pill">Never listed</span>}
+        {row.has_realscout && <span className="f-pill on">RealScout contact</span>}
+        {row.has_realgeeks && <span className="f-pill on">Real Geeks lead</span>}
+      </div>
+    </>
+  );
+}
+
+function ParcelLinks({ row }) {
   const links = outsideLinks(row);
+  return (
+    <div className="f-drawerlinks">
+      <a href={links.maps} target="_blank" rel="noopener noreferrer">📍 Google Maps</a>
+      <a href={links.zillow} target="_blank" rel="noopener noreferrer">🏠 Zillow</a>
+    </div>
+  );
+}
+
+function ParcelOwners({ data, err, loading }) {
   const owners = data?.owners || [];
+  return (
+    <>
+      {loading && <p className="f-drawernote">Loading…</p>}
+      {err && <p className="f-drawererr">{err}</p>}
+      {(data?.warnings || []).map((w) => <p className="f-drawererr" key={w}>{w}</p>)}
+      {!loading && !err && !owners.length && (
+        <p className="f-drawernote">
+          No owner on file for this parcel. Owners come from the files on the Upload tab;
+          a home the county knows but no owner file has covered shows nothing here.
+        </p>
+      )}
+      {owners.map((o) => (
+        <div className="f-ownercard" key={o.id}>
+          <div className="f-ownername">
+            {o.owner_name || '—'}
+            {o.litigator && <span className="f-pill warn" title="Has sued over unsolicited contact">Litigator</span>}
+            {o.is_trust && <span className="f-pill">Trust</span>}
+            {o.is_entity && <span className="f-pill">Entity</span>}
+            {o.is_current === false && <span className="f-pill">Former owner</span>}
+          </div>
+          {o.company_name && <div className="f-drawersub">{o.company_name}</div>}
+          {o.mailing_address_line && (
+            <div className="f-drawersub">
+              Mail to: {o.mailing_address_line}
+              {[o.mailing_city, o.mailing_state, o.mailing_zip].filter(Boolean).length
+                ? ', ' + [o.mailing_city, o.mailing_state, o.mailing_zip].filter(Boolean).join(' ')
+                : ''}
+            </div>
+          )}
+          {!!o.phones?.length && (
+            <ul className="f-contacts">
+              {o.phones.map((c) => (
+                <li key={c.value}>
+                  <a href={'tel:' + c.value.replace(/[^0-9+]/g, '')}>{c.value}</a>
+                  {c.label && <span className="f-contactlabel">{c.label}</span>}
+                  {c.dnc && <span className="f-pill warn">DNC</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+          {!!o.emails?.length && (
+            <ul className="f-contacts">
+              {o.emails.map((c) => (
+                <li key={c.value}><a href={'mailto:' + c.value}>{c.value}</a></li>
+              ))}
+            </ul>
+          )}
+          {!o.phones?.length && !o.emails?.length && (
+            <div className="f-drawernote">No phone number or email on file.</div>
+          )}
+        </div>
+      ))}
+    </>
+  );
+}
+
+// The same facts, opened in place under the row rather than over the page.
+// Sez works down a list ticking homes; a drawer that covers the list every
+// time is the wrong shape for that.
+function ParcelDetailRow({ token, row, colSpan }) {
+  const { data, err, loading } = useParcelDetail(token, row.apn);
+  const owners = data?.owners || [];
+  return (
+    <tr className="f-detailrow">
+      <td colSpan={colSpan}>
+        <div className="f-detail">
+          <div className="f-detailcol">
+            <h4>The home</h4>
+            <ParcelFacts row={row} />
+            <ParcelLinks row={row} />
+          </div>
+          <div className="f-detailcol f-detailwide">
+            <h4>Owners {owners.length ? <span className="f-count">{owners.length}</span> : null}</h4>
+            <ParcelOwners data={data} err={err} loading={loading} />
+          </div>
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+function ParcelDetail({ token, row, onClose }) {
+  const { data, err, loading } = useParcelDetail(token, row.apn);
+  const owners = data?.owners || [];
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   return (
     <div className="f-drawerwrap" onClick={onClose}>
@@ -245,84 +372,16 @@ function ParcelDetail({ token, row, onClose }) {
           <button type="button" className="f-drawerclose" onClick={onClose} aria-label="Close">✕</button>
         </div>
 
-        <div className="f-drawerlinks">
-          <a href={links.maps} target="_blank" rel="noopener noreferrer">📍 Google Maps</a>
-          <a href={links.zillow} target="_blank" rel="noopener noreferrer">🏠 Zillow</a>
-        </div>
+        <ParcelLinks row={row} />
 
         <div className="f-drawersection">
           <h4>The home</h4>
-          <dl className="f-facts">
-            <div><dt>Beds</dt><dd>{row.beds ?? '—'}</dd></div>
-            <div><dt>Baths</dt><dd>{row.baths ?? '—'}</dd></div>
-            <div><dt>Living area</dt><dd>{fmtNum(row.living_sqft)}</dd></div>
-            <div><dt>Lot</dt><dd>{fmtNum(row.lot_sqft)}</dd></div>
-            <div><dt>Built</dt><dd>{row.year_built ?? '—'}</dd></div>
-            <div><dt>Type</dt><dd>{row.property_type || '—'}</dd></div>
-            <div><dt>Last sale</dt><dd>{fmtDate(row.last_sale_date)}</dd></div>
-            <div><dt>Sale price</dt><dd>{fmtMoney(row.last_sale_price)}</dd></div>
-            <div><dt>MLS status</dt><dd>{STATUS_LABEL[row.last_status] || (row.last_status || 'Never listed')}</dd></div>
-            <div><dt>Times listed</dt><dd>{row.total_listings ?? '—'}</dd></div>
-          </dl>
-          <div className="f-drawertags">
-            {row.never_listed && <span className="f-pill">Never listed</span>}
-            {row.has_realscout && <span className="f-pill on">RealScout contact</span>}
-            {row.has_realgeeks && <span className="f-pill on">Real Geeks lead</span>}
-          </div>
+          <ParcelFacts row={row} />
         </div>
 
         <div className="f-drawersection">
           <h4>Owners {owners.length ? <span className="f-count">{owners.length}</span> : null}</h4>
-          {loading && <p className="f-drawernote">Loading…</p>}
-          {err && <p className="f-drawererr">{err}</p>}
-          {(data?.warnings || []).map((w) => <p className="f-drawererr" key={w}>{w}</p>)}
-          {!loading && !err && !owners.length && (
-            <p className="f-drawernote">
-              No owner on file for this parcel. Owners come from the files on the Upload tab;
-              a home the county knows but no owner file has covered shows nothing here.
-            </p>
-          )}
-          {owners.map((o) => (
-            <div className="f-ownercard" key={o.id}>
-              <div className="f-ownername">
-                {o.owner_name || '—'}
-                {o.litigator && <span className="f-pill warn" title="Has sued over unsolicited contact">Litigator</span>}
-                {o.is_trust && <span className="f-pill">Trust</span>}
-                {o.is_entity && <span className="f-pill">Entity</span>}
-                {o.is_current === false && <span className="f-pill">Former owner</span>}
-              </div>
-              {o.company_name && <div className="f-drawersub">{o.company_name}</div>}
-              {o.mailing_address_line && (
-                <div className="f-drawersub">
-                  Mail to: {o.mailing_address_line}
-                  {[o.mailing_city, o.mailing_state, o.mailing_zip].filter(Boolean).length
-                    ? ', ' + [o.mailing_city, o.mailing_state, o.mailing_zip].filter(Boolean).join(' ')
-                    : ''}
-                </div>
-              )}
-              {!!o.phones?.length && (
-                <ul className="f-contacts">
-                  {o.phones.map((c) => (
-                    <li key={c.value}>
-                      <a href={'tel:' + c.value.replace(/[^0-9+]/g, '')}>{c.value}</a>
-                      {c.label && <span className="f-contactlabel">{c.label}</span>}
-                      {c.dnc && <span className="f-pill warn">DNC</span>}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {!!o.emails?.length && (
-                <ul className="f-contacts">
-                  {o.emails.map((c) => (
-                    <li key={c.value}><a href={'mailto:' + c.value}>{c.value}</a></li>
-                  ))}
-                </ul>
-              )}
-              {!o.phones?.length && !o.emails?.length && (
-                <div className="f-drawernote">No phone number or email on file.</div>
-              )}
-            </div>
-          ))}
+          <ParcelOwners data={data} err={err} loading={loading} />
         </div>
       </aside>
     </div>
@@ -508,6 +567,11 @@ function Table({ token }) {
   // an id, so the drawer can show what the table already knows while the
   // owner's phone numbers are still being fetched.
   const [detail, setDetail] = useState(null);
+  const [open, setOpen] = useState(null);                 // key of the row opened in place
+  // The ticked rows, kept whole rather than as ids: the table pages on the
+  // server, so a row that scrolls out of the page has to carry its own APN and
+  // address with it or the selection would mean nothing once you turn the page.
+  const [picked, setPicked] = useState(() => new Map());
   const [totals, setTotals] = useState(null);
   const [zips, setZips] = useState(null);
   const [warnings, setWarnings] = useState([]);
@@ -640,8 +704,12 @@ function Table({ token }) {
     setPage(0);
   };
 
-  const submit = (e) => { if (e) e.preventDefault(); setApplied(draft); setPage(0); };
-  const apply = (next) => { setDraft(next); setApplied(next); setPage(0); };
+  // A new search is a new set of homes, so the ticks from the last one go with
+  // it -- carrying them over is how a mail drop ends up with addresses nobody
+  // meant to include.
+  const freshSearch = () => { setPage(0); setOpen(null); setPicked(new Map()); setMailNote(''); };
+  const submit = (e) => { if (e) e.preventDefault(); setApplied(draft); freshSearch(); };
+  const apply = (next) => { setDraft(next); setApplied(next); freshSearch(); };
   const reset = () => apply(DEFAULT_FILTERS);
   const clearAll = () => apply(EMPTY);
 
@@ -664,6 +732,22 @@ function Table({ token }) {
 
   const lastPage = Math.max(Math.ceil(matched / pageSize) - 1, 0);
 
+  // ---- the ticked rows ----
+  const pickedRows = Array.from(picked.values());
+  const toggleOne = (r) => setPicked((prev) => {
+    const next = new Map(prev);
+    if (next.has(r.key)) next.delete(r.key); else next.set(r.key, r);
+    return next;
+  });
+  const pageAllPicked = rows.length > 0 && rows.every((r) => picked.has(r.key));
+  const togglePage = () => setPicked((prev) => {
+    const next = new Map(prev);
+    if (pageAllPicked) for (const r of rows) next.delete(r.key);
+    else for (const r of rows) next.set(r.key, r);
+    return next;
+  });
+  const clearPicked = () => setPicked(new Map());
+
   const exportCSV = () => {
     const cols = ['apn', 'address', 'city', 'zip', 'community', 'property_type', 'owner_names',
       'mail_address_line', 'mail_city', 'mail_state', 'mail_zip', 'owner_lives_elsewhere',
@@ -671,14 +755,19 @@ function Table({ token }) {
       'last_status', 'last_off_market_date', 'last_list_price', 'total_listings', 'times_sold',
       'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual', 'lat', 'lng', 'source'];
     const esc = (v) => '"' + (v == null ? '' : String(v).replace(/"/g, '""')) + '"';
-    const body = [cols.join(',')].concat(rows.map((r) => cols.map((c) => esc(r[c])).join(',')));
+    // The ticked rows if any are ticked, otherwise the page you are looking at.
+    const out = pickedRows.length ? pickedRows : rows;
+    const body = [cols.join(',')].concat(out.map((r) => cols.map((c) => esc(r[c])).join(',')));
     const blob = new Blob([body.join('\n')], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'main-database-page-' + (page + 1) + '-' + new Date().toISOString().slice(0, 10) + '.csv';
+    a.download = pickedRows.length
+      ? 'main-database-selected-' + new Date().toISOString().slice(0, 10) + '.csv'
+      : 'main-database-page-' + (page + 1) + '-' + new Date().toISOString().slice(0, 10) + '.csv';
     a.click();
     URL.revokeObjectURL(url);
+    setMailNote(`${fmtNum(out.length)} parcel${out.length === 1 ? '' : 's'} written to a spreadsheet CSV.`);
   };
 
   // The mailing list, in the six columns a mail house merges against:
@@ -690,10 +779,20 @@ function Table({ token }) {
   // bearer token, and a browser download sends no headers. So the file is
   // fetched like any other request and handed to the browser as a blob.
   const exportMailing = async () => {
+    // Ticked rows win over the filters. The APNs go up rather than the
+    // addresses, so the server still builds every line out of the homeowner
+    // database -- same suppression list, same owner of record, same six
+    // columns as the whole-search export.
+    const apns = pickedRows.map((r) => r.apn).filter(Boolean);
+    if (pickedRows.length && !apns.length) {
+      setMailNote('None of the selected parcels has an APN, so none of them can be matched to an owner.');
+      return;
+    }
     setMailing(true); setMailNote('');
     try {
       const p = filterParams();
       p.set('export', 'mailing');
+      if (apns.length) p.set('apn_in', apns.join(','));
       const res = await fetch('/api/farm?' + p.toString(), {
         headers: { Authorization: 'Bearer ' + token },
       });
@@ -720,7 +819,8 @@ function Table({ token }) {
       if (h('X-Mailing-No-Apn')) dropped.push(`${fmtNum(h('X-Mailing-No-Apn'))} with no APN to match on`);
       if (h('X-Mailing-Unmailable')) dropped.push(`${fmtNum(h('X-Mailing-Unmailable'))} with an incomplete address`);
       setMailNote(
-        `${fmtNum(kept)} address${kept === 1 ? '' : 'es'} of ${fmtNum(h('X-Mailing-Matched'))} matching parcels`
+        `${fmtNum(kept)} address${kept === 1 ? '' : 'es'} of ${fmtNum(h('X-Mailing-Matched'))} `
+        + (apns.length ? 'selected' : 'matching') + ' parcels'
         + (dropped.length ? ' — skipped ' + dropped.join(', ') + '.' : '.'),
       );
     } catch (e) {
@@ -838,12 +938,21 @@ function Table({ token }) {
         <button className="f-resetbtn" type="button" onClick={clearAll} disabled={loading}
           title="Every parcel in all four ZIPs">Show all</button>
         {rows.length > 0 && (
-          <button className="f-exportbtn" type="button" onClick={exportCSV}>Export page CSV</button>
+          <button className="f-exportbtn" type="button" onClick={exportCSV}
+            title={pickedRows.length
+              ? 'Every column, for the parcels you ticked'
+              : 'Every column, for the parcels on this page'}>
+            {pickedRows.length ? `Export ${fmtNum(pickedRows.length)} selected` : 'Export page CSV'}
+          </button>
         )}
         {matched > 0 && (
           <button className="f-exportbtn" type="button" onClick={exportMailing} disabled={mailing}
-            title="Name, Address1, Address2, city, state, zip — every parcel these filters match, addressed to the owner's mailing address">
-            {mailing ? 'Building…' : 'Export mailing list'}
+            title={pickedRows.length
+              ? "Name, Address1, Address2, city, state, zip — only the parcels you ticked, addressed to the owner's mailing address"
+              : "Name, Address1, Address2, city, state, zip — every parcel these filters match, addressed to the owner's mailing address"}>
+            {mailing ? 'Building…'
+              : pickedRows.length ? `Mailing list for ${fmtNum(pickedRows.length)}`
+              : 'Export mailing list'}
           </button>
         )}
       </form>
@@ -855,6 +964,12 @@ function Table({ token }) {
             {activeCount} filter{activeCount === 1 ? '' : 's'} on
             <button type="button" onClick={clearAll} title="Clear every filter">✕</button>
           </span>
+        )}
+        {pickedRows.length > 0 && (
+          <>
+            <span className="f-selcount">{fmtNum(pickedRows.length)} selected</span>
+            <button type="button" className="f-textbtn" onClick={clearPicked}>Clear selection</button>
+          </>
         )}
       </div>
 
@@ -872,6 +987,14 @@ function Table({ token }) {
             <table className="f-table">
               <thead>
                 <tr>
+                  <th className="f-check">
+                    <span className="f-cellpad">
+                      <input type="checkbox" checked={pageAllPicked} onChange={togglePage}
+                        ref={(el) => { if (el) el.indeterminate = !pageAllPicked && rows.some((r) => picked.has(r.key)); }}
+                        title={pageAllPicked ? 'Unpick this page' : 'Pick every parcel on this page'} />
+                    </span>
+                  </th>
+                  <th className="f-expand" />
                   {COLUMNS.map(([key, label, cls]) => (
                     <Th key={label} sortKey={key && (!sortable || sortable.includes(key)) ? key : null}
                         label={label} cls={cls}
@@ -880,8 +1003,25 @@ function Table({ token }) {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r) => (
-                  <tr key={r.key}>
+                {rows.map((r) => {
+                  const isOpen = open === r.key;
+                  return (
+                  <Fragment key={r.key}>
+                  <tr className={[isOpen ? 'f-open' : null, picked.has(r.key) ? 'f-picked' : null].filter(Boolean).join(' ') || undefined}>
+                    <td className="f-check">
+                      <span className="f-cellpad">
+                        <input type="checkbox" checked={picked.has(r.key)} onChange={() => toggleOne(r)}
+                          title="Pick this parcel for the export" />
+                      </span>
+                    </td>
+                    <td className="f-expand">
+                      <span className="f-cellpad">
+                        <button type="button" className="f-expandbtn" onClick={() => setOpen(isOpen ? null : r.key)}
+                          title={isOpen ? 'Hide the owners and the facts' : 'Show the owners and the facts without leaving the list'}>
+                          {isOpen ? '−' : '+'}
+                        </button>
+                      </span>
+                    </td>
                     <td className="f-addr">
                       <button type="button" className="f-addrbtn" onClick={() => setDetail(r)}
                         title="Everything on file for this home">
@@ -929,7 +1069,10 @@ function Table({ token }) {
                       </span>
                     </td>
                   </tr>
-                ))}
+                  {isOpen && <ParcelDetailRow token={token} row={r} colSpan={COLUMNS.length + 2} />}
+                  </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1267,9 +1410,37 @@ const css = `
   .f-table td.f-addr, .f-table td.f-owner { white-space: normal; min-width: 180px; }
   .f-addr2 { display: block; color: #6a7a82; font-size: 12px; }
   .f-away { display: inline-block; margin-top: 2px; font-size: 11px; font-weight: 600; color: #8a5a20; background: #fbf1dd; border-radius: 4px; padding: 1px 6px; }
-  /* Keep the address visible while scrolling the rest sideways. */
-  .f-table td.f-addr:first-child { position: sticky; left: 0; z-index: 1; background: #fff; }
-  .f-table th.f-addr { position: sticky; left: 0; z-index: 2; background: #f7f9fa; }
+  /* Keep the tick, the opener and the address visible while scrolling the rest
+     sideways. The three offsets have to add up to the widths above them, so
+     they are set together rather than each near its own rule. */
+  /* No padding on these two: their width comes from the span inside, so the
+     34 and 30 below are exact however hard the auto layout squeezes the table.
+     The sticky offsets depend on that -- padding the browser is free to drop
+     would leave a gap between the tick and the opener. */
+  .f-table th.f-check, .f-table td.f-check { padding: 0; width: 34px; position: sticky; left: 0; background: #fff; z-index: 1; }
+  .f-table th.f-expand, .f-table td.f-expand { padding: 0; width: 30px; position: sticky; left: 34px; background: #fff; z-index: 1; }
+  .f-cellpad { display: flex; align-items: center; justify-content: center; width: 34px; min-height: 36px; }
+  .f-expand .f-cellpad { width: 30px; }
+  .f-table td.f-addr { position: sticky; left: 64px; z-index: 1; background: #fff; }
+  .f-table th.f-check, .f-table th.f-expand, .f-table th.f-addr { background: #f7f9fa; z-index: 2; }
+  .f-table th.f-addr { position: sticky; left: 64px; }
+  .f-table td.f-check input, .f-table th.f-check input { cursor: pointer; margin: 0; }
+  .f-expandbtn { width: 20px; height: 20px; line-height: 1; border: 1px solid #cfd8dd; border-radius: 5px; background: #fff; color: #5a6a72; cursor: pointer; font-size: 13px; padding: 0; }
+  .f-expandbtn:hover { border-color: #1c5b34; color: #1c5b34; }
+  /* A ticked or opened row has to repaint the sticky cells too: they carry
+     their own background, so the row colour would stop at the third column. */
+  .f-table tr.f-picked td, .f-table tr.f-picked td.f-check, .f-table tr.f-picked td.f-expand, .f-table tr.f-picked td.f-addr { background: #eef5f0; }
+  .f-table tr.f-open td, .f-table tr.f-open td.f-check, .f-table tr.f-open td.f-expand, .f-table tr.f-open td.f-addr { background: #f4f8f6; }
+
+  /* The facts and the owners, opened in place under the row. */
+  .f-detailrow td { background: #fbfcfd; white-space: normal; }
+  .f-detail { display: flex; gap: 28px; flex-wrap: wrap; padding: 4px 2px 12px; }
+  .f-detailcol { min-width: 260px; flex: 1 1 260px; }
+  .f-detailwide { flex: 2 1 420px; }
+  .f-detail h4 { margin: 8px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: #1c5b34; }
+  .f-detail .f-drawerlinks { margin: 12px 0 0; }
+  .f-selcount { font-weight: 600; color: #1c5b34; }
+  .f-textbtn { background: none; border: none; padding: 0; color: #296190; font-size: 13px; cursor: pointer; text-decoration: underline; }
 
   .f-pill { font-size: 11.5px; font-weight: 600; border-radius: 999px; padding: 2px 9px; white-space: nowrap; }
   .f-pill.f-farm { background: #e6f1e8; color: #2d5a36; }

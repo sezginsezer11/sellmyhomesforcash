@@ -561,7 +561,12 @@ export async function GET(request) {
   // here is exactly what is on screen, 15,000 rows of it if that is what is
   // selected.
   if (url.searchParams.get('export') === 'mailing') {
-    return mailingExport(build, warnings);
+    // A hand-picked set beats the filters when the screen sends one: the
+    // ticked rows are what "these" means, and a tick survives paging, so the
+    // set can be wider than anything one query would return.
+    const picked = (url.searchParams.get('apn_in') || '')
+      .split(',').map((v) => v.trim()).filter(Boolean);
+    return mailingExport(build, warnings, picked.length ? picked : null);
   }
 
   // The headline counts don't depend on which page is being looked at, so they
@@ -770,47 +775,58 @@ export async function GET(request) {
 const MAIL_FIELDS = 'resolved_apn,apn_normalized,group_key';
 const MAIL_CAP = 50000;
 
-async function mailingExport(build, warnings) {
-  // ---- which parcels, in the same order the table shows them ----
-  let usedMap = true;
-  let first = await build('mls_parcels_mapped', true, MAIL_FIELDS).range(0, 999);
-  if (first.error && ['42P01', 'PGRST205', '42703'].includes(first.error.code)) {
-    usedMap = false;
-    first = await build('mls_parcels', false, 'apn_normalized,group_key').range(0, 999);
-  }
-  if (first.error) {
-    return NextResponse.json({ error: first.error.message, code: first.error.code }, { status: 500 });
-  }
-
-  const matched = first.count ?? 0;
-  const table = usedMap ? 'mls_parcels_mapped' : 'mls_parcels';
-  const fields = usedMap ? MAIL_FIELDS : 'apn_normalized,group_key';
-  const wanted = Math.min(matched, MAIL_CAP);
-  const starts = [];
-  for (let from = 1000; from < wanted; from += 1000) starts.push(from);
-  const rest = await Promise.all(
-    starts.map((from) => build(table, usedMap, fields).range(from, from + 999)),
-  );
-  const failed = rest.find((r) => r.error);
-  if (failed) {
-    return NextResponse.json({ error: failed.error.message, code: failed.error.code }, { status: 500 });
-  }
-  const parcels = (first.data || []).concat(...rest.map((r) => r.data || []));
-
-  // ---- the owner behind each one ----
-  //
-  // A parcel with no APN cannot be joined to an owner at all: the MLS export
-  // it came from shipped without one. Counted, not hidden.
+async function mailingExport(build, warnings, picked) {
   const apns = [];
-  let noApn = 0;
   const seen = new Set();
-  for (const p of parcels) {
-    const a = apnKey(p.resolved_apn ?? p.apn_normalized);
-    if (!a) { noApn += 1; continue; }
-    if (seen.has(a)) continue;
+  let noApn = 0;
+  let matched = 0;
+
+  // A parcel with no APN cannot be joined to an owner at all: the MLS export
+  // it came from shipped without one. Counted, not hidden -- on both paths.
+  const takeApn = (raw) => {
+    const a = apnKey(raw);
+    if (!a) { noApn += 1; return; }
+    if (seen.has(a)) return;
     seen.add(a);
     apns.push(a);
+  };
+
+  if (picked) {
+    // The rows ticked on screen. They carry their own APN, so there is
+    // nothing to query for -- straight to the owners.
+    matched = picked.length;
+    for (const a of picked) takeApn(a);
+  } else {
+    // ---- which parcels, in the same order the table shows them ----
+    let usedMap = true;
+    let first = await build('mls_parcels_mapped', true, MAIL_FIELDS).range(0, 999);
+    if (first.error && ['42P01', 'PGRST205', '42703'].includes(first.error.code)) {
+      usedMap = false;
+      first = await build('mls_parcels', false, 'apn_normalized,group_key').range(0, 999);
+    }
+    if (first.error) {
+      return NextResponse.json({ error: first.error.message, code: first.error.code }, { status: 500 });
+    }
+
+    matched = first.count ?? 0;
+    const table = usedMap ? 'mls_parcels_mapped' : 'mls_parcels';
+    const fields = usedMap ? MAIL_FIELDS : 'apn_normalized,group_key';
+    const wanted = Math.min(matched, MAIL_CAP);
+    const starts = [];
+    for (let from = 1000; from < wanted; from += 1000) starts.push(from);
+    const rest = await Promise.all(
+      starts.map((from) => build(table, usedMap, fields).range(from, from + 999)),
+    );
+    const failed = rest.find((r) => r.error);
+    if (failed) {
+      return NextResponse.json({ error: failed.error.message, code: failed.error.code }, { status: 500 });
+    }
+    const parcels = (first.data || []).concat(...rest.map((r) => r.data || []));
+
+    for (const p of parcels) takeApn(p.resolved_apn ?? p.apn_normalized);
   }
+
+  // ---- the owner behind each one ----
 
   // Two ways to ask, and the cheaper one depends on how much of the farm the
   // filters kept. Reading the whole view is 16 parallel pages and about two
