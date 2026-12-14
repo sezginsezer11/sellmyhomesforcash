@@ -45,17 +45,36 @@ export async function GET(request) {
     const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') || '200', 10) || 200, 1), 500);
     const page = Math.max(parseInt(url.searchParams.get('page') || '0', 10) || 0, 0);
 
-    let query = supabaseAdmin
-      .from('mls_listings')
-      .select(PUBLIC_SOLD_FIELDS.join(','), { count: 'exact' })
-      .eq('status_normalized', 'sold')
-      .not('close_date', 'is', null);
-    if (communities.length) query = query.in('community_name', communities);
-    if (zips.length) query = query.in('postal_code', zips);
-    if (propertyTypes.length) query = query.in('property_sub_type', propertyTypes);
-    query = query.order('close_date', { ascending: false }).range(page * limit, page * limit + limit - 1);
+    const filtered = (select, opts) => {
+      let q = supabaseAdmin
+        .from('mls_listings')
+        .select(select, opts)
+        .eq('status_normalized', 'sold')
+        .not('close_date', 'is', null);
+      if (communities.length) q = q.in('community_name', communities);
+      if (zips.length) q = q.in('postal_code', zips);
+      if (propertyTypes.length) q = q.in('property_sub_type', propertyTypes);
+      return q;
+    };
 
-    const { data, error, count } = await query;
+    const query = filtered(PUBLIC_SOLD_FIELDS.join(','), { count: 'exact' })
+      .order('close_date', { ascending: false })
+      .range(page * limit, page * limit + limit - 1);
+
+    let { data, error, count } = await query;
+    // PostgREST answers a page past the last row with 416 / PGRST103 ("Requested
+    // range not satisfiable"). A page past the end is not an error for clients
+    // that page the feed: answer it with the total and no rows.
+    if (error && (error.code === 'PGRST103' || error.status === 416)) {
+      const head = await filtered('group_key', { count: 'exact', head: true });
+      if (!head.error) {
+        error = null;
+        data = [];
+        count = head.count;
+      } else {
+        error = head.error;
+      }
+    }
     if (error) {
       console.error('public sold-listings query failed:', error);
       return NextResponse.json({ ok: false, error: 'Query failed.' }, { status: 500, headers: CORS_HEADERS });
