@@ -3,6 +3,7 @@ import { supabaseAdmin } from '../../../lib/supabase';
 import { geocodeAddress } from '../../../lib/sheets';
 import { matchesForLeads } from '../../../lib/leadmatch';
 import { mergeCounts, isImportWindow } from '../../../lib/realscout/activity-import';
+import { activityRow, newestOf, ACTION_LABELS } from '../../../lib/realscout/activity';
 
 // Server-side proxy to the RealScout Agent API — the token lives only in
 // this process's env (REALSCOUT_API_TOKEN), never sent to the browser.
@@ -107,16 +108,30 @@ function collectMetrics(c) {
   return out;
 }
 
-async function realscoutFetch(path, searchParams) {
+async function realscoutFetch(path, searchParams, opts = {}) {
   const token = process.env.REALSCOUT_API_TOKEN;
   if (!token) return { ok: false, status: 0, error: 'not_configured' };
 
   const url = new URL(REALSCOUT_BASE + path);
   if (searchParams) for (const [k, v] of searchParams.entries()) if (v) url.searchParams.set(k, v);
 
+  // Purpose and Session-Id change nothing about the answer; they are what
+  // RealScout support reads when asked what a run was doing, so every call
+  // from here carries them.
+  const headers = { Authorization: 'Bearer ' + token };
+  if (opts.purpose) headers.Purpose = String(opts.purpose).slice(0, 500);
+  if (opts.sessionId) headers['Session-Id'] = String(opts.sessionId).slice(0, 255);
+  // A write can be retried after a timeout without applying twice.
+  if (opts.idempotencyKey) headers['Idempotency-Key'] = String(opts.idempotencyKey).slice(0, 255);
+  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+
   let res;
   try {
-    res = await fetch(url.toString(), { headers: { Authorization: 'Bearer ' + token } });
+    res = await fetch(url.toString(), {
+      method: opts.method || 'GET',
+      headers,
+      ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    });
   } catch (e) {
     return { ok: false, status: 0, error: 'network_error' };
   }
@@ -145,6 +160,145 @@ export async function POST(request) {
     // Activity Timeframe, so the window comes with the file and the counts are
     // stored under it -- uploading a 30-day export never disturbs the 90-day
     // numbers from an earlier one, and both can be filtered on side by side.
+    // What the contacts have actually done, read from RealScout's own
+    // /activity feed rather than typed in from an export. One call walks a
+    // few pages and hands the cursor back, because a year of history is more
+    // than a serverless function has time for in one go.
+    if (body.action === 'sync_activity') {
+      const PAGES = 10;            // 10 x 100 rows a request
+      const LIMIT = 100;
+      const sessionId = String(body.sessionId || '').slice(0, 255) || undefined;
+      let cursor = body.cursor ? String(body.cursor) : '';
+      let from = body.from ? String(body.from) : '';
+
+      // With no cursor this is the start of a run: pick up where the last one
+      // stopped, less a day of overlap, so an event that arrived while the
+      // previous run was reading is not stepped over. Falls back to a year.
+      if (!cursor && !from) {
+        const { data: state } = await supabaseAdmin
+          .from('realscout_activity_sync').select('newest_seen').eq('id', 1).maybeSingle();
+        const since = state?.newest_seen
+          ? new Date(new Date(state.newest_seen).getTime() - 86400000)
+          : new Date(Date.now() - 365 * 86400000);
+        from = since.toISOString();
+      }
+
+      let stored = 0, read = 0, newest = null, pages = 0;
+      for (let i = 0; i < PAGES; i += 1) {
+        const params = new URLSearchParams({ limit: String(LIMIT) });
+        if (cursor) params.set('cursor', cursor);
+        else if (from) params.set('from', from);
+        const r = await realscoutFetch('/activity', params, {
+          sessionId, purpose: 'Sync contact activity into the agent\'s own admin for mailing-list selection',
+        });
+        if (!r.ok) {
+          if (r.status === 429) {
+            return NextResponse.json({ ok: true, stored, read, pages, cursor, from,
+              done: false, paused: 'rate_limited', retryAfter: Number(r.retryAfter) || 30 });
+          }
+          if (r.status === 403) {
+            return NextResponse.json({ ok: false, error: 'The API token is not allowed to read activity (needs the contacts:read scope).' }, { status: 400 });
+          }
+          return NextResponse.json({ ok: false, error: r.error?.message || 'RealScout refused the activity request.', status: r.status }, { status: 400 });
+        }
+        pages += 1;
+        const items = Array.isArray(r.body?.data) ? r.body.data : [];
+        read += items.length;
+        const rows = items.map(activityRow).filter(Boolean);
+        if (rows.length) {
+          const { error } = await supabaseAdmin.from('realscout_activity')
+            .upsert(rows.map((row) => ({ ...row, synced_at: new Date().toISOString() })), { onConflict: 'id' });
+          if (error) {
+            if (error.code === '42P01' || error.code === 'PGRST205') {
+              return NextResponse.json({ ok: false, error: 'activity_table_missing' });
+            }
+            return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+          }
+          stored += rows.length;
+          const n = newestOf(rows);
+          if (n && (!newest || n > newest)) newest = n;
+        }
+        cursor = r.body?.next_cursor || '';
+        if (!r.body?.has_more || !cursor) break;
+      }
+
+      const done = !cursor;
+      if (done) {
+        // Only moved at the end of a run: stopping halfway and recording the
+        // newest row seen so far would skip everything older still unread.
+        const { data: prev } = await supabaseAdmin
+          .from('realscout_activity_sync').select('newest_seen,rows_stored').eq('id', 1).maybeSingle();
+        const best = [prev?.newest_seen, newest, body.newest].filter(Boolean).sort().pop() || null;
+        await supabaseAdmin.from('realscout_activity_sync').upsert({
+          id: 1, last_run_at: new Date().toISOString(), newest_seen: best,
+          rows_stored: Number(prev?.rows_stored || 0) + stored,
+        }, { onConflict: 'id' });
+      }
+      return NextResponse.json({ ok: true, stored, read, pages, done,
+        cursor: done ? '' : cursor, from, newest: newest || body.newest || null });
+    }
+
+    // Counting what was stored into the per-window numbers the filter bar
+    // reads. One statement in the database; see add_realscout_activity.sql.
+    if (body.action === 'rollup_activity') {
+      const { data, error } = await supabaseAdmin.rpc('realscout_rollup_activity');
+      if (error) {
+        if (error.code === '42883' || error.code === 'PGRST202') {
+          return NextResponse.json({ ok: false, error: 'activity_table_missing' });
+        }
+        return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+      }
+      const row = Array.isArray(data) ? data[0] : data;
+      return NextResponse.json({ ok: true,
+        updated: Number(row?.contacts_with_activity || 0),
+        cleared: Number(row?.contacts_cleared || 0) });
+    }
+
+    // Tagging contacts in RealScout itself, so a list chosen here shows up
+    // there. 100 contacts and 20 tags a call is RealScout's limit; the
+    // browser loops. The key makes a retry safe after a timeout.
+    if (body.action === 'push_tags') {
+      const mode = body.mode === 'remove' ? 'remove' : 'add';
+      const ids = (Array.isArray(body.ids) ? body.ids : []).map(String).filter(Boolean);
+      const tags = (Array.isArray(body.tags) ? body.tags : [])
+        .map((t) => String(t).trim()).filter(Boolean);
+      if (!ids.length) return NextResponse.json({ ok: false, error: 'No contacts to tag.' }, { status: 400 });
+      if (!tags.length) return NextResponse.json({ ok: false, error: 'No tag name given.' }, { status: 400 });
+      if (ids.length > 100) return NextResponse.json({ ok: false, error: 'At most 100 contacts in one request.' }, { status: 400 });
+      if (tags.length > 20) return NextResponse.json({ ok: false, error: 'At most 20 tags in one request.' }, { status: 400 });
+
+      const r = await realscoutFetch(`/contacts/tags/${mode}`, undefined, {
+        method: 'POST',
+        body: { ids, tags },
+        idempotencyKey: String(body.idempotencyKey || '').slice(0, 255) || undefined,
+        sessionId: String(body.sessionId || '').slice(0, 255) || undefined,
+        purpose: `${mode === 'add' ? 'Tag' : 'Untag'} contacts chosen in the agent's own admin for a direct-mail list`,
+      });
+      if (!r.ok) {
+        if (r.status === 403) {
+          return NextResponse.json({ ok: false, error: 'The API token is not allowed to change contacts (needs the contacts:write scope, set on RealScout\'s Integrations page).' }, { status: 400 });
+        }
+        if (r.status === 429) {
+          return NextResponse.json({ ok: false, error: 'RealScout is rate limiting; wait and try again.', retryAfter: Number(r.retryAfter) || 30 }, { status: 429 });
+        }
+        return NextResponse.json({ ok: false, error: r.error?.message || 'RealScout refused the tag change.', status: r.status }, { status: 400 });
+      }
+
+      // RealScout answers with each contact as it now stands, so the local
+      // copy is corrected from the response rather than from what was asked
+      // for -- a contact RealScout left out is one it does not have.
+      const back = Array.isArray(r.body?.contacts) ? r.body.contacts : [];
+      let saved = 0;
+      if (back.length) {
+        const { error } = await supabaseAdmin.from('realscout_contacts')
+          .upsert(back.map((c) => ({ id: String(c.id), tags: c.tags || [] })), { onConflict: 'id' });
+        if (!error) saved = back.length;
+      }
+      return NextResponse.json({ ok: true, mode, changed: back.length, saved,
+        missing: ids.filter((id) => !back.some((c) => String(c.id) === id)).length,
+        replayed: false });
+    }
+
     if (body.action === 'import_activity') {
       const window = String(body.window || '');
       if (!isImportWindow(window)) {

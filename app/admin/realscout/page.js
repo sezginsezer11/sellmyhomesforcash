@@ -360,6 +360,12 @@ function Contacts({ token }) {
   // you are looking, not what you picked.
   const exportSet = () => (selected.size ? sorted.filter((c) => selected.has(c.id)) : sorted);
 
+  const [actBusy, setActBusy] = useState('');
+  const [actNote, setActNote] = useState(null);
+  const [tagName, setTagName] = useState('');
+  const [tagBusy, setTagBusy] = useState('');
+  const [tagNote, setTagNote] = useState(null);
+
   const download = (text, type, name) => {
     const url = URL.createObjectURL(new Blob([text], { type }));
     const a = document.createElement('a');
@@ -607,6 +613,83 @@ function Contacts({ token }) {
     await Promise.all([loadContacts(), loadTagOptions()]);
   };
 
+  // Reads RealScout's /activity feed, which is where listing views, saves,
+  // showing requests and home value report views live, with their dates.
+  // The route hands back a cursor every ten pages so nothing times out.
+  const runActivitySync = async () => {
+    setActBusy('Reading activity…'); setActNote(null);
+    const sessionId = 'act-' + Date.now().toString(36);
+    let cursor = '', from = '', stored = 0, read = 0, guard = 0;
+    try {
+      for (;;) {
+        if (guard++ > 400) { setActNote({ bad: true, text: 'Stopped after 400 requests — something is looping.' }); break; }
+        const res = await fetch('/api/realscout', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
+          body: JSON.stringify({ action: 'sync_activity', cursor, from, sessionId }),
+        });
+        const j = await res.json();
+        if (!j.ok) {
+          setActNote({ bad: true, text: j.error === 'activity_table_missing'
+            ? 'Run add_realscout_activity.sql in Supabase first.'
+            : (j.error || 'The activity sync failed.') });
+          setActBusy(''); return;
+        }
+        stored += j.stored || 0; read += j.read || 0;
+        setActBusy(`Read ${read.toLocaleString()} events…`);
+        if (j.paused === 'rate_limited') {
+          setActBusy(`RealScout is pacing us — waiting ${j.retryAfter}s…`);
+          await new Promise((r) => setTimeout(r, Math.min(Number(j.retryAfter) || 30, 60) * 1000));
+        }
+        if (j.done) break;
+        cursor = j.cursor || ''; from = j.from || '';
+      }
+
+      setActBusy('Counting…');
+      const res2 = await fetch('/api/realscout', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
+        body: JSON.stringify({ action: 'rollup_activity' }),
+      });
+      const j2 = await res2.json();
+      if (!j2.ok) { setActNote({ bad: true, text: j2.error || 'The counts could not be worked out.' }); setActBusy(''); return; }
+      setActNote({ text: `${stored.toLocaleString()} event${stored === 1 ? '' : 's'} stored · counts set on ${j2.updated.toLocaleString()} contact${j2.updated === 1 ? '' : 's'}${j2.cleared ? `, cleared on ${j2.cleared}` : ''}.` });
+    } catch { setActNote({ bad: true, text: 'The connection dropped part way through.' }); }
+    setActBusy('');
+    await loadContacts();
+  };
+
+  // Writes a tag onto these same contacts inside RealScout, 100 at a time,
+  // so a list chosen here can be worked there too.
+  const pushTags = async (mode) => {
+    const set = exportSet();
+    const name = tagName.trim();
+    if (!name) { setTagNote({ bad: true, text: 'Type a tag name first.' }); return; }
+    if (!set.length) { setTagNote({ bad: true, text: 'No contacts selected.' }); return; }
+    const verb = mode === 'remove' ? 'Remove' : 'Add';
+    if (!window.confirm(`${verb} the tag "${name}" ${mode === 'remove' ? 'from' : 'on'} ${set.length} contact${set.length === 1 ? '' : 's'} in RealScout?\n\nThis changes your RealScout account, not just this page.`)) return;
+
+    setTagBusy(`${verb === 'Add' ? 'Tagging' : 'Untagging'}…`); setTagNote(null);
+    const sessionId = 'tag-' + Date.now().toString(36);
+    const CHUNK = 100;
+    let changed = 0, missing = 0;
+    try {
+      for (let i = 0; i < set.length; i += CHUNK) {
+        const part = set.slice(i, i + CHUNK);
+        const res = await fetch('/api/realscout', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
+          body: JSON.stringify({ action: 'push_tags', mode, tags: [name], ids: part.map((c) => c.id),
+            sessionId, idempotencyKey: `${sessionId}-${i}` }),
+        });
+        const j = await res.json();
+        if (!j.ok) { setTagNote({ bad: true, text: j.error || 'RealScout refused the change.' }); setTagBusy(''); await loadContacts(); return; }
+        changed += j.changed || 0; missing += j.missing || 0;
+        setTagBusy(`${Math.min(i + CHUNK, set.length)} of ${set.length}…`);
+      }
+      setTagNote({ text: `"${name}" ${mode === 'remove' ? 'removed from' : 'added to'} ${changed.toLocaleString()} contact${changed === 1 ? '' : 's'} in RealScout${missing ? ` · ${missing} not found there` : ''}.` });
+    } catch { setTagNote({ bad: true, text: 'The connection dropped part way through.' }); }
+    setTagBusy('');
+    await Promise.all([loadContacts(), loadTagOptions()]);
+  };
+
   const runSearch = (e) => { if (e) e.preventDefault(); loadContacts(); };
 
   if (accountLoading) return <p className="r-dim">Checking RealScout connection…</p>;
@@ -683,11 +766,54 @@ function Contacts({ token }) {
 
       <div className="r-import">
         <div className="r-importhead">
-          <b>Activity counts from RealScout</b>
+          <b>Activity from RealScout</b>
           <span className="r-dim">
-            RealScout's API sends no opens or clicks, so they come from its own export.
-            In RealScout: set <b>Activity Timeframe</b>, show the Email Opens / Clicks /
-            Homes Viewed columns, export, then upload the file here under that same time frame.
+            Reads RealScout's activity feed: listing views, saves, ratings, showing requests
+            and <b>home value report views</b>, each with its date. The counts land in the
+            filters above, per time frame, so nothing has to be exported or tagged by hand.
+          </span>
+        </div>
+
+        <div className="r-importrow">
+          <button type="button" className="r-syncbtn" onClick={runActivitySync} disabled={!!actBusy}>
+            {actBusy || 'Sync activity from RealScout'}
+          </button>
+          <span className="r-dim">Picks up where the last run stopped.</span>
+        </div>
+        {actNote && (
+          <div className={'r-importnote ' + (actNote.bad ? 'r-warn' : 'r-good')}>{actNote.text}</div>
+        )}
+
+        <div className="r-tagpush">
+          <div className="r-importhead">
+            <b>Tag these contacts in RealScout</b>
+            <span className="r-dim">
+              Writes the tag onto {selected.size ? `the ${selected.size} selected` : `all ${matched.toLocaleString()} matching`} contact{(selected.size || matched) === 1 ? '' : 's'} in
+              RealScout itself, so the same list can be worked there. Needs the token's
+              <code>contacts:write</code> scope.
+            </span>
+          </div>
+          <div className="r-importrow">
+            <input placeholder="Tag name, e.g. Mail-Seller" value={tagName} maxLength={60}
+              onChange={(e) => setTagName(e.target.value)} className="r-taginput" />
+            <button type="button" className="r-syncbtn" onClick={() => pushTags('add')} disabled={!!tagBusy || !tagName.trim()}>
+              {tagBusy || 'Add in RealScout'}
+            </button>
+            <button type="button" className="r-textbtn" onClick={() => pushTags('remove')} disabled={!!tagBusy || !tagName.trim()}>
+              Remove it instead
+            </button>
+          </div>
+          {tagNote && (
+            <div className={'r-importnote ' + (tagNote.bad ? 'r-warn' : 'r-good')}>{tagNote.text}</div>
+          )}
+        </div>
+
+        <div className="r-importhead r-importsplit">
+          <b>Or upload counts from an export</b>
+          <span className="r-dim">
+            Email opens and clicks are the one thing the API does not send, so those still
+            come from RealScout's own export. Set <b>Activity Timeframe</b>, show the Email
+            Opens / Clicks columns, export, then upload the file under that same time frame.
           </span>
         </div>
 
@@ -1392,6 +1518,10 @@ const css = `
   .r-file { font-size: 13px; }
   .r-importnote { font-size: 13px; color: #44535b; margin-top: 10px; line-height: 1.5; }
   .r-importnote code { background: #eef2f4; border-radius: 4px; padding: 1px 5px; font-size: 12px; }
+  .r-importhead code { background: #eef2f4; border-radius: 4px; padding: 1px 5px; font-size: 12px; }
+  .r-tagpush { border-top: 1px solid #e3e9ec; margin-top: 14px; padding-top: 14px; }
+  .r-importsplit { border-top: 1px solid #e3e9ec; margin-top: 14px; padding-top: 14px; }
+  .r-taginput { padding: 7px 10px; border: 1px solid #ccd6da; border-radius: 7px; font-size: 14px; min-width: 220px; }
   .r-good { color: #1f6b43; }
   .r-warn { color: #8a5a12; margin-top: 4px; }
   .r-probe { border: 1px solid #e3e9ec; border-radius: 10px; padding: 12px 14px; margin: 0 0 16px; background: #fbfcfd; }
