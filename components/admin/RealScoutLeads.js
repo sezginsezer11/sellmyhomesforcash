@@ -1,9 +1,12 @@
 'use client';
 
-import { Fragment, useState, useEffect, useCallback } from 'react';
+import { Fragment, useState, useEffect, useCallback, useMemo } from 'react';
 // The same six columns the Main Database writes, so one mail drop can be built
 // out of parcels and contacts together without reconciling two shapes.
-import { mailingRow, mailingCsv, isMailable } from '../../lib/mailing-csv';
+import { mailingCsv, isMailable } from '../../lib/mailing-csv';
+// The same three states the RealScout page offers, from one copy.
+import { NURTURE_OPTIONS, NURTURE_DEFAULT, nurtureOf, nurtureCounts,
+  realscoutMailingRow, hasMailingAddress } from '../../lib/realscout-contacts';
 
 // ===== RealScout contacts, as a list that can be matched to parcels =====
 //
@@ -45,6 +48,10 @@ export function RealScoutLeads({ token }) {
   const [matching, setMatching] = useState(false);
   const [matchSummary, setMatchSummary] = useState(null);
   const [open, setOpen] = useState(null);                  // id of the row opened in place
+  // Opens on the ones actually being nurtured, as the RealScout page does.
+  const [nurture, setNurture] = useState(() => new Set(NURTURE_DEFAULT));
+  // The filter RealScout cannot offer, as on the RealScout page.
+  const [mailableOnly, setMailableOnly] = useState(false);
   const [picked, setPicked] = useState(() => new Set());   // ids ticked for export
   const [exportNote, setExportNote] = useState('');
 
@@ -80,18 +87,43 @@ export function RealScoutLeads({ token }) {
 
   // Recomputes which parcel each contact belongs to. Matching by email needs
   // owner contacts on file; matching by address does not.
+  // ---- nurture state ----
+  //
+  // Counted off everything that came back, so a pill says how many it would
+  // add whether or not it is on. No pill on means every status rather than
+  // none: turning the last one off widens the list instead of emptying it.
+  const counts = useMemo(() => nurtureCounts(contacts), [contacts]);
+  const byNurture = useMemo(
+    () => (nurture.size ? contacts.filter((c) => nurture.has(nurtureOf(c))) : contacts),
+    [contacts, nurture],
+  );
+  const visible = useMemo(
+    () => (mailableOnly ? byNurture.filter(hasMailingAddress) : byNurture),
+    [byNurture, mailableOnly],
+  );
+  const mailableCount = useMemo(() => byNurture.filter(hasMailingAddress).length, [byNurture]);
+  const toggleMailable = () => { setMailableOnly((v) => !v); setPicked(new Set()); };
+  const toggleNurture = (v) => {
+    setNurture((prev) => {
+      const next = new Set(prev);
+      if (next.has(v)) next.delete(v); else next.add(v);
+      return next;
+    });
+    setPicked(new Set());   // a different slice: the ticks no longer describe anything
+  };
+
   // ---- the ticked contacts ----
   const toggleOne = (id) => setPicked((prev) => {
     const next = new Set(prev);
     if (next.has(id)) next.delete(id); else next.add(id);
     return next;
   });
-  const allPicked = contacts.length > 0 && contacts.every((c) => picked.has(c.id));
-  const toggleAll = () => setPicked(allPicked ? new Set() : new Set(contacts.map((c) => c.id)));
+  const allPicked = visible.length > 0 && visible.every((c) => picked.has(c.id));
+  const toggleAll = () => setPicked(allPicked ? new Set() : new Set(visible.map((c) => c.id)));
   const clearPicked = () => setPicked(new Set());
   // What an export writes: the ticked ones if any are ticked, otherwise
   // everything the filters matched.
-  const exportSet = () => (picked.size ? contacts.filter((c) => picked.has(c.id)) : contacts);
+  const exportSet = () => (picked.size ? visible.filter((c) => picked.has(c.id)) : visible);
 
   const download = (text, name) => {
     const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
@@ -103,15 +135,7 @@ export function RealScoutLeads({ token }) {
 
   const exportMailing = () => {
     const set = exportSet();
-    const rows = set
-      .map((c) => mailingRow({
-        name: [c.first_name, c.last_name].filter(Boolean).join(' '),
-        address: c.street,
-        city: c.city,
-        state: c.state,
-        zip: c.zipcode,
-      }))
-      .filter(isMailable);
+    const rows = set.map(realscoutMailingRow).filter(isMailable);
     download(mailingCsv(rows), `realscout-mailing-${stamp()}.csv`);
     // A line with an address but no name still mails -- the mail house prints
     // it to the occupant -- but it is not something to find out about later.
@@ -187,22 +211,44 @@ export function RealScoutLeads({ token }) {
         </div>
       )}
 
+      <div className="rs-nurture">
+        <span className="rs-nurturelabel">Nurture</span>
+        {NURTURE_OPTIONS.map(([v, label, why]) => (
+          <button key={v} type="button" title={why} aria-pressed={nurture.has(v)}
+            className={'rs-chip' + (nurture.has(v) ? ' on' : '')}
+            onClick={() => toggleNurture(v)}>
+            {label}
+            <span className="rs-chipcount">{fmtNum(counts[v] || 0)}</span>
+          </button>
+        ))}
+        {nurture.size === 0 && <span className="rs-dim">every status</span>}
+
+        <span className="rs-nurturedivider" />
+        <span className="rs-nurturelabel">Mailer</span>
+        <button type="button" aria-pressed={mailableOnly} onClick={toggleMailable}
+          className={'rs-chip' + (mailableOnly ? ' on' : '')}
+          title="Only the ones with a street address, city and ZIP — the ones a letter can actually reach. RealScout itself cannot filter on this.">
+          Has a mailing address
+          <span className="rs-chipcount">{fmtNum(mailableCount)}</span>
+        </button>
+      </div>
+
       <div className="rs-stats">
-        <span>Showing <b>{fmtNum(contacts.length)}</b></span>
+        <span>Showing <b>{fmtNum(visible.length)}</b></span>
         <span>Contacts on file <b>{fmtNum(total)}</b></span>
         {picked.size > 0 && (
           <>
             <span className="rs-selcount">{fmtNum(picked.size)} selected</span>
-            {picked.size < contacts.length && (
+            {picked.size < visible.length && (
               <button type="button" className="rs-textbtn" onClick={toggleAll}>
-                Select all {fmtNum(contacts.length)}
+                Select all {fmtNum(visible.length)}
               </button>
             )}
             <button type="button" className="rs-textbtn" onClick={clearPicked}>Clear</button>
           </>
         )}
         <span className="rs-spacer" />
-        {contacts.length > 0 && (
+        {visible.length > 0 && (
           <>
             <button type="button" className="rs-btn rs-ghost" onClick={exportMailing}
               title="Name, Address1, Address2, city, state, zip — the shape a mail house merges against">
@@ -218,7 +264,7 @@ export function RealScoutLeads({ token }) {
       {exportNote && <p className="rs-exportnote">{exportNote}</p>}
 
       {error && <p className="rs-warn">{error}</p>}
-      {loading ? <p className="rs-dim">Loading…</p> : contacts.length === 0 ? (
+      {loading ? <p className="rs-dim">Loading…</p> : visible.length === 0 ? (
         <p className="rs-dim">No contacts match.</p>
       ) : (
         <div className="rs-tablewrap">
@@ -236,7 +282,7 @@ export function RealScoutLeads({ token }) {
               </tr>
             </thead>
             <tbody>
-              {contacts.map((c) => {
+              {visible.map((c) => {
                 const isOpen = open === c.id;
                 return (
                 <Fragment key={c.id}>
@@ -368,6 +414,13 @@ const css = `
   .rs-matchnote { background: #f1f7f3; border: 1px solid #cfe2d6; border-radius: 8px; padding: 9px 13px; font-size: 13.5px; color: #24503a; margin-bottom: 12px; }
   .rs-matchwarn { display: block; margin-top: 5px; color: #6a5a20; font-size: 13px; }
   .rs-spacer { flex: 1; }
+  .rs-nurture { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 12px; }
+  .rs-nurturelabel { font-size: 13px; font-weight: 600; color: #5a6a72; }
+  .rs-nurturedivider { width: 1px; align-self: stretch; background: #e3e9ec; margin: 0 4px; }
+  .rs-chip { padding: 3px 10px; border: 1px solid #cfe0ec; border-radius: 999px; background: #eef5fa; color: #296190; font-size: 13px; cursor: pointer; }
+  .rs-chip:hover { border-color: #296190; }
+  .rs-chip.on { background: #296190; border-color: #296190; color: #fff; }
+  .rs-chipcount { margin-left: 6px; opacity: .72; font-variant-numeric: tabular-nums; }
   .rs-selcount { font-weight: 600; color: #1c5b34; }
   .rs-textbtn { background: none; border: none; padding: 0; color: #296190; font-size: 13.5px; cursor: pointer; text-decoration: underline; }
   .rs-exportnote { font-size: 13px; color: #46535a; margin: -6px 0 12px; }

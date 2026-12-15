@@ -61,6 +61,21 @@ async function realGeeksEmails() {
   return set;
 }
 
+// What the sync actually keeps off a RealScout contact. Listed here so the
+// field probe below can say which of the fields RealScout sends are being
+// thrown away -- keep it in step with the mapping in POST.
+const SYNCED_FIELDS = [
+  'id', 'first_name', 'last_name', 'email', 'primary_mobile_phone',
+  'street', 'city', 'state', 'zipcode', 'contact_type', 'status',
+  'lead_source', 'tags', 'scout_score', 'last_active_at',
+  'created_at', 'updated_at', 'archived_at', 'realscout_url',
+];
+
+// Which values are safe to show. A count is a count; a name, an email or an
+// address is not, so only numbers and booleans ever carry a value out of here,
+// and only when the field name reads like a metric.
+const METRIC_NAME = /open|click|receive|reject|view|interest|error|count|score|alert|saved|sent|total|num|nurture|star/i;
+
 async function realscoutFetch(path, searchParams) {
   const token = process.env.REALSCOUT_API_TOKEN;
   if (!token) return { ok: false, status: 0, error: 'not_configured' };
@@ -331,6 +346,44 @@ export async function GET(request) {
         total: count || 0,
         onRealGeeks: withMatches.filter((c) => c.on_realgeeks).length,
         lastSyncedAt: newest || null,
+      });
+    }
+
+    // ---- what does RealScout actually send? ----
+    //
+    // The sync maps a fixed list of fields and silently drops the rest, so the
+    // only way to know whether the email-open and homes-viewed counts are
+    // reachable is to look at one live answer. Field names and types only: no
+    // contact's name, email, phone or address is ever returned, and neither is
+    // the token.
+    if (action === 'probe_fields') {
+      const r = await realscoutFetch('/contacts', new URLSearchParams({ limit: '3' }));
+      if (!r.ok) return NextResponse.json({ ok: false, error: r.error, status: r.status });
+      const body = r.body || {};
+      const sample = (body.data || []).slice(0, 3);
+      if (!sample.length) return NextResponse.json({ ok: false, error: 'RealScout returned no contacts to look at.' });
+
+      // Merged across the three, so a field that happens to be null on the
+      // first contact still shows up.
+      const fields = new Map();
+      for (const c of sample) {
+        for (const [k, v] of Object.entries(c)) {
+          const seen = fields.get(k) || { name: k, type: 'null', keys: null, value: undefined, stored: SYNCED_FIELDS.includes(k) };
+          if (v !== null && v !== undefined) {
+            seen.type = Array.isArray(v) ? 'array' : typeof v;
+            if (seen.type === 'object') seen.keys = Object.keys(v);
+            if ((typeof v === 'number' || typeof v === 'boolean') && METRIC_NAME.test(k)) seen.value = v;
+          }
+          fields.set(k, seen);
+        }
+      }
+      const all = [...fields.values()].sort((a, b) => a.name.localeCompare(b.name));
+      return NextResponse.json({
+        ok: true,
+        topLevel: Object.keys(body),
+        contactsLookedAt: sample.length,
+        fields: all,
+        dropped: all.filter((f) => !f.stored).map((f) => f.name),
       });
     }
 

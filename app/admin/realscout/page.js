@@ -2,7 +2,9 @@
 
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { supabaseBrowser } from '../../../lib/supabase-browser';
-import { mailingRow, mailingCsv, isMailable } from '../../../lib/mailing-csv';
+import { mailingCsv, isMailable } from '../../../lib/mailing-csv';
+import { NURTURE_OPTIONS, NURTURE_DEFAULT, nurtureOf, nurtureCounts,
+  realscoutMailingRow, hasMailingAddress } from '../../../lib/realscout-contacts';
 
 const MAPS_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY;
 // Carmel Valley — where the map sits before anything is plotted.
@@ -190,7 +192,6 @@ function Contacts({ token }) {
 
   const [contacts, setContacts] = useState([]);
   const [total, setTotal] = useState(0);
-  const [rgCount, setRgCount] = useState(0);
   const [lastSyncedAt, setLastSyncedAt] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -201,6 +202,13 @@ function Contacts({ token }) {
   const [minScore, setMinScore] = useState('');
   // '' | 'yes' | 'no' — whether this contact is also a Real Geeks lead.
   const [onRealGeeks, setOnRealGeeks] = useState('');
+  // The page opens on the ones actually being nurtured, which is the list Sez
+  // works from; the other two are a click away.
+  const [nurture, setNurture] = useState(() => new Set(NURTURE_DEFAULT));
+  // The filter RealScout cannot offer. Off by default: it narrows the list
+  // hard, and it is wanted when a mail drop is being built, not when a lead is
+  // being looked up.
+  const [mailableOnly, setMailableOnly] = useState(false);
   // Sorting and paging happen in the browser: the API sends every match, so
   // reordering or turning a page costs nothing and never refetches.
   const [sort, setSort] = useState('last_active_at');
@@ -213,6 +221,8 @@ function Contacts({ token }) {
   const [tagMode, setTagMode] = useState('any');
   const [tagOptions, setTagOptions] = useState([]);
 
+  const [probe, setProbe] = useState(null);       // what RealScout's own answer looks like
+  const [probing, setProbing] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncProgress, setSyncProgress] = useState(null);
   const [view, setView] = useState('table'); // table | map
@@ -224,11 +234,32 @@ function Contacts({ token }) {
   // All three are derived, not stored. The list the API sent is the single
   // source of truth; sorting re-orders a copy, the page is a slice of that,
   // and the selection is a set of ids that survives both.
-  // Narrowed by the Real Geeks filter, whichever of the three controls set it.
-  const visible = useMemo(
-    () => (onRealGeeks ? contacts.filter((c) => c.on_realgeeks === (onRealGeeks === 'yes')) : contacts),
-    [contacts, onRealGeeks],
+  // Counted off the whole synced list, not off what is on screen: a pill that
+  // says how many it would add has to count them whether or not it is on.
+  const counts = useMemo(() => nurtureCounts(contacts), [contacts]);
+
+  // Narrowed by nurture state, then by the Real Geeks filter.
+  //
+  // No pill on means every status rather than none: turning the last one off
+  // should widen the list, not empty the page.
+  const byNurture = useMemo(
+    () => (nurture.size ? contacts.filter((c) => nurture.has(nurtureOf(c))) : contacts),
+    [contacts, nurture],
   );
+  const visible = useMemo(() => {
+    const byRg = onRealGeeks
+      ? byNurture.filter((c) => c.on_realgeeks === (onRealGeeks === 'yes'))
+      : byNurture;
+    return mailableOnly ? byRg.filter(hasMailingAddress) : byRg;
+  }, [byNurture, onRealGeeks, mailableOnly]);
+  // Counted on the nurture-filtered list, so the pill says how many of the
+  // ones in view could actually be posted something.
+  const mailableCount = useMemo(() => byNurture.filter(hasMailingAddress).length, [byNurture]);
+  // How many of the ones in view are also Real Geeks leads. Counted here
+  // rather than taken from the server's figure, which is for every synced
+  // contact: with a nurture filter on, that number would offer to narrow the
+  // list to more leads than the list holds.
+  const rgInView = useMemo(() => byNurture.filter((c) => c.on_realgeeks).length, [byNurture]);
   const sorted = useMemo(
     () => (SORT_KEYS[sort] ? [...visible].sort(compareBy(sort, dir)) : visible),
     [visible, sort, dir],
@@ -243,6 +274,16 @@ function Contacts({ token }) {
   // A different slice of the list means the page you were on and the rows you
   // had ticked no longer describe anything.
   const applyRealGeeks = (v) => { setOnRealGeeks(v); setPage(0); setSelected(new Set()); };
+  const toggleMailable = () => { setMailableOnly((v) => !v); setPage(0); setSelected(new Set()); };
+  const toggleNurture = (v) => {
+    setNurture((prev) => {
+      const next = new Set(prev);
+      if (next.has(v)) next.delete(v); else next.add(v);
+      return next;
+    });
+    setPage(0);
+    setSelected(new Set());
+  };
 
   const setSorting = (key) => {
     if (key === sort) setDir((d) => (d === 'asc' ? 'desc' : 'asc'));
@@ -284,15 +325,7 @@ function Contacts({ token }) {
   // The mailing list: the same six columns the Main Database exports, so one
   // mail drop can be built from both lists without reconciling two shapes.
   const exportMailing = () => {
-    const rows = exportSet()
-      .map((c) => mailingRow({
-        name: [c.first_name, c.last_name].filter(Boolean).join(' '),
-        address: c.street,
-        city: c.city,
-        state: c.state,
-        zip: c.zipcode,
-      }))
-      .filter(isMailable);
+    const rows = exportSet().map(realscoutMailingRow).filter(isMailable);
     download(mailingCsv(rows), 'text/csv;charset=utf-8', `realscout-mailing-${stamp()}.csv`);
     setExportNote(`${rows.length} mailable address${rows.length === 1 ? '' : 'es'} of ${exportSet().length} selected.`);
   };
@@ -309,7 +342,11 @@ function Contacts({ token }) {
     setExportNote(`${rows.length} contact${rows.length === 1 ? '' : 's'} exported.`);
   };
 
-  const mappable = useMemo(() => contacts.filter((c) => c.lat && c.lng), [contacts]);
+  // The same leads the table is showing. Before the nurture filter existed the
+  // map could use the raw list without disagreeing with anything; now that the
+  // page opens on one slice of it, a map still showing all 2,607 would be
+  // pinning leads the table says are not there.
+  const mappable = useMemo(() => visible.filter((c) => c.lat && c.lng), [visible]);
   const needsGeocode = useMemo(() => contacts.filter((c) => c.lat == null && c.street).length, [contacts]);
 
   // Google's geocoder is rate-limited and charged per call, so this runs in
@@ -375,7 +412,6 @@ function Contacts({ token }) {
       const j = await res.json();
       if (!j.ok) { setError(j); setContacts([]); setLoading(false); return; }
       setContacts(j.contacts);
-      setRgCount(j.onRealGeeks || 0);
       setTotal(j.total);
       setLastSyncedAt(j.lastSyncedAt);
       // A new result set makes the old selection meaningless — the ids in it
@@ -398,6 +434,19 @@ function Contacts({ token }) {
 
   // Pages through RealScout one request at a time — a full sync is dozens of
   // calls, far more than one serverless invocation can hold open.
+  // Asks RealScout for three contacts and reports the SHAPE of the answer:
+  // which fields it sends, which of them the sync keeps, and the value of
+  // anything that is plainly a count. No name, email, phone or address comes
+  // back, so this is safe to read and safe to paste.
+  const runProbe = async () => {
+    setProbing(true); setProbe(null);
+    try {
+      const res = await fetch('/api/realscout?action=probe_fields', { headers: { Authorization: 'Bearer ' + token() } });
+      setProbe(await res.json());
+    } catch { setProbe({ ok: false, error: 'The request failed.' }); }
+    setProbing(false);
+  };
+
   const runSync = async () => {
     setSyncing(true); setSyncProgress({ synced: 0 });
     let cursor = null, synced = 0;
@@ -482,7 +531,53 @@ function Contacts({ token }) {
               : 'Nothing synced yet — hit Sync to pull your contacts in.'}
           </span>
         )}
+        <span className="r-spacer" />
+        <button type="button" className="r-textbtn" onClick={runProbe} disabled={probing}
+          title="Ask RealScout which fields it sends, and see which of them the sync keeps. Field names and counts only — no contact details.">
+          {probing ? 'Asking RealScout…' : 'What does RealScout send?'}
+        </button>
       </div>
+
+      {probe && (
+        <div className="r-probe">
+          <div className="r-probehead">
+            <b>What RealScout sends on a contact</b>
+            <button type="button" className="r-textbtn" onClick={() => setProbe(null)}>Close</button>
+          </div>
+          {!probe.ok ? (
+            <p className="r-err">
+              {typeof probe.error === 'string' ? probe.error
+                : probe.error?.message || 'RealScout would not answer.'}
+              {probe.status ? ` (HTTP ${probe.status})` : ''}
+            </p>
+          ) : (
+            <>
+              <p className="r-dim">
+                From {probe.contactsLookedAt} contact{probe.contactsLookedAt === 1 ? '' : 's'}.
+                Top level: {probe.topLevel.join(', ')}.
+                {' '}<b>{probe.dropped.length}</b> of {probe.fields.length} fields are not being stored.
+              </p>
+              <table className="r-probetable">
+                <thead><tr><th>Field</th><th>Type</th><th>Sample</th><th>Stored?</th></tr></thead>
+                <tbody>
+                  {probe.fields.map((f) => (
+                    <tr key={f.name} className={f.stored ? undefined : 'r-probedrop'}>
+                      <td><code>{f.name}</code></td>
+                      <td>{f.type}{f.keys ? ` {${f.keys.join(', ')}}` : ''}</td>
+                      <td>{f.value === undefined ? <span className="r-dim">—</span> : String(f.value)}</td>
+                      <td>{f.stored ? 'kept' : <b>dropped</b>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="r-dim">
+                A sample is shown only where the field is a plain count, so nothing here
+                identifies anyone.
+              </p>
+            </>
+          )}
+        </div>
+      )}
 
       <form className="r-filters" onSubmit={runSearch}>
         <input placeholder="Name or email…" value={name} onChange={(e) => setName(e.target.value)} />
@@ -524,6 +619,31 @@ function Contacts({ token }) {
         <button type="submit" className="r-searchbtn" disabled={loading}>{loading ? 'Searching…' : 'Search'}</button>
       </form>
 
+      {/* Nurture state, on its own row rather than in the bar above: it is the
+          one filter the page arrives with already set, so it has to be
+          obvious why the count is 1,895 and not 2,607. */}
+      <div className="r-nurture">
+        <span className="r-nurturelabel">Nurture</span>
+        {NURTURE_OPTIONS.map(([v, label, why]) => (
+          <button key={v} type="button" title={why} aria-pressed={nurture.has(v)}
+            className={'r-chip' + (nurture.has(v) ? ' on' : '')}
+            onClick={() => toggleNurture(v)}>
+            {label}
+            <span className="r-chipcount">{(counts[v] || 0).toLocaleString()}</span>
+          </button>
+        ))}
+        {nurture.size === 0 && <span className="r-dim">every status</span>}
+
+        <span className="r-nurturedivider" />
+        <span className="r-nurturelabel">Mailer</span>
+        <button type="button" aria-pressed={mailableOnly} onClick={toggleMailable}
+          className={'r-chip' + (mailableOnly ? ' on' : '')}
+          title="Only the ones with a street address, city and ZIP — the ones a letter can actually reach. RealScout itself cannot filter on this.">
+          Has a mailing address
+          <span className="r-chipcount">{mailableCount.toLocaleString()}</span>
+        </button>
+      </div>
+
       {error?.error === 'table_missing' ? (
         <div className="r-connectbox">
           <h2>One migration left to run</h2>
@@ -549,10 +669,10 @@ function Contacts({ token }) {
             {onRealGeeks === 'yes' ? 'Also on Real Geeks' : 'Not on Real Geeks'} ✕
           </button>
         )}
-        {rgCount > 0 && !onRealGeeks && (
+        {rgInView > 0 && !onRealGeeks && (
           <button type="button" className="r-chip" onClick={() => applyRealGeeks('yes')}
             title="Show only the ones that are also Real Geeks leads">
-            {rgCount.toLocaleString()} also on Real Geeks
+            {rgInView.toLocaleString()} also on Real Geeks
           </button>
         )}
         {selected.size > 0 ? (
@@ -965,6 +1085,17 @@ const css = `
   .r-filtopt.on { color: #296190; font-weight: 600; }
   .r-tick { width: 12px; color: #296190; }
   .r-chip.on { background: #296190; border-color: #296190; color: #fff; }
+  .r-nurture { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 14px; }
+  .r-nurturelabel { font-size: 13px; font-weight: 600; color: #5a6a72; }
+  .r-nurturedivider { width: 1px; align-self: stretch; background: #e3e9ec; margin: 0 4px; }
+  .r-probe { border: 1px solid #e3e9ec; border-radius: 10px; padding: 12px 14px; margin: 0 0 16px; background: #fbfcfd; }
+  .r-probehead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+  .r-probetable { border-collapse: collapse; width: 100%; font-size: 13px; margin: 8px 0; }
+  .r-probetable th, .r-probetable td { text-align: left; padding: 5px 10px; border-bottom: 1px solid #eef2f4; }
+  .r-probetable th { color: #5a6a72; font-size: 12.5px; }
+  .r-probetable code { background: #eef2f4; border-radius: 4px; padding: 1px 5px; }
+  .r-probedrop td { background: #fdf7ec; }
+  .r-chipcount { margin-left: 6px; opacity: .72; font-variant-numeric: tabular-nums; }
 
   .r-resultbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 4px 0 12px;
     font-size: 14px; color: #46535a; }
