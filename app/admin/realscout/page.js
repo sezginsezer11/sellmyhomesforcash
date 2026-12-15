@@ -592,21 +592,43 @@ function Contacts({ token }) {
     setProbing(false);
   };
 
+  // RealScout counts alert emails sent, opened and clicked over a look-back
+  // window of up to 90 days, and sends them only when the call asks with
+  // include=activity. One pass covers one window, so this makes three: the
+  // 30-, 60- and 90-day numbers end up side by side on every contact, which
+  // is what "opened it three times in the last 90 days" needs to be a filter
+  // rather than a question.
+  const SYNC_WINDOWS = [90, 60, 30];
   const runSync = async () => {
     setSyncing(true); setSyncProgress({ synced: 0 });
-    let cursor = null, synced = 0;
+    const sessionId = 'sync-' + Date.now().toString(36);
+    let synced = 0, guard = 0;
     try {
-      while (true) {
-        const res = await fetch('/api/realscout', {
-          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
-          body: JSON.stringify({ action: 'sync_contacts', cursor }),
-        });
-        const j = await res.json();
-        if (!j.ok) { setError(j); break; }
-        synced += j.synced;
-        setSyncProgress({ synced });
-        if (!j.hasMore || !j.nextCursor) break;
-        cursor = j.nextCursor;
+      outer: for (const window of SYNC_WINDOWS) {
+        let cursor = null;
+        for (;;) {
+          if (guard++ > 600) { setError({ error: 'Stopped after 600 requests — something is looping.' }); break outer; }
+          const res = await fetch('/api/realscout', {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
+            body: JSON.stringify({ action: 'sync_contacts', cursor, window, sessionId }),
+          });
+          const j = await res.json();
+          if (!j.ok) {
+            // The list budget is 60 calls a minute and three passes is more
+            // than that, so being paced is expected rather than a failure.
+            if (res.status === 429 || j.status === 429) {
+              const wait = Math.min(Number(j.retryAfter) || 30, 60);
+              setSyncProgress({ synced, window, waiting: wait });
+              await new Promise((r) => setTimeout(r, wait * 1000));
+              continue;
+            }
+            setError(j); break outer;
+          }
+          synced += j.synced;
+          setSyncProgress({ synced, window });
+          if (!j.hasMore || !j.nextCursor) break;
+          cursor = j.nextCursor;
+        }
       }
     } catch { setError({ error: 'network_error' }); }
     setSyncing(false);
@@ -745,7 +767,13 @@ function Contacts({ token }) {
         <button className="r-syncbtn" onClick={runSync} disabled={syncing}>
           {syncing ? 'Syncing…' : 'Sync from RealScout'}
         </button>
-        {syncing && syncProgress && <span className="r-dim">{syncProgress.synced} pulled…</span>}
+        {syncing && syncProgress && (
+          <span className="r-dim">
+            {syncProgress.waiting
+              ? `RealScout is pacing us — waiting ${syncProgress.waiting}s…`
+              : `${syncProgress.synced.toLocaleString()} pulled${syncProgress.window ? ` · ${syncProgress.window}-day counts` : ''}…`}
+          </span>
+        )}
         {!syncing && (
           <span className="r-dim">
             {total > 0
@@ -768,9 +796,10 @@ function Contacts({ token }) {
         <div className="r-importhead">
           <b>Activity from RealScout</b>
           <span className="r-dim">
-            Reads RealScout's activity feed: listing views, saves, ratings, showing requests
-            and <b>home value report views</b>, each with its date. The counts land in the
-            filters above, per time frame, so nothing has to be exported or tagged by hand.
+            Reads the activity feed: listing views, saves, ratings, showing requests and
+            <b>home value report views</b>, each with its date, going back a year. Alert
+            emails received, opened and clicked come down with <b>Sync contacts</b> instead,
+            for the last 30, 60 and 90 days. Both land in the filters above.
           </span>
         </div>
 
@@ -811,9 +840,11 @@ function Contacts({ token }) {
         <div className="r-importhead r-importsplit">
           <b>Or upload counts from an export</b>
           <span className="r-dim">
-            Email opens and clicks are the one thing the API does not send, so those still
-            come from RealScout's own export. Set <b>Activity Timeframe</b>, show the Email
-            Opens / Clicks columns, export, then upload the file under that same time frame.
+            Rarely needed now: <b>Sync contacts</b> brings down alert emails received, opened
+            and clicked for the last 30, 60 and 90 days. Use this only for a window RealScout's
+            API will not count — it caps the look-back at 90 days — by setting
+            <b>Activity Timeframe</b>, showing the Email Opens / Clicks columns, exporting,
+            and uploading under that same time frame.
           </span>
         </div>
 

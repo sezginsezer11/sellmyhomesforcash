@@ -3,7 +3,8 @@ import { supabaseAdmin } from '../../../lib/supabase';
 import { geocodeAddress } from '../../../lib/sheets';
 import { matchesForLeads } from '../../../lib/leadmatch';
 import { mergeCounts, isImportWindow } from '../../../lib/realscout/activity-import';
-import { activityRow, newestOf, ACTION_LABELS } from '../../../lib/realscout/activity';
+import { activityRow, newestOf, ACTION_LABELS,
+  contactCounts, mergeContactCounts, clampWindow } from '../../../lib/realscout/activity';
 
 // Server-side proxy to the RealScout Agent API — the token lives only in
 // this process's env (REALSCOUT_API_TOKEN), never sent to the browser.
@@ -98,6 +99,10 @@ function collectMetrics(c) {
     out[key] = v;
   };
   for (const [k, v] of Object.entries(c || {})) {
+    // `activity` is RealScout's own windowed counts, stored under the window
+    // they were measured over by contactCounts -- flattening it here as well
+    // would file the same numbers twice, once without a window.
+    if (k === 'activity') continue;
     if (v && typeof v === 'object' && !Array.isArray(v)) {
       // One level down, for a shape like { email: { opens: 3 } }.
       for (const [k2, v2] of Object.entries(v)) take(`${k}.${k2}`, v2);
@@ -404,10 +409,22 @@ export async function POST(request) {
 
     if (body.action !== 'sync_contacts') return NextResponse.json({ ok: false, error: 'Unknown action.' }, { status: 400 });
 
-    const params = new URLSearchParams({ limit: '100', sort: 'created_at', order: 'DESC' });
+    // include=activity is what makes RealScout send the counts at all: without
+    // it the reply carries none, which is the reason a probe of the response
+    // found nothing to capture. window_days is how far back they count, and
+    // RealScout caps it at 90, so a run covers one window and the page asks
+    // for the windows it wants one after another.
+    const window = clampWindow(body.window ?? 90);
+    const params = new URLSearchParams({
+      limit: '100', sort: 'created_at', order: 'DESC',
+      include: 'activity', window_days: String(window),
+    });
     if (body.cursor) params.set('cursor', body.cursor);
 
-    const r = await realscoutFetch('/contacts', params);
+    const r = await realscoutFetch('/contacts', params, {
+      sessionId: String(body.sessionId || '').slice(0, 255) || undefined,
+      purpose: `Sync contacts and their last ${window} days of counts into the agent's own admin`,
+    });
     if (!r.ok) return NextResponse.json({ ok: false, error: r.error, status: r.status, retryAfter: r.retryAfter });
 
     // Carry already-geocoded coordinates forward, but only while the address
@@ -417,7 +434,7 @@ export async function POST(request) {
     const incoming = r.body.data || [];
     const { data: existing } = await supabaseAdmin
       .from('realscout_contacts')
-      .select('id, street, zipcode, lat, lng')
+      .select('id, street, zipcode, lat, lng, metrics')
       .in('id', incoming.map((c) => c.id).filter(Boolean));
     const priorById = new Map((existing || []).map((e) => [e.id, e]));
 
@@ -442,11 +459,16 @@ export async function POST(request) {
       archived_at: c.archived_at,
       realscout_url: c.realscout_url,
       ...(() => {
-        const metrics = collectMetrics(c);
-        // Only stamped when something was actually read, so an empty object
-        // means "RealScout sends no counts" rather than "never looked".
-        return Object.keys(metrics).length
-          ? { metrics, metrics_synced_at: new Date().toISOString(), metrics_window: null }
+        // Three things land in metrics and none may clear another: the score
+        // changes that ride on every contact, the counts for this window, and
+        // the per-window totals rolled up from the /activity feed. So this
+        // merges into what is already stored instead of replacing it.
+        const prior = priorById.get(c.id);
+        const counts = contactCounts(c, window);
+        const merged = mergeContactCounts(
+          { ...(prior?.metrics || {}), ...collectMetrics(c) }, counts, window);
+        return Object.keys(merged).length
+          ? { metrics: merged, metrics_synced_at: new Date().toISOString(), metrics_window: `${window}d` }
           : { metrics: {} };
       })(),
       ...(() => {
