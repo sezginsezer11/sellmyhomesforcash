@@ -30,8 +30,10 @@ alter table public.realscout_contacts
 create index if not exists realscout_contacts_metrics_idx
   on public.realscout_contacts using gin (metrics);
 
--- v_realscout_contacts selects c.*, so the new columns arrive in the view on
--- their own and no grant changes.
+-- NOTE: v_realscout_contacts selects c.*, which does NOT follow the table --
+-- Postgres expands the * when the view is created and stores the column list
+-- it found then. The view has to be written again before it can see these
+-- columns: fix_realscout_view.sql does that.
 
 -- Check: all three columns present, and nothing populated yet.
 select

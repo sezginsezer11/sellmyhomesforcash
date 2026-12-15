@@ -7,8 +7,8 @@ import { mailingCsv, isMailable } from '../../lib/mailing-csv';
 // The same three states the RealScout page offers, from one copy.
 import { NURTURE_OPTIONS, NURTURE_DEFAULT, nurtureOf, nurtureCounts,
   realscoutMailingRow, hasMailingAddress,
-  ACTIVE_WINDOWS, activeWithin, metricKeys, metricLabel, passesMetrics,
-  anyMetricMinimum } from '../../lib/realscout-contacts';
+  ACTIVE_WINDOWS, activeWithin, metricLabel, passesMetrics, anyMetricMinimum,
+  metricWindows, metricsInWindow, windowLabel } from '../../lib/realscout-contacts';
 
 // ===== RealScout contacts, as a list that can be matched to parcels =====
 //
@@ -107,11 +107,18 @@ export function RealScoutLeads({ token }) {
     if (anyMetricMinimum(mins)) out = out.filter((c) => passesMetrics(c, mins));
     return out;
   }, [byNurture, mailableOnly, activeWindow, mins]);
-  const metrics = useMemo(() => metricKeys(contacts), [contacts]);
+  // Which time frames there are counts for, and which counts within the one
+  // being looked at. Both read off the data, so a window that arrives in an
+  // import shows up on its own.
+  const windows = useMemo(() => metricWindows(contacts), [contacts]);
+  const [countWindow, setCountWindow] = useState('');
+  const window_ = countWindow && windows.includes(countWindow) ? countWindow : (windows[0] || '');
+  const metrics = useMemo(() => metricsInWindow(contacts, window_), [contacts, window_]);
   const mailableCount = useMemo(() => byNurture.filter(hasMailingAddress).length, [byNurture]);
   const toggleMailable = () => { setMailableOnly((v) => !v); setPicked(new Set()); };
   const pickWindow = (v) => { setActiveWindow(v); setPicked(new Set()); };
   const setMin = (key, v) => { setMins((m) => ({ ...m, [key]: v })); setPicked(new Set()); };
+  const pickCountWindow = (v) => { setCountWindow(v); setMins({}); setPicked(new Set()); };
   const clearActivity = () => { setActiveWindow(''); setMins({}); setPicked(new Set()); };
   const toggleNurture = (v) => {
     setNurture((prev) => {
@@ -251,6 +258,18 @@ export function RealScoutLeads({ token }) {
             {ACTIVE_WINDOWS.map(([v, label]) => <option key={v || 'any'} value={v}>{label}</option>)}
           </select>
         </label>
+
+        {windows.length > 0 && (
+          <>
+            <span className="rs-nurturedivider" />
+            <label className="rs-minilabel" title="Which export these counts came from. RealScout scopes them with its own Activity Timeframe, so each upload covers one window.">
+              Counts from
+              <select value={window_} onChange={(e) => pickCountWindow(e.target.value)}>
+                {windows.map((w) => <option key={w} value={w}>{windowLabel(w)}</option>)}
+              </select>
+            </label>
+          </>
+        )}
 
         {metrics.map((key) => (
           <label key={key} className="rs-minilabel" title={`At least this many ${metricLabel(key).toLowerCase()}`}>

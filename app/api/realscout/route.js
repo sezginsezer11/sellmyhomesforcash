@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../lib/supabase';
 import { geocodeAddress } from '../../../lib/sheets';
 import { matchesForLeads } from '../../../lib/leadmatch';
+import { mergeCounts, isImportWindow } from '../../../lib/realscout/activity-import';
 
 // Server-side proxy to the RealScout Agent API — the token lives only in
 // this process's env (REALSCOUT_API_TOKEN), never sent to the browser.
@@ -138,6 +139,81 @@ export async function POST(request) {
     if (!admin) return NextResponse.json({ ok: false, error: 'Unauthorized.' }, { status: 401 });
 
     const body = await request.json();
+
+    // Counts exported from RealScout's own contacts screen, which is the only
+    // place they exist: its API sends none of them. One upload carries one
+    // Activity Timeframe, so the window comes with the file and the counts are
+    // stored under it -- uploading a 30-day export never disturbs the 90-day
+    // numbers from an earlier one, and both can be filtered on side by side.
+    if (body.action === 'import_activity') {
+      const window = String(body.window || '');
+      if (!isImportWindow(window)) {
+        return NextResponse.json({ ok: false, error: 'Pick which time frame this export covers.' }, { status: 400 });
+      }
+      const incoming = Array.isArray(body.rows) ? body.rows : [];
+      if (!incoming.length) return NextResponse.json({ ok: false, error: 'The file had no rows to import.' }, { status: 400 });
+
+      // Matched on RealScout's own id where the export carries one, and on
+      // email otherwise. Email is lowercased on both sides; a contact whose
+      // email was changed in RealScout since the last sync simply will not
+      // match, and is reported rather than guessed at.
+      const existing = [];
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabaseAdmin
+          .from('realscout_contacts').select('id, email, metrics').order('id').range(from, from + 999);
+        if (error) {
+          if (error.code === '42P01' || error.code === 'PGRST205') return NextResponse.json({ ok: false, error: 'table_missing' });
+          if (error.code === '42703' || error.code === 'PGRST204') return NextResponse.json({ ok: false, error: 'metrics_missing' });
+          console.error(error);
+          return NextResponse.json({ ok: false, error: 'Query failed.' }, { status: 500 });
+        }
+        existing.push(...(data || []));
+        if (!data || data.length < 1000) break;
+      }
+      const byId = new Map(existing.map((c) => [c.id, c]));
+      const byEmail = new Map();
+      for (const c of existing) {
+        const e = (c.email || '').trim().toLowerCase();
+        // First one wins: two contacts on one address is rare, and quietly
+        // writing the counts to whichever came last would be worse than
+        // writing them to neither.
+        if (e && !byEmail.has(e)) byEmail.set(e, c);
+      }
+
+      const stamp = new Date().toISOString();
+      const updates = [];
+      let unmatched = 0;
+      for (const row of incoming) {
+        const target = (row.id && byId.get(row.id)) || (row.email && byEmail.get(String(row.email).toLowerCase()));
+        if (!target) { unmatched += 1; continue; }
+        updates.push({
+          id: target.id,
+          metrics: mergeCounts(target.metrics, row.counts, window),
+          metrics_synced_at: stamp,
+          metrics_window: window,
+        });
+      }
+
+      // Chunked: a single upsert of a few thousand rows each carrying a jsonb
+      // blob is the kind of request that times out on the slowest day.
+      for (let i = 0; i < updates.length; i += 500) {
+        const { error } = await supabaseAdmin
+          .from('realscout_contacts').upsert(updates.slice(i, i + 500), { onConflict: 'id' });
+        if (error) {
+          if (error.code === '42703' || error.code === 'PGRST204') return NextResponse.json({ ok: false, error: 'metrics_missing' });
+          console.error('realscout activity import error:', error);
+          return NextResponse.json({ ok: false, error: 'Could not save the counts.' }, { status: 500 });
+        }
+      }
+
+      return NextResponse.json({
+        ok: true,
+        window,
+        matched: updates.length,
+        unmatched,
+        counts: [...new Set(incoming.flatMap((r) => Object.keys(r.counts || {})))].sort(),
+      });
+    }
 
     // Geocodes a bounded batch of synced contacts that have an address but no
     // coordinates yet, so the map view has something to plot. Same shape as

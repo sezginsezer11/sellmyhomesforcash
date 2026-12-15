@@ -5,8 +5,9 @@ import { supabaseBrowser } from '../../../lib/supabase-browser';
 import { mailingCsv, isMailable } from '../../../lib/mailing-csv';
 import { NURTURE_OPTIONS, NURTURE_DEFAULT, nurtureOf, nurtureCounts,
   realscoutMailingRow, hasMailingAddress,
-  ACTIVE_WINDOWS, activeWithin, metricKeys, metricLabel, passesMetrics,
-  anyMetricMinimum } from '../../../lib/realscout-contacts';
+  ACTIVE_WINDOWS, activeWithin, metricLabel, passesMetrics, anyMetricMinimum,
+  metricWindows, metricsInWindow, windowLabel } from '../../../lib/realscout-contacts';
+import { parseActivityCsv, IMPORT_WINDOWS } from '../../../lib/realscout/activity-import';
 
 const MAPS_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY;
 // Carmel Valley — where the map sits before anything is plotted.
@@ -227,6 +228,12 @@ function Contacts({ token }) {
   const [tagMode, setTagMode] = useState('any');
   const [tagOptions, setTagOptions] = useState([]);
 
+  // The activity export: parsed in the browser, so what goes over the wire is
+  // a few numbers per contact rather than the whole file.
+  const [imp, setImp] = useState(null);          // what the chosen file holds
+  const [impWindow, setImpWindow] = useState('30d');
+  const [importing, setImporting] = useState(false);
+  const [impResult, setImpResult] = useState(null);
   const [probe, setProbe] = useState(null);       // what RealScout's own answer looks like
   const [probing, setProbing] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -264,7 +271,13 @@ function Contacts({ token }) {
 
   // Built from the data, never from a list of field names here: whatever
   // RealScout sends is what can be filtered on.
-  const metrics = useMemo(() => metricKeys(contacts), [contacts]);
+  // Which time frames there are counts for, and which counts within the one
+  // being looked at. Both read off the data, so a window that arrives in an
+  // import shows up on its own.
+  const windows = useMemo(() => metricWindows(contacts), [contacts]);
+  const [countWindow, setCountWindow] = useState('');
+  const window_ = countWindow && windows.includes(countWindow) ? countWindow : (windows[0] || '');
+  const metrics = useMemo(() => metricsInWindow(contacts, window_), [contacts, window_]);
   // Counted on the nurture-filtered list, so the pill says how many of the
   // ones in view could actually be posted something.
   const mailableCount = useMemo(() => byNurture.filter(hasMailingAddress).length, [byNurture]);
@@ -293,6 +306,7 @@ function Contacts({ token }) {
     setMins((m) => ({ ...m, [key]: v }));
     setPage(0); setSelected(new Set());
   };
+  const pickCountWindow = (v) => { setCountWindow(v); setMins({}); setPage(0); setSelected(new Set()); };
   const clearActivity = () => { setActiveWindow(''); setMins({}); setPage(0); setSelected(new Set()); };
   const toggleNurture = (v) => {
     setNurture((prev) => {
@@ -466,6 +480,35 @@ function Contacts({ token }) {
     setProbing(false);
   };
 
+  const readActivityFile = async (file) => {
+    setImpResult(null);
+    if (!file) { setImp(null); return; }
+    const text = await file.text();
+    setImp({ name: file.name, ...parseActivityCsv(text) });
+  };
+
+  const runActivityImport = async () => {
+    if (!imp || !imp.rows.length) return;
+    setImporting(true); setImpResult(null);
+    try {
+      const res = await fetch('/api/realscout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
+        body: JSON.stringify({
+          action: 'import_activity',
+          window: impWindow,
+          rows: imp.rows.map((r) => ({ id: r.id, email: r.email, counts: r.counts })),
+        }),
+      });
+      const j = await res.json();
+      setImpResult(j);
+      if (j.ok) { setImp(null); load(); }
+    } catch {
+      setImpResult({ ok: false, error: 'The upload failed.' });
+    }
+    setImporting(false);
+  };
+
   const runSync = async () => {
     setSyncing(true); setSyncProgress({ synced: 0 });
     let cursor = null, synced = 0;
@@ -555,6 +598,66 @@ function Contacts({ token }) {
           title="Ask RealScout which fields it sends, and see which of them the sync keeps. Field names and counts only — no contact details.">
           {probing ? 'Asking RealScout…' : 'What does RealScout send?'}
         </button>
+      </div>
+
+      <div className="r-import">
+        <div className="r-importhead">
+          <b>Activity counts from RealScout</b>
+          <span className="r-dim">
+            RealScout's API sends no opens or clicks, so they come from its own export.
+            In RealScout: set <b>Activity Timeframe</b>, show the Email Opens / Clicks /
+            Homes Viewed columns, export, then upload the file here under that same time frame.
+          </span>
+        </div>
+
+        <div className="r-importrow">
+          <input type="file" accept=".csv,.tsv,.txt,text/csv" className="r-file"
+            onChange={(e) => readActivityFile(e.target.files && e.target.files[0])} />
+          <label className="r-minilabel">
+            This export covers
+            <select value={impWindow} onChange={(e) => setImpWindow(e.target.value)}>
+              {IMPORT_WINDOWS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+            </select>
+          </label>
+          <button type="button" className="r-syncbtn" disabled={!imp || !imp.rows.length || importing}
+            onClick={runActivityImport}>
+            {importing ? 'Importing…' : 'Import counts'}
+          </button>
+        </div>
+
+        {imp && (
+          <div className="r-importnote">
+            <b>{imp.name}</b> — {imp.rows.length.toLocaleString()} contact
+            {imp.rows.length === 1 ? '' : 's'} of {imp.totalDataRows.toLocaleString()} row
+            {imp.totalDataRows === 1 ? '' : 's'}.
+            {imp.countColumns.length
+              ? <> Counts found: {imp.countColumns.map((c) => c.header).join(', ')}. These will be
+                  stored as <b>{windowLabel(impWindow).toLowerCase()}</b> figures.</>
+              : <> No count columns were found.</>}
+            {imp.problems.map((t, i) => <div key={i} className="r-warn">{t}</div>)}
+          </div>
+        )}
+
+        {impResult && (
+          impResult.ok ? (
+            <div className="r-importnote r-good">
+              Imported {impResult.matched.toLocaleString()} contact
+              {impResult.matched === 1 ? '' : 's'} for {windowLabel(impResult.window).toLowerCase()}
+              {impResult.unmatched ? <> · {impResult.unmatched.toLocaleString()} row(s) matched no
+                contact here — sync first if they are new in RealScout.</> : null}
+              {impResult.counts?.length ? <> · {impResult.counts.length} count
+                {impResult.counts.length === 1 ? '' : 's'} per contact.</> : null}
+            </div>
+          ) : (
+            <div className="r-importnote r-warn">
+              {impResult.error === 'metrics_missing'
+                ? <>The database has no place to put these yet — run <code>add_realscout_metrics.sql</code> and <code>fix_realscout_view.sql</code> first.</>
+                : impResult.error === 'table_missing'
+                  ? 'The contacts table is missing — run add_realscout_contacts.sql first.'
+                  : String(impResult.error || 'The import failed.')}
+            </div>
+          )
+        )}
       </div>
 
       {probe && (
@@ -671,6 +774,18 @@ function Contacts({ token }) {
             {ACTIVE_WINDOWS.map(([v, label]) => <option key={v || 'any'} value={v}>{label}</option>)}
           </select>
         </label>
+
+        {windows.length > 0 && (
+          <>
+            <span className="r-nurturedivider" />
+            <label className="r-minilabel" title="Which export these counts came from. RealScout scopes them with its own Activity Timeframe, so each upload covers one window.">
+              Counts from
+              <select value={window_} onChange={(e) => pickCountWindow(e.target.value)}>
+                {windows.map((w) => <option key={w} value={w}>{windowLabel(w)}</option>)}
+              </select>
+            </label>
+          </>
+        )}
 
         {metrics.map((key) => (
           <label key={key} className="r-minilabel" title={`At least this many ${metricLabel(key).toLowerCase()}`}>
@@ -1141,6 +1256,15 @@ const css = `
   .r-minilabel select { font-size: 13px; padding: 4px 6px; border: 1px solid #d7dfe3; border-radius: 6px; background: #fff; }
   .r-min { width: 62px; font-size: 13px; padding: 4px 6px; border: 1px solid #d7dfe3; border-radius: 6px; }
   .r-activity code { background: #eef2f4; border-radius: 4px; padding: 1px 5px; font-size: 12px; }
+  .r-import { border: 1px solid #e3e9ec; border-radius: 10px; padding: 12px 14px; margin: 0 0 16px; background: #fbfcfd; }
+  .r-importhead { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+  .r-importhead .r-dim { font-size: 12.5px; line-height: 1.5; }
+  .r-importrow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .r-file { font-size: 13px; }
+  .r-importnote { font-size: 13px; color: #44535b; margin-top: 10px; line-height: 1.5; }
+  .r-importnote code { background: #eef2f4; border-radius: 4px; padding: 1px 5px; font-size: 12px; }
+  .r-good { color: #1f6b43; }
+  .r-warn { color: #8a5a12; margin-top: 4px; }
   .r-probe { border: 1px solid #e3e9ec; border-radius: 10px; padding: 12px 14px; margin: 0 0 16px; background: #fbfcfd; }
   .r-probehead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
   .r-probetable { border-collapse: collapse; width: 100%; font-size: 13px; margin: 8px 0; }
