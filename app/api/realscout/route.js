@@ -407,7 +407,17 @@ export async function GET(request) {
         let q = supabaseAdmin.from('v_realscout_contacts').select('*');
         if (name) q = q.or(`first_name.ilike.%${escLike(name)}%,last_name.ilike.%${escLike(name)}%,email.ilike.%${escLike(name)}%`);
         if (address) q = q.or(`street.ilike.%${escLike(address)}%,city.ilike.%${escLike(address)}%`);
-        if (zips.length) q = q.in('zipcode', zips);
+        // 92130 and 92130-4411 are the same ZIP. 33 contacts carry the +4,
+        // 28 of them in 92130, so an exact match quietly loses them from
+        // every 92130 list -- matched on the first five digits instead.
+        // A ZIP written with a minus in front excludes it, which is how
+        // "everywhere except 92130" gets asked for.
+        if (zips.length) {
+          const inc = zips.filter((z) => !z.startsWith('-')).map((z) => z.replace(/\D/g, '').slice(0, 5)).filter(Boolean);
+          const exc = zips.filter((z) => z.startsWith('-')).map((z) => z.replace(/\D/g, '').slice(0, 5)).filter(Boolean);
+          if (inc.length) q = q.or(inc.map((z) => `zipcode.like.${z}*`).join(','));
+          for (const z of exc) q = q.not('zipcode', 'like', `${z}%`);
+        }
         if (contactType) q = q.eq('contact_type', contactType);
         if (minScore) q = q.gte('scout_score', Number(minScore));
         // "Has all of these" is a plain jsonb containment check. "Has any of

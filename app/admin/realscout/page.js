@@ -376,6 +376,23 @@ function Contacts({ token }) {
     setExportNote(`${rows.length} mailable address${rows.length === 1 ? '' : 'es'} of ${exportSet().length} selected.`);
   };
 
+  // The same list, cut in two by ZIP, because a 92130 card and a card for
+  // everywhere else do not say the same thing. Two files, one click, from
+  // whatever is on screen -- the filters above decide who is in them.
+  const exportMailingSplit = (zip = '92130') => {
+    const all = exportSet().filter((c) => hasMailingAddress(c));
+    const digits = (v) => String(v || '').replace(/\D/g, '').slice(0, 5);
+    const here = all.filter((c) => digits(c.zipcode) === zip);
+    const rest = all.filter((c) => digits(c.zipcode) !== zip);
+    if (here.length) {
+      download(mailingCsv(here.map(realscoutMailingRow)), 'text/csv;charset=utf-8', `realscout-mailing-${zip}-${stamp()}.csv`);
+    }
+    if (rest.length) {
+      download(mailingCsv(rest.map(realscoutMailingRow)), 'text/csv;charset=utf-8', `realscout-mailing-not-${zip}-${stamp()}.csv`);
+    }
+    setExportNote(`${here.length} in ${zip}, ${rest.length} elsewhere — ${here.length && rest.length ? 'two files' : 'one file'}, of ${exportSet().length} selected.`);
+  };
+
   // Everything on screen, for a spreadsheet rather than a mail house.
   const exportFull = () => {
     const cols = ['first_name', 'last_name', 'email', 'primary_mobile_phone', 'street', 'city', 'state',
@@ -802,7 +819,8 @@ function Contacts({ token }) {
       <form className="r-filters" onSubmit={runSearch}>
         <input placeholder="Name or email…" value={name} onChange={(e) => setName(e.target.value)} />
         <input placeholder="Street or city…" value={address} onChange={(e) => setAddress(e.target.value)} />
-        <input placeholder="Zip(s)…" title="One or more ZIPs, separated by commas or spaces" value={zip} onChange={(e) => setZip(e.target.value)} />
+        <input placeholder="Zip(s)…" value={zip} onChange={(e) => setZip(e.target.value)}
+          title="One or more ZIPs, separated by commas or spaces. Put a minus in front to leave one out: -92130 means everywhere else. ZIP+4 is matched on the first five digits." />
         <select value={minScore} onChange={(e) => setMinScore(e.target.value)}>
           <option value="">Any score</option>
           <option value="1">Score 1+ (any activity)</option>
@@ -964,6 +982,10 @@ function Contacts({ token }) {
             <button type="button" className="r-exportbtn" onClick={exportMailing}
               title="Name, Address1, Address2, city, state, zip — the shape a mail house merges against">
               Export mailing list
+            </button>
+            <button type="button" className="r-exportbtn" onClick={() => exportMailingSplit('92130')}
+              title="Two files from this same list: one for 92130, one for everywhere else, so each can carry its own card">
+              Split 92130 / elsewhere
             </button>
             <button type="button" className="r-exportbtn" onClick={exportFull}
               title="Every column on screen, for a spreadsheet">
