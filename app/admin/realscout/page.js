@@ -4,7 +4,9 @@ import { useState, useEffect, useRef, useMemo } from 'react';
 import { supabaseBrowser } from '../../../lib/supabase-browser';
 import { mailingCsv, isMailable } from '../../../lib/mailing-csv';
 import { NURTURE_OPTIONS, NURTURE_DEFAULT, nurtureOf, nurtureCounts,
-  realscoutMailingRow, hasMailingAddress } from '../../../lib/realscout-contacts';
+  realscoutMailingRow, hasMailingAddress,
+  ACTIVE_WINDOWS, activeWithin, metricKeys, metricLabel, passesMetrics,
+  anyMetricMinimum } from '../../../lib/realscout-contacts';
 
 const MAPS_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY;
 // Carmel Valley — where the map sits before anything is plotted.
@@ -209,6 +211,10 @@ function Contacts({ token }) {
   // hard, and it is wanted when a mail drop is being built, not when a lead is
   // being looked up.
   const [mailableOnly, setMailableOnly] = useState(false);
+  // Activity, which is how Sez actually picks a mailer list -- not Scout Score,
+  // whose median across these contacts is zero.
+  const [activeWindow, setActiveWindow] = useState('');
+  const [mins, setMins] = useState({});   // { 'email_opens': '3', ... }
   // Sorting and paging happen in the browser: the API sends every match, so
   // reordering or turning a page costs nothing and never refetches.
   const [sort, setSort] = useState('last_active_at');
@@ -247,11 +253,18 @@ function Contacts({ token }) {
     [contacts, nurture],
   );
   const visible = useMemo(() => {
-    const byRg = onRealGeeks
+    let out = onRealGeeks
       ? byNurture.filter((c) => c.on_realgeeks === (onRealGeeks === 'yes'))
       : byNurture;
-    return mailableOnly ? byRg.filter(hasMailingAddress) : byRg;
-  }, [byNurture, onRealGeeks, mailableOnly]);
+    if (mailableOnly) out = out.filter(hasMailingAddress);
+    if (activeWindow) out = out.filter((c) => activeWithin(c, activeWindow));
+    if (anyMetricMinimum(mins)) out = out.filter((c) => passesMetrics(c, mins));
+    return out;
+  }, [byNurture, onRealGeeks, mailableOnly, activeWindow, mins]);
+
+  // Built from the data, never from a list of field names here: whatever
+  // RealScout sends is what can be filtered on.
+  const metrics = useMemo(() => metricKeys(contacts), [contacts]);
   // Counted on the nurture-filtered list, so the pill says how many of the
   // ones in view could actually be posted something.
   const mailableCount = useMemo(() => byNurture.filter(hasMailingAddress).length, [byNurture]);
@@ -275,6 +288,12 @@ function Contacts({ token }) {
   // had ticked no longer describe anything.
   const applyRealGeeks = (v) => { setOnRealGeeks(v); setPage(0); setSelected(new Set()); };
   const toggleMailable = () => { setMailableOnly((v) => !v); setPage(0); setSelected(new Set()); };
+  const pickWindow = (v) => { setActiveWindow(v); setPage(0); setSelected(new Set()); };
+  const setMin = (key, v) => {
+    setMins((m) => ({ ...m, [key]: v }));
+    setPage(0); setSelected(new Set());
+  };
+  const clearActivity = () => { setActiveWindow(''); setMins({}); setPage(0); setSelected(new Set()); };
   const toggleNurture = (v) => {
     setNurture((prev) => {
       const next = new Set(prev);
@@ -642,6 +661,35 @@ function Contacts({ token }) {
           Has a mailing address
           <span className="r-chipcount">{mailableCount.toLocaleString()}</span>
         </button>
+      </div>
+
+      <div className="r-activity">
+        <span className="r-nurturelabel">Activity</span>
+        <label className="r-minilabel">
+          Last active
+          <select value={activeWindow} onChange={(e) => pickWindow(e.target.value)}>
+            {ACTIVE_WINDOWS.map(([v, label]) => <option key={v || 'any'} value={v}>{label}</option>)}
+          </select>
+        </label>
+
+        {metrics.map((key) => (
+          <label key={key} className="r-minilabel" title={`At least this many ${metricLabel(key).toLowerCase()}`}>
+            {metricLabel(key)} ≥
+            <input type="number" min="0" step="1" placeholder="any" className="r-min"
+              value={mins[key] ?? ''} onChange={(e) => setMin(key, e.target.value)} />
+          </label>
+        ))}
+
+        {!metrics.length && (
+          <span className="r-dim">
+            No counts synced yet — run <code>add_realscout_metrics.sql</code>, then Sync, and
+            RealScout's opens, clicks and views appear here as filters.
+          </span>
+        )}
+
+        {(activeWindow || anyMetricMinimum(mins)) && (
+          <button type="button" className="r-textbtn" onClick={clearActivity}>Clear activity</button>
+        )}
       </div>
 
       {error?.error === 'table_missing' ? (
@@ -1088,6 +1136,11 @@ const css = `
   .r-nurture { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 14px; }
   .r-nurturelabel { font-size: 13px; font-weight: 600; color: #5a6a72; }
   .r-nurturedivider { width: 1px; align-self: stretch; background: #e3e9ec; margin: 0 4px; }
+  .r-activity { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 16px; }
+  .r-minilabel { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #5a6a72; }
+  .r-minilabel select { font-size: 13px; padding: 4px 6px; border: 1px solid #d7dfe3; border-radius: 6px; background: #fff; }
+  .r-min { width: 62px; font-size: 13px; padding: 4px 6px; border: 1px solid #d7dfe3; border-radius: 6px; }
+  .r-activity code { background: #eef2f4; border-radius: 4px; padding: 1px 5px; font-size: 12px; }
   .r-probe { border: 1px solid #e3e9ec; border-radius: 10px; padding: 12px 14px; margin: 0 0 16px; background: #fbfcfd; }
   .r-probehead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
   .r-probetable { border-collapse: collapse; width: 100%; font-size: 13px; margin: 8px 0; }

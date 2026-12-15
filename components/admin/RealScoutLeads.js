@@ -6,7 +6,9 @@ import { Fragment, useState, useEffect, useCallback, useMemo } from 'react';
 import { mailingCsv, isMailable } from '../../lib/mailing-csv';
 // The same three states the RealScout page offers, from one copy.
 import { NURTURE_OPTIONS, NURTURE_DEFAULT, nurtureOf, nurtureCounts,
-  realscoutMailingRow, hasMailingAddress } from '../../lib/realscout-contacts';
+  realscoutMailingRow, hasMailingAddress,
+  ACTIVE_WINDOWS, activeWithin, metricKeys, metricLabel, passesMetrics,
+  anyMetricMinimum } from '../../lib/realscout-contacts';
 
 // ===== RealScout contacts, as a list that can be matched to parcels =====
 //
@@ -52,6 +54,8 @@ export function RealScoutLeads({ token }) {
   const [nurture, setNurture] = useState(() => new Set(NURTURE_DEFAULT));
   // The filter RealScout cannot offer, as on the RealScout page.
   const [mailableOnly, setMailableOnly] = useState(false);
+  const [activeWindow, setActiveWindow] = useState('');
+  const [mins, setMins] = useState({});
   const [picked, setPicked] = useState(() => new Set());   // ids ticked for export
   const [exportNote, setExportNote] = useState('');
 
@@ -97,12 +101,18 @@ export function RealScoutLeads({ token }) {
     () => (nurture.size ? contacts.filter((c) => nurture.has(nurtureOf(c))) : contacts),
     [contacts, nurture],
   );
-  const visible = useMemo(
-    () => (mailableOnly ? byNurture.filter(hasMailingAddress) : byNurture),
-    [byNurture, mailableOnly],
-  );
+  const visible = useMemo(() => {
+    let out = mailableOnly ? byNurture.filter(hasMailingAddress) : byNurture;
+    if (activeWindow) out = out.filter((c) => activeWithin(c, activeWindow));
+    if (anyMetricMinimum(mins)) out = out.filter((c) => passesMetrics(c, mins));
+    return out;
+  }, [byNurture, mailableOnly, activeWindow, mins]);
+  const metrics = useMemo(() => metricKeys(contacts), [contacts]);
   const mailableCount = useMemo(() => byNurture.filter(hasMailingAddress).length, [byNurture]);
   const toggleMailable = () => { setMailableOnly((v) => !v); setPicked(new Set()); };
+  const pickWindow = (v) => { setActiveWindow(v); setPicked(new Set()); };
+  const setMin = (key, v) => { setMins((m) => ({ ...m, [key]: v })); setPicked(new Set()); };
+  const clearActivity = () => { setActiveWindow(''); setMins({}); setPicked(new Set()); };
   const toggleNurture = (v) => {
     setNurture((prev) => {
       const next = new Set(prev);
@@ -231,6 +241,28 @@ export function RealScoutLeads({ token }) {
           Has a mailing address
           <span className="rs-chipcount">{fmtNum(mailableCount)}</span>
         </button>
+      </div>
+
+      <div className="rs-activity">
+        <span className="rs-nurturelabel">Activity</span>
+        <label className="rs-minilabel">
+          Last active
+          <select value={activeWindow} onChange={(e) => pickWindow(e.target.value)}>
+            {ACTIVE_WINDOWS.map(([v, label]) => <option key={v || 'any'} value={v}>{label}</option>)}
+          </select>
+        </label>
+
+        {metrics.map((key) => (
+          <label key={key} className="rs-minilabel" title={`At least this many ${metricLabel(key).toLowerCase()}`}>
+            {metricLabel(key)} ≥
+            <input type="number" min="0" step="1" placeholder="any" className="rs-min"
+              value={mins[key] ?? ''} onChange={(e) => setMin(key, e.target.value)} />
+          </label>
+        ))}
+
+        {(activeWindow || anyMetricMinimum(mins)) && (
+          <button type="button" className="rs-textbtn" onClick={clearActivity}>Clear activity</button>
+        )}
       </div>
 
       <div className="rs-stats">
@@ -417,6 +449,10 @@ const css = `
   .rs-nurture { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 12px; }
   .rs-nurturelabel { font-size: 13px; font-weight: 600; color: #5a6a72; }
   .rs-nurturedivider { width: 1px; align-self: stretch; background: #e3e9ec; margin: 0 4px; }
+  .rs-activity { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 14px; }
+  .rs-minilabel { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #5a6a72; }
+  .rs-minilabel select { font-size: 13px; padding: 4px 6px; border: 1px solid #d7dfe3; border-radius: 6px; background: #fff; }
+  .rs-min { width: 62px; font-size: 13px; padding: 4px 6px; border: 1px solid #d7dfe3; border-radius: 6px; }
   .rs-chip { padding: 3px 10px; border: 1px solid #cfe0ec; border-radius: 999px; background: #eef5fa; color: #296190; font-size: 13px; cursor: pointer; }
   .rs-chip:hover { border-color: #296190; }
   .rs-chip.on { background: #296190; border-color: #296190; color: #fff; }

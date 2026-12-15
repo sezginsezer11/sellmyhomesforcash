@@ -76,6 +76,36 @@ const SYNCED_FIELDS = [
 // and only when the field name reads like a metric.
 const METRIC_NAME = /open|click|receive|reject|view|interest|error|count|score|alert|saved|sent|total|num|nurture|star/i;
 
+// Every number RealScout sends that is not already a column of its own.
+//
+// The counts the admin filters on -- email opens, homes viewed and the rest --
+// are RealScout's fields, named by RealScout, and it can rename or add one
+// whenever it likes. So nothing here names them: anything numeric is kept, and
+// the screen builds its filters from whatever keys arrive. A count that turns
+// up next month needs no migration and no deploy.
+//
+// Numbers only. Names, emails and addresses have columns already, and a blob
+// that quietly accumulated personal fields is not something anyone would think
+// to look in later.
+function collectMetrics(c) {
+  const out = {};
+  const skip = new Set(SYNCED_FIELDS);
+  const take = (key, v) => {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return;
+    if (skip.has(key) || /(^|_)id$/i.test(key)) return;
+    out[key] = v;
+  };
+  for (const [k, v] of Object.entries(c || {})) {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      // One level down, for a shape like { email: { opens: 3 } }.
+      for (const [k2, v2] of Object.entries(v)) take(`${k}.${k2}`, v2);
+    } else {
+      take(k, v);
+    }
+  }
+  return out;
+}
+
 async function realscoutFetch(path, searchParams) {
   const token = process.env.REALSCOUT_API_TOKEN;
   if (!token) return { ok: false, status: 0, error: 'not_configured' };
@@ -191,6 +221,14 @@ export async function POST(request) {
       archived_at: c.archived_at,
       realscout_url: c.realscout_url,
       ...(() => {
+        const metrics = collectMetrics(c);
+        // Only stamped when something was actually read, so an empty object
+        // means "RealScout sends no counts" rather than "never looked".
+        return Object.keys(metrics).length
+          ? { metrics, metrics_synced_at: new Date().toISOString(), metrics_window: null }
+          : { metrics: {} };
+      })(),
+      ...(() => {
         const prior = priorById.get(c.id);
         const sameAddress = prior && prior.street === c.street && prior.zipcode === c.zipcode;
         return sameAddress ? { lat: prior.lat, lng: prior.lng } : { lat: null, lng: null };
@@ -198,8 +236,20 @@ export async function POST(request) {
       synced_at: new Date().toISOString(),
     }));
 
+    let metricsStored = rows.some((row) => Object.keys(row.metrics || {}).length);
     if (rows.length) {
-      const { error } = await supabaseAdmin.from('realscout_contacts').upsert(rows, { onConflict: 'id' });
+      const save = (r2) => supabaseAdmin.from('realscout_contacts').upsert(r2, { onConflict: 'id' });
+      let { error } = await save(rows);
+
+      // add_realscout_metrics.sql has not been run yet. The counts are the new
+      // part; the contacts are the part that matters, so they go in without
+      // them rather than the whole sync failing over a column.
+      if (error && (error.code === '42703' || error.code === 'PGRST204')) {
+        const plain = rows.map(({ metrics, metrics_synced_at, metrics_window, ...rest }) => rest);
+        ({ error } = await save(plain));
+        metricsStored = false;
+      }
+
       if (error) {
         console.error('realscout sync upsert error:', error);
         if (error.code === '42P01' || error.code === 'PGRST205') {
@@ -209,7 +259,16 @@ export async function POST(request) {
       }
     }
 
-    return NextResponse.json({ ok: true, synced: rows.length, nextCursor: r.body.next_cursor || null, hasMore: !!r.body.has_more });
+    return NextResponse.json({
+      ok: true,
+      synced: rows.length,
+      metricsStored,
+      // What RealScout actually sent, so the screen can say whether there are
+      // counts to filter on at all.
+      metricKeys: [...new Set(rows.flatMap((row) => Object.keys(row.metrics || {})))].sort(),
+      nextCursor: r.body.next_cursor || null,
+      hasMore: !!r.body.has_more,
+    });
   } catch (e) {
     console.error('realscout POST error:', e);
     return NextResponse.json({ ok: false, error: 'Server error.' }, { status: 500 });
