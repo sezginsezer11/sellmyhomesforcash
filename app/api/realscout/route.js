@@ -152,53 +152,45 @@ export async function POST(request) {
       }
       const incoming = Array.isArray(body.rows) ? body.rows : [];
       if (!incoming.length) return NextResponse.json({ ok: false, error: 'The file had no rows to import.' }, { status: 400 });
+      if (incoming.length > 600) {
+        return NextResponse.json({ ok: false, error: 'Too many rows in one request.' }, { status: 400 });
+      }
 
-      // Matched on RealScout's own id where the export carries one, and on
-      // email otherwise. Email is lowercased on both sides; a contact whose
-      // email was changed in RealScout since the last sync simply will not
-      // match, and is reported rather than guessed at.
-      const existing = [];
-      for (let from = 0; ; from += 1000) {
-        const { data, error } = await supabaseAdmin
-          .from('realscout_contacts').select('id, email, metrics').order('id').range(from, from + 999);
-        if (error) {
-          if (error.code === '42P01' || error.code === 'PGRST205') return NextResponse.json({ ok: false, error: 'table_missing' });
-          if (error.code === '42703' || error.code === 'PGRST204') return NextResponse.json({ ok: false, error: 'metrics_missing' });
-          console.error(error);
-          return NextResponse.json({ ok: false, error: 'Query failed.' }, { status: 500 });
-        }
-        existing.push(...(data || []));
-        if (!data || data.length < 1000) break;
+      // The browser has every contact on screen already, so it does the
+      // matching and sends ids. This only has to read the metrics it is about
+      // to merge into -- a few hundred rows, not the whole table -- which is
+      // what keeps a full import inside the request timeout.
+      const ids = [...new Set(incoming.map((r) => r.id).filter(Boolean))];
+      if (!ids.length) return NextResponse.json({ ok: true, window, matched: 0, counts: [] });
+
+      const { data: current, error: readErr } = await supabaseAdmin
+        .from('realscout_contacts').select('id, metrics').in('id', ids);
+      if (readErr) {
+        if (readErr.code === '42P01' || readErr.code === 'PGRST205') return NextResponse.json({ ok: false, error: 'table_missing' });
+        if (readErr.code === '42703' || readErr.code === 'PGRST204') return NextResponse.json({ ok: false, error: 'metrics_missing' });
+        console.error(readErr);
+        return NextResponse.json({ ok: false, error: 'Query failed.' }, { status: 500 });
       }
-      const byId = new Map(existing.map((c) => [c.id, c]));
-      const byEmail = new Map();
-      for (const c of existing) {
-        const e = (c.email || '').trim().toLowerCase();
-        // First one wins: two contacts on one address is rare, and quietly
-        // writing the counts to whichever came last would be worse than
-        // writing them to neither.
-        if (e && !byEmail.has(e)) byEmail.set(e, c);
-      }
+      const metricsById = new Map((current || []).map((c) => [c.id, c.metrics]));
 
       const stamp = new Date().toISOString();
       const updates = [];
-      let unmatched = 0;
       for (const row of incoming) {
-        const target = (row.id && byId.get(row.id)) || (row.email && byEmail.get(String(row.email).toLowerCase()));
-        if (!target) { unmatched += 1; continue; }
+        // An id the browser sent that is not in the table means the contact
+        // went away between the page loading and the upload: skipped, never
+        // inserted, since a row with counts and no name helps nobody.
+        if (!row.id || !metricsById.has(row.id)) continue;
         updates.push({
-          id: target.id,
-          metrics: mergeCounts(target.metrics, row.counts, window),
+          id: row.id,
+          metrics: mergeCounts(metricsById.get(row.id), row.counts, window),
           metrics_synced_at: stamp,
           metrics_window: window,
         });
       }
 
-      // Chunked: a single upsert of a few thousand rows each carrying a jsonb
-      // blob is the kind of request that times out on the slowest day.
-      for (let i = 0; i < updates.length; i += 500) {
+      if (updates.length) {
         const { error } = await supabaseAdmin
-          .from('realscout_contacts').upsert(updates.slice(i, i + 500), { onConflict: 'id' });
+          .from('realscout_contacts').upsert(updates, { onConflict: 'id' });
         if (error) {
           if (error.code === '42703' || error.code === 'PGRST204') return NextResponse.json({ ok: false, error: 'metrics_missing' });
           console.error('realscout activity import error:', error);
@@ -210,7 +202,6 @@ export async function POST(request) {
         ok: true,
         window,
         matched: updates.length,
-        unmatched,
         counts: [...new Set(incoming.flatMap((r) => Object.keys(r.counts || {})))].sort(),
       });
     }
@@ -491,6 +482,95 @@ export async function GET(request) {
     // reachable is to look at one live answer. Field names and types only: no
     // contact's name, email, phone or address is ever returned, and neither is
     // the token.
+    // Hunts for the activity counts rather than asking anyone to export them.
+    //
+    // RealScout's own screen computes Email Opens, Clicks and Homes Viewed, so
+    // something serves them. /contacts does not. A list endpoint commonly
+    // trims what its detail endpoint returns, activity often lives on a path
+    // of its own, and a timeframe is usually a query parameter -- so this
+    // tries all three, read-only, and reports where numbers turned up.
+    //
+    // Field names and counts only, as with probe_fields: no contact details
+    // come back and the token never leaves the server.
+    if (action === 'probe_activity') {
+      const base = await realscoutFetch('/contacts', new URLSearchParams({ limit: '1' }));
+      if (!base.ok) return NextResponse.json({ ok: false, error: base.error, status: base.status });
+      const first = (base.body?.data || [])[0];
+      if (!first?.id) return NextResponse.json({ ok: false, error: 'RealScout returned no contact to probe with.' });
+
+      const baseline = new Set(Object.keys(first));
+      const id = encodeURIComponent(first.id);
+
+      // Every number found anywhere in an answer, however deeply nested, with
+      // the path it was found at -- the point is to discover shapes nobody
+      // here has guessed, so nothing is assumed about the nesting.
+      const numbersIn = (value, path = '', out = {}, depth = 0) => {
+        if (depth > 4 || value == null) return out;
+        if (typeof value === 'number' && Number.isFinite(value)) { out[path || 'value'] = value; return out; }
+        if (Array.isArray(value)) { value.slice(0, 3).forEach((v, i) => numbersIn(v, `${path}[${i}]`, out, depth + 1)); return out; }
+        if (typeof value === 'object') {
+          for (const [k, v] of Object.entries(value)) numbersIn(v, path ? `${path}.${k}` : k, out, depth + 1);
+        }
+        return out;
+      };
+
+      const attempts = [
+        // A detail endpoint usually returns more than the list it came from.
+        { what: 'one contact on its own', path: `/contacts/${id}` },
+        // Activity as a resource of its own, under the contact and above it.
+        { what: 'activity under the contact', path: `/contacts/${id}/activities` },
+        { what: 'activity (singular) under the contact', path: `/contacts/${id}/activity` },
+        { what: 'events under the contact', path: `/contacts/${id}/events` },
+        { what: 'stats under the contact', path: `/contacts/${id}/stats` },
+        { what: 'email activity under the contact', path: `/contacts/${id}/email_activity` },
+        { what: 'activities collection', path: '/activities' },
+        { what: 'events collection', path: '/events' },
+        // A timeframe, which is what RealScout's own screen calls it.
+        { what: 'contacts with activity_timeframe', path: '/contacts', params: { limit: '1', activity_timeframe: '30' } },
+        { what: 'contacts with timeframe', path: '/contacts', params: { limit: '1', timeframe: '30' } },
+        { what: 'contacts with days', path: '/contacts', params: { limit: '1', days: '30' } },
+        { what: 'contacts with include=activity', path: '/contacts', params: { limit: '1', include: 'activity' } },
+        { what: 'contacts with include=stats', path: '/contacts', params: { limit: '1', include: 'stats' } },
+        { what: 'contacts with expand=activity', path: '/contacts', params: { limit: '1', expand: 'activity' } },
+      ];
+
+      const tried = [];
+      for (const a of attempts) {
+        const r = await realscoutFetch(a.path, a.params ? new URLSearchParams(a.params) : undefined);
+        if (!r.ok) {
+          tried.push({ what: a.what, path: a.path, status: r.status, ok: false });
+          // Backing off on a rate limit rather than hammering through the rest.
+          if (r.status === 429) { tried.push({ what: 'stopped early', path: '', status: 429, ok: false }); break; }
+          continue;
+        }
+        // What came back that /contacts?limit=1 did not already give us.
+        const body = r.body;
+        const sample = Array.isArray(body?.data) ? body.data[0] : (body?.data ?? body);
+        const numbers = numbersIn(sample);
+        const fresh = Object.entries(numbers)
+          .filter(([k]) => !baseline.has(k.split('.')[0].split('[')[0]))
+          .slice(0, 40);
+        tried.push({
+          what: a.what,
+          path: a.path + (a.params ? '?' + new URLSearchParams(a.params).toString() : ''),
+          status: r.status,
+          ok: true,
+          topLevel: body && typeof body === 'object' ? Object.keys(body).slice(0, 12) : [],
+          newNumbers: Object.fromEntries(fresh),
+        });
+      }
+
+      const wins = tried.filter((t) => t.ok && Object.keys(t.newNumbers || {}).length);
+      return NextResponse.json({
+        ok: true,
+        baselineFields: [...baseline].sort(),
+        tried,
+        verdict: wins.length
+          ? `Numbers RealScout does not send on /contacts turned up at: ${wins.map((w) => w.path).join(', ')}`
+          : 'Nothing new. Every path and parameter tried gave back what /contacts already gives, or refused.',
+      });
+    }
+
     if (action === 'probe_fields') {
       const r = await realscoutFetch('/contacts', new URLSearchParams({ limit: '3' }));
       if (!r.ok) return NextResponse.json({ ok: false, error: r.error, status: r.status });

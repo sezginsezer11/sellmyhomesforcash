@@ -232,6 +232,8 @@ function Contacts({ token }) {
   // a few numbers per contact rather than the whole file.
   const [imp, setImp] = useState(null);          // what the chosen file holds
   const [impWindow, setImpWindow] = useState('30d');
+  const [customDays, setCustomDays] = useState('');
+  const [impProgress, setImpProgress] = useState(null);
   const [importing, setImporting] = useState(false);
   const [impResult, setImpResult] = useState(null);
   const [probe, setProbe] = useState(null);       // what RealScout's own answer looks like
@@ -278,6 +280,17 @@ function Contacts({ token }) {
   const [countWindow, setCountWindow] = useState('');
   const window_ = countWindow && windows.includes(countWindow) ? countWindow : (windows[0] || '');
   const metrics = useMemo(() => metricsInWindow(contacts, window_), [contacts, window_]);
+
+  // Counts are a snapshot, not a feed: they are only as current as the export
+  // they came from. Saying how old they are is the difference between a mailer
+  // list built on last week and one built on last spring without noticing.
+  const countsAge = useMemo(() => {
+    const times = contacts.map((c) => c.metrics_synced_at).filter(Boolean)
+      .map((v) => new Date(v).getTime()).filter(Number.isFinite);
+    if (!times.length) return null;
+    const days = Math.floor((Date.now() - Math.max(...times)) / 86400000);
+    return { days, at: new Date(Math.max(...times)) };
+  }, [contacts]);
   // Counted on the nurture-filtered list, so the pill says how many of the
   // ones in view could actually be posted something.
   const mailableCount = useMemo(() => byNurture.filter(hasMailingAddress).length, [byNurture]);
@@ -487,26 +500,73 @@ function Contacts({ token }) {
     setImp({ name: file.name, ...parseActivityCsv(text) });
   };
 
+  // The export is matched here rather than on the server: every contact is
+  // already on this page, so the browser knows which row is which, and what
+  // goes up is an id and a handful of numbers. Sent a few hundred at a time,
+  // because one request carrying two and a half thousand rows is the request
+  // that times out.
+  const effectiveWindow = impWindow === 'custom'
+    ? (Number(customDays) > 0 ? `${Math.round(Number(customDays))}d` : '')
+    : impWindow;
+
   const runActivityImport = async () => {
-    if (!imp || !imp.rows.length) return;
-    setImporting(true); setImpResult(null);
-    try {
-      const res = await fetch('/api/realscout', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
-        body: JSON.stringify({
-          action: 'import_activity',
-          window: impWindow,
-          rows: imp.rows.map((r) => ({ id: r.id, email: r.email, counts: r.counts })),
-        }),
-      });
-      const j = await res.json();
-      setImpResult(j);
-      if (j.ok) { setImp(null); load(); }
-    } catch {
-      setImpResult({ ok: false, error: 'The upload failed.' });
+    if (!imp || !imp.rows.length || !effectiveWindow) return;
+    setImporting(true); setImpResult(null); setImpProgress(null);
+
+    // Match on RealScout's id when the export carries one, on email otherwise.
+    const byId = new Map(contacts.map((c) => [c.id, c]));
+    const byEmail = new Map();
+    for (const c of contacts) {
+      const e = (c.email || '').trim().toLowerCase();
+      if (e && !byEmail.has(e)) byEmail.set(e, c);
     }
-    setImporting(false);
+    const ready = [];
+    let unmatched = 0;
+    for (const r of imp.rows) {
+      const hit = (r.id && byId.get(r.id)) || (r.email && byEmail.get(r.email));
+      if (!hit) { unmatched += 1; continue; }
+      ready.push({ id: hit.id, counts: r.counts });
+    }
+    if (!ready.length) {
+      setImporting(false);
+      setImpResult({ ok: false, error: `None of the ${imp.rows.length.toLocaleString()} rows matched a contact here. Sync from RealScout first, then try again.` });
+      return;
+    }
+
+    const CHUNK = 400;
+    let matched = 0;
+    const counts = new Set();
+    try {
+      for (let i = 0; i < ready.length; i += CHUNK) {
+        const slice = ready.slice(i, i + CHUNK);
+        setImpProgress({ done: i, total: ready.length });
+        const res = await fetch('/api/realscout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
+          body: JSON.stringify({ action: 'import_activity', window: effectiveWindow, rows: slice }),
+        });
+        const j = await res.json();
+        if (!j.ok) { setImpResult(j); setImporting(false); setImpProgress(null); return; }
+        matched += j.matched || 0;
+        for (const k of j.counts || []) counts.add(k);
+      }
+      setImpResult({ ok: true, window: effectiveWindow, matched, unmatched, counts: [...counts] });
+      setImp(null); load();
+    } catch {
+      setImpResult({ ok: false, error: 'The upload failed part way through. The contacts it had already written keep their counts, so running it again is safe.' });
+    }
+    setImporting(false); setImpProgress(null);
+  };
+
+  // One click that goes looking for the counts in RealScout's API, so they
+  // might never need exporting by hand again.
+  const runHunt = async () => {
+    setProbing(true); setProbe(null);
+    try {
+      const res = await fetch('/api/realscout?action=probe_activity', { headers: { Authorization: 'Bearer ' + token() } });
+      setProbe({ hunt: true, ...(await res.json()) });
+    } catch { setProbe({ hunt: true, ok: false, error: 'The request failed.' }); }
+    setProbing(false);
   };
 
   const runSync = async () => {
@@ -598,6 +658,10 @@ function Contacts({ token }) {
           title="Ask RealScout which fields it sends, and see which of them the sync keeps. Field names and counts only — no contact details.">
           {probing ? 'Asking RealScout…' : 'What does RealScout send?'}
         </button>
+        <button type="button" className="r-textbtn" onClick={runHunt} disabled={probing}
+          title="Tries RealScout's other endpoints and timeframe parameters, looking for the opens and clicks its own screen shows. Read-only.">
+          Look for the activity counts
+        </button>
       </div>
 
       <div className="r-import">
@@ -617,11 +681,21 @@ function Contacts({ token }) {
             This export covers
             <select value={impWindow} onChange={(e) => setImpWindow(e.target.value)}>
               {IMPORT_WINDOWS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+              <option value="custom">Another number of days…</option>
             </select>
           </label>
-          <button type="button" className="r-syncbtn" disabled={!imp || !imp.rows.length || importing}
+          {impWindow === 'custom' && (
+            <label className="r-minilabel">
+              <input type="number" min="1" max="3650" step="1" className="r-min" placeholder="300"
+                value={customDays} onChange={(e) => setCustomDays(e.target.value)} />
+              days
+            </label>
+          )}
+          <button type="button" className="r-syncbtn" disabled={!imp || !imp.rows.length || importing || !effectiveWindow}
             onClick={runActivityImport}>
-            {importing ? 'Importing…' : 'Import counts'}
+            {importing
+              ? (impProgress ? `Importing ${impProgress.done.toLocaleString()} of ${impProgress.total.toLocaleString()}…` : 'Importing…')
+              : 'Import counts'}
           </button>
         </div>
 
@@ -632,7 +706,7 @@ function Contacts({ token }) {
             {imp.totalDataRows === 1 ? '' : 's'}.
             {imp.countColumns.length
               ? <> Counts found: {imp.countColumns.map((c) => c.header).join(', ')}. These will be
-                  stored as <b>{windowLabel(impWindow).toLowerCase()}</b> figures.</>
+                  stored as <b>{effectiveWindow ? windowLabel(effectiveWindow).toLowerCase() : '…'}</b> figures.</>
               : <> No count columns were found.</>}
             {imp.problems.map((t, i) => <div key={i} className="r-warn">{t}</div>)}
           </div>
@@ -666,7 +740,31 @@ function Contacts({ token }) {
             <b>What RealScout sends on a contact</b>
             <button type="button" className="r-textbtn" onClick={() => setProbe(null)}>Close</button>
           </div>
-          {!probe.ok ? (
+          {probe.hunt && probe.ok ? (
+            <>
+              <p className={Object.keys(probe.tried.find((t) => Object.keys(t.newNumbers || {}).length) || {}).length ? 'r-good' : 'r-dim'}>
+                {probe.verdict}
+              </p>
+              <table className="r-probetable">
+                <thead><tr><th>Tried</th><th>Path</th><th>Status</th><th>Numbers it gave that /contacts does not</th></tr></thead>
+                <tbody>
+                  {probe.tried.map((t, i) => {
+                    const found = Object.keys(t.newNumbers || {});
+                    return (
+                      <tr key={i} className={found.length ? 'r-probewin' : undefined}>
+                        <td>{t.what}</td>
+                        <td><code>{t.path}</code></td>
+                        <td>{t.ok ? t.status : <span className="r-dim">{t.status || 'failed'}</span>}</td>
+                        <td>{found.length
+                          ? found.map((k) => `${k}=${t.newNumbers[k]}`).join(', ')
+                          : <span className="r-dim">—</span>}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </>
+          ) : !probe.ok ? (
             <p className="r-err">
               {typeof probe.error === 'string' ? probe.error
                 : probe.error?.message || 'RealScout would not answer.'}
@@ -784,6 +882,15 @@ function Contacts({ token }) {
                 {windows.map((w) => <option key={w} value={w}>{windowLabel(w)}</option>)}
               </select>
             </label>
+            {countsAge && (
+              <span className={countsAge.days > 30 ? 'r-warn' : 'r-dim'}
+                title={`Counts last read ${countsAge.at.toLocaleString()}`}>
+                {countsAge.days === 0 ? 'read today'
+                  : countsAge.days === 1 ? 'read yesterday'
+                  : `read ${countsAge.days} days ago`}
+                {countsAge.days > 30 ? ' — export again' : ''}
+              </span>
+            )}
           </>
         )}
 
@@ -1272,6 +1379,7 @@ const css = `
   .r-probetable th { color: #5a6a72; font-size: 12.5px; }
   .r-probetable code { background: #eef2f4; border-radius: 4px; padding: 1px 5px; }
   .r-probedrop td { background: #fdf7ec; }
+  .r-probewin td { background: #edf7f0; }
   .r-chipcount { margin-left: 6px; opacity: .72; font-variant-numeric: tabular-nums; }
 
   .r-resultbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 4px 0 12px;
