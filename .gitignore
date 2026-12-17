@@ -2,3 +2,10 @@ node_modules
 .next
 .env.local
 .DS_Store
+
+# Owner names and addresses are third-party personal data. Anything exported
+# for review stays on the machine it was made on.
+*-before-after.csv
+mailer-*.csv
+mailing-list-*.csv
+owners-*.csv

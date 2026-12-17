@@ -7,6 +7,8 @@ import { resolveApnsByAddress, apnKey, chunked } from '../../../lib/farm/resolve
 import { LEAD_SOURCES } from '../../../lib/leadmatch';
 import { parseFarmCsv, summarize, classifyOwner } from '../../../lib/farm/import';
 import { mailingRow, mailingCsv, isMailable } from '../../../lib/mailing-csv';
+import { buildNameIndex, buildExpansion, expand, mailingPersonName }
+  from '../../../lib/farm/person-name';
 
 // ===== Main Database =====
 // One row per parcel, keyed by APN and address. Two sources:
@@ -161,6 +163,25 @@ async function readAllParcels(fields, cap = 25000) {
 // upload clears it, so a new community shows up as soon as it exists.
 let optionsCache = { at: 0, value: null };
 let boundaryCache = { at: 0, value: null };
+// The given-name dictionary and the un-truncation map, both read from the
+// owners table. They are rebuilt rather than stored because they are made of
+// real owners' names, which do not belong in the repository.
+let nameCache = { at: 0, index: null, expansion: null };
+
+async function nameHelpers(db) {
+  if (nameCache.index && Date.now() - nameCache.at < OPTIONS_TTL) return nameCache;
+  const rows = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await db.from('owners')
+      .select('owner_name, first_name, last_name, company_name')
+      .order('id', { ascending: true }).range(from, from + 999);
+    if (error) throw error;
+    rows.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  nameCache = { at: Date.now(), index: buildNameIndex(rows), expansion: buildExpansion(rows) };
+  return nameCache;
+}
 const OPTIONS_TTL = 120000;
 
 // Every community and area the map has tagged, read the way readAllParcels
@@ -936,16 +957,33 @@ async function mailingExport(build, warnings, picked) {
   }
 
   // ---- six columns ----
+  // The county writes the holder of title, which is usually a trust:
+  // "Cleary James & Maria Family Trust 12-10-21". The envelope wants James
+  // and Maria Cleary.
+  let names;
+  try {
+    names = await nameHelpers(farmDb());
+  } catch (e) {
+    console.error(e);
+    return NextResponse.json({ error: 'Could not read the owner names: ' + e.message }, { status: 500 });
+  }
+
   const rows = [];
   let noOwner = 0;
   let unmailable = 0;
+  let noPerson = 0;
   for (const apn of apns) {
     const m = byApn.get(apn);
     // Known to the MLS, absent from the homeowner database, or on the mail
     // suppression list the view applies. Nothing to address a letter to.
     if (!m || !m.owner_names) { noOwner += 1; continue; }
+    const person = mailingPersonName(
+      expand(m.owner_names, names.expansion), names.index);
+    // "Living Trust" with nothing else to it names nobody. Printing it would
+    // be the thing this is here to stop.
+    if (!person) { noPerson += 1; continue; }
     const row = mailingRow({
-      name: m.owner_names,
+      name: person,
       address: m.mail_address_line,
       city: m.mail_city,
       state: m.mail_state,
@@ -969,9 +1007,10 @@ async function mailingExport(build, warnings, picked) {
     'X-Mailing-No-Apn': String(noApn),
     'X-Mailing-No-Owner': String(noOwner),
     'X-Mailing-Unmailable': String(unmailable),
+    'X-Mailing-No-Person': String(noPerson),
     'X-Mailing-Capped': matched > MAIL_CAP ? '1' : '0',
     'Access-Control-Expose-Headers':
-      'X-Mailing-Matched,X-Mailing-Rows,X-Mailing-No-Apn,X-Mailing-No-Owner,X-Mailing-Unmailable,X-Mailing-Capped',
+      'X-Mailing-Matched,X-Mailing-Rows,X-Mailing-No-Apn,X-Mailing-No-Owner,X-Mailing-Unmailable,X-Mailing-No-Person,X-Mailing-Capped',
   };
   if (warnings.length) headers['X-Mailing-Warning'] = warnings.join(' | ').slice(0, 500);
   return new NextResponse(csv, { headers });

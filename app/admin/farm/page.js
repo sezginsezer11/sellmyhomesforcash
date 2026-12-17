@@ -827,6 +827,9 @@ function Table({ token }) {
       if (h('X-Mailing-No-Owner')) dropped.push(`${fmtNum(h('X-Mailing-No-Owner'))} with no owner on file`);
       if (h('X-Mailing-No-Apn')) dropped.push(`${fmtNum(h('X-Mailing-No-Apn'))} with no APN to match on`);
       if (h('X-Mailing-Unmailable')) dropped.push(`${fmtNum(h('X-Mailing-Unmailable'))} with an incomplete address`);
+      // A record whose owner is "Living Trust" and nothing more names no one
+      // to write to, so it is left out rather than printed as paperwork.
+      if (h('X-Mailing-No-Person')) dropped.push(`${fmtNum(h('X-Mailing-No-Person'))} whose owner is only a trust name`);
       setMailNote(
         `${fmtNum(kept)} address${kept === 1 ? '' : 'es'} of ${fmtNum(h('X-Mailing-Matched'))} `
         + (apns.length ? 'selected' : 'matching') + ' parcels'
