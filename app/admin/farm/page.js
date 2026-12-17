@@ -7,6 +7,7 @@ import { supabaseBrowser } from '../../../lib/supabase-browser';
 // them in the Main Database at all.
 import { RealGeeksLeads, RealGeeksStyle } from '../../../components/admin/RealGeeksLeads';
 import { RealScoutLeads } from '../../../components/admin/RealScoutLeads';
+import CommunityMapPicker from '../../../components/admin/CommunityMapPicker';
 // Cutting the file up happens in the browser, next to the parser that reads it,
 // so the two can never disagree about where the header is.
 import { splitFarmCsv } from '../../../lib/farm/import';
@@ -600,6 +601,7 @@ function Table({ token }) {
   });
   const [optsPending, setOptsPending] = useState(false);
   const [optsError, setOptsError] = useState('');
+  const [mapOpen, setMapOpen] = useState(false);
   const [sortable, setSortable] = useState(null);
   const optsRequested = useRef(false);
 
@@ -839,6 +841,10 @@ function Table({ token }) {
 
   return (
     <>
+      {/* Opening it loads the boundaries once; the dropdown and the map share
+          draft.mapped, so a shape clicked here shows as a chip there. */}
+      <CommunityMapPicker open={mapOpen} onClose={() => setMapOpen(false)}
+        selected={draft.mapped} onChange={set('mapped')} token={token} />
       {totals && (
         <div className="f-stats">
           <span><b>{fmtNum(totals.all)}</b> parcels</span>
@@ -861,9 +867,15 @@ function Table({ token }) {
           onChange={(e) => set('community')(e.target.value)} />
         {/* Both of these come from the Google My Maps boundaries — the same
             source as the Community and Area columns. */}
-        <MultiSelect placeholder="Any community (your map)"
-          options={opts.communities.map((c) => ({ value: c.name, label: `${c.name} (${c.count})` }))}
-          selected={draft.mapped} onChange={set('mapped')} pending={optsPending} error={optsError} />
+        <span className="f-mappick">
+          <MultiSelect placeholder="Any community (your map)"
+            options={opts.communities.map((c) => ({ value: c.name, label: `${c.name} (${c.count})` }))}
+            selected={draft.mapped} onChange={set('mapped')} pending={optsPending} error={optsError} />
+          {/* The dropdown stays: with 161 communities, typing a name you know
+              beats hunting for its shape. The map is for the ones you don't. */}
+          <button type="button" className="f-mapbtn" onClick={() => setMapOpen(true)}
+            title="Pick communities by pointing at them on your My Maps boundaries">Map</button>
+        </span>
         <MultiSelect placeholder="Any area (your map)"
           options={opts.areas.map((a) => ({ value: a.name, label: `${a.name} (${a.count})` }))}
           selected={draft.areas} onChange={set('areas')} pending={optsPending} error={optsError} />
@@ -1350,6 +1362,54 @@ const css = `
   .f-err { color: #8a2020; font-size: 14px; }
   .f-warn { background: #fbf6e9; border: 1px solid #e0cf8f; border-radius: 8px; padding: 10px 14px; font-size: 13.5px; color: #6a5a20; }
 
+  /* The community dropdown and its map button travel together. */
+  .f-mappick { display: inline-flex; align-items: stretch; gap: 0; }
+  .f-mapbtn { border: 1px solid #ccd6dd; border-left: none; background: #f7f9fa; color: #2c4a5e;
+    border-radius: 0 7px 7px 0; padding: 0 11px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .f-mapbtn:hover { background: #eef3f6; color: #0b5c8a; }
+  .f-mappick > :first-child > * { border-radius: 7px 0 0 7px; }
+
+  /* Picking communities on the map. The shapes are the same Google My Maps
+     boundaries that fill the Community column, drawn the way the public
+     neighbourhood maps draw them. */
+  .cmp-backdrop { position: fixed; inset: 0; background: rgba(14, 26, 34, 0.45);
+    display: flex; align-items: center; justify-content: center; z-index: 900; padding: 24px; }
+  .cmp-panel { background: #fff; border-radius: 12px; width: min(1180px, 100%); height: min(760px, 92vh);
+    display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,.3); }
+  .cmp-head { display: flex; align-items: center; gap: 12px; padding: 13px 16px; border-bottom: 1px solid #e6ecef; }
+  .cmp-head b { font-size: 15px; color: #1a2630; }
+  .cmp-dim { font-size: 12.5px; color: #6b7b85; }
+  .cmp-base { margin-left: auto; display: flex; border: 1px solid #ccd6dd; border-radius: 7px; overflow: hidden; }
+  .cmp-base button { border: none; background: #fff; padding: 5px 12px; font-size: 12.5px; cursor: pointer; color: #46535a; }
+  .cmp-base button.on { background: #0b5c8a; color: #fff; }
+  .cmp-x { border: none; background: none; font-size: 24px; line-height: 1; color: #6b7b85; cursor: pointer; padding: 0 4px; }
+  .cmp-areas { display: flex; gap: 7px; flex-wrap: wrap; padding: 11px 16px; border-bottom: 1px solid #eef2f4; }
+  .cmp-areas button { border: 1px solid #d6dfe4; background: #fff; border-radius: 999px;
+    padding: 4px 12px; font-size: 12.5px; color: #42525c; cursor: pointer; }
+  .cmp-areas button.on { background: #0b5c8a; border-color: #0b5c8a; color: #fff; }
+  .cmp-body { flex: 1; display: flex; min-height: 0; }
+  .cmp-side { width: 272px; border-right: 1px solid #eef2f4; display: flex; flex-direction: column; min-height: 0; }
+  .cmp-search { margin: 11px; padding: 7px 10px; border: 1px solid #ccd6dd; border-radius: 7px; font-size: 13px; }
+  .cmp-list { flex: 1; overflow: auto; padding: 0 7px 11px; }
+  .cmp-item { display: flex; align-items: center; gap: 8px; width: 100%; border: none; background: none;
+    padding: 6px 8px; border-radius: 6px; cursor: pointer; text-align: left; font-size: 13px; color: #2b3a44; }
+  .cmp-item:hover { background: #f1f6f9; }
+  .cmp-item.on { background: #e7f0fb; color: #0b4c8a; font-weight: 600; }
+  .cmp-dot { width: 11px; height: 11px; border-radius: 3px; flex: none; }
+  .cmp-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cmp-n { font-size: 12px; color: #78868f; font-variant-numeric: tabular-nums; }
+  .cmp-empty { padding: 14px 10px; font-size: 13px; color: #78868f; }
+  .cmp-mapwrap { flex: 1; position: relative; min-width: 0; }
+  .cmp-map { position: absolute; inset: 0; }
+  .cmp-state { position: absolute; z-index: 5; top: 12px; left: 12px; background: #fff; border: 1px solid #e0e7eb;
+    border-radius: 7px; padding: 7px 12px; font-size: 13px; color: #46535a; }
+  .cmp-err { color: #a3331f; border-color: #e7c3bb; }
+  .cmp-foot { display: flex; align-items: center; gap: 12px; padding: 11px 16px; border-top: 1px solid #e6ecef; }
+  .cmp-note { font-size: 12px; color: #6b7b85; max-width: 760px; line-height: 1.45; }
+  .cmp-spacer { flex: 1; }
+  .cmp-clear { border: 1px solid #ccd6dd; background: #fff; border-radius: 7px; padding: 6px 13px; font-size: 13px; cursor: pointer; color: #46535a; }
+  .cmp-done { border: none; background: #0b5c8a; color: #fff; border-radius: 7px; padding: 7px 18px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .leaflet-container { font: inherit; }
   .f-stats { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13.5px; color: #46535a; margin-bottom: 16px; }
   .f-stats b { color: #1a2630; font-size: 15px; }
 

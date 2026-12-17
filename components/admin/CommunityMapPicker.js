@@ -1,0 +1,335 @@
+'use client';
+
+/*
+  Picking a community by pointing at it.
+
+  This is the pacifichighlandsranchhomes.com neighbourhoods map, ported rather
+  than redesigned -- same Leaflet + Positron base, same soft fade outside the
+  area, same Map/Satellite toggle, same searchable side list beside the shapes.
+  Three things change because this is an admin filter and not a marketing page:
+
+    - Shapes are shaded by how many parcels are in them, not by whether they
+      are single-family or townhomes. On the public map the question is what
+      kind of home this is; here it is where the parcels are.
+    - A click toggles the community into the filter instead of opening a facts
+      card. The side list and the dropdown hold the same selection.
+    - It opens at the areas and only draws the 161 communities once one is
+      chosen, because 161 shapes at once is a smear rather than a map.
+
+  The boundaries are Sez's Google My Maps export, already in Supabase. They
+  cover Carmel Valley and nothing else, which the panel says out loud -- a map
+  that quietly omits Del Mar and Rancho Santa Fe would read as "no parcels
+  there" rather than "no boundaries drawn there".
+*/
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+const LEAFLET_CSS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+const LEAFLET_JS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/';
+const POSITRON = 'https://basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png';
+
+// Low count to high. Same green family as the public map's single-family
+// shades, so the two read as one system.
+const SHADES = ['#d7efe4', '#a9ddc6', '#6fc7a4', '#3cb489', '#179c74', '#0a7f62'];
+const PICKED = '#0064e0';
+
+let loader = null;
+function leaflet() {
+  if (typeof window === 'undefined') return Promise.reject(new Error('no window'));
+  if (window.L) return Promise.resolve(window.L);
+  if (!loader) {
+    loader = new Promise((resolve, reject) => {
+      if (!document.querySelector(`link[href="${LEAFLET_CSS}"]`)) {
+        const css = document.createElement('link');
+        css.rel = 'stylesheet'; css.href = LEAFLET_CSS;
+        document.head.appendChild(css);
+      }
+      const js = document.createElement('script');
+      js.src = LEAFLET_JS;
+      js.onload = () => resolve(window.L);
+      js.onerror = () => reject(new Error('leaflet failed to load'));
+      document.head.appendChild(js);
+    });
+    loader.catch(() => { loader = null; });
+  }
+  return loader;
+}
+
+// The convex hull of every shape, grown a little, so the fade outside the
+// neighbourhoods does not clip the ones on the edge. Straight from phr-map.js.
+function hull(points) {
+  const pts = points.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (pts.length < 3) return pts;
+  const cross = (o, a, b) => (a[1] - o[1]) * (b[0] - o[0]) - (a[0] - o[0]) * (b[1] - o[1]);
+  const build = (src) => {
+    const out = [];
+    for (const p of src) {
+      while (out.length > 1 && cross(out[out.length - 2], out[out.length - 1], p) <= 0) out.pop();
+      out.push(p);
+    }
+    out.pop();
+    return out;
+  };
+  return build(pts).concat(build(pts.slice().reverse()));
+}
+function grow(ring, k) {
+  if (!ring.length) return ring;
+  const cy = ring.reduce((s, p) => s + p[0], 0) / ring.length;
+  const cx = ring.reduce((s, p) => s + p[1], 0) / ring.length;
+  return ring.map(([y, x]) => [cy + (y - cy) * k, cx + (x - cx) * k]);
+}
+
+export default function CommunityMapPicker({ open, onClose, selected, onChange, token }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [area, setArea] = useState('');
+  const [q, setQ] = useState('');
+  const [basemap, setBasemap] = useState('light');
+
+  const boxRef = useRef(null);
+  const mapRef = useRef(null);
+  // Keyed by name -> a LIST of layers: 14 communities are drawn as two or more
+  // separate polygons in My Maps (a park or a road splits them), and keying by
+  // name alone would leave every extra piece orphaned on the map, never
+  // restyled and never hidden.
+  const layersRef = useRef(new Map());
+  const baseRef = useRef({ light: null, sat: null });
+  const fadeRef = useRef(null);
+  // The click handler reads the live selection, so it lives in a ref rather
+  // than being closed over at bind time -- otherwise every click would see the
+  // selection as it was when the shape was drawn.
+  const pickRef = useRef(null);
+
+  useEffect(() => {
+    if (!open || data || busy) return;
+    setBusy(true); setErr('');
+    fetch('/api/farm?boundaries=1', { headers: { Authorization: 'Bearer ' + token } })
+      .then((r) => r.json())
+      .then((j) => { if (j.error) setErr(j.error); else setData(j); })
+      .catch(() => setErr('Could not load the boundaries.'))
+      .finally(() => setBusy(false));
+  }, [open, data, busy, token]);
+
+  const shapes = data?.shapes || [];
+  const maxCount = useMemo(
+    () => shapes.reduce((m, s) => Math.max(m, s.count || 0), 0) || 1, [shapes]);
+  const shadeFor = useCallback((n) => {
+    if (!n) return '#e7ebee';
+    const i = Math.min(SHADES.length - 1, Math.floor((n / maxCount) * SHADES.length));
+    return SHADES[i];
+  }, [maxCount]);
+
+  const visible = useMemo(
+    () => shapes.filter((s) => !area || s.area === area), [shapes, area]);
+  // One row per community, not per polygon: the 175 shapes are 161 names, and
+  // a list that showed Sterling twice would look like a bug rather than like
+  // a neighbourhood that a road cuts in half.
+  const listed = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    const byName = new Map();
+    for (const s of visible) if (!byName.has(s.name)) byName.set(s.name, s);
+    return [...byName.values()]
+      .filter((s) => !needle || s.name.toLowerCase().includes(needle))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [visible, q]);
+
+  const picked = useMemo(() => new Set(selected || []), [selected]);
+
+  const toggle = useCallback((name) => {
+    const next = new Set(selected || []);
+    if (next.has(name)) next.delete(name); else next.add(name);
+    onChange([...next]);
+  }, [selected, onChange]);
+  pickRef.current = toggle;
+
+  const styleFor = useCallback((s, hover) => {
+    const on = picked.has(s.name);
+    if (on) return { color: PICKED, weight: 3, fillColor: PICKED, fillOpacity: hover ? 0.55 : 0.45 };
+    return {
+      color: '#ffffff', weight: 1.5, opacity: 1,
+      fillColor: shadeFor(s.count),
+      fillOpacity: hover ? 0.9 : (s.count ? 0.7 : 0.35),
+    };
+  }, [picked, shadeFor]);
+
+  // Build the map once the panel is open and the shapes have arrived.
+  useEffect(() => {
+    if (!open || !shapes.length || !boxRef.current || mapRef.current) return;
+    let dead = false;
+    leaflet().then((L) => {
+      if (dead || !boxRef.current) return;
+      const map = L.map(boxRef.current, { zoomControl: true, attributionControl: true, scrollWheelZoom: true });
+      mapRef.current = map;
+      baseRef.current.light = L.tileLayer(POSITRON, { maxZoom: 19, attribution: '&copy; OpenStreetMap &middot; &copy; CARTO' });
+      baseRef.current.sat = L.layerGroup([
+        L.tileLayer(ESRI + 'World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: '&copy; Esri' }),
+        L.tileLayer(ESRI + 'Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 }),
+      ]);
+      baseRef.current.light.addTo(map);
+
+      const every = [];
+      for (const s of shapes) every.push(...s.ring);
+      if (every.length > 2) {
+        const world = [[-90, -180], [-90, 180], [90, 180], [90, -180]];
+        fadeRef.current = L.polygon([world, grow(hull(every), 1.08)], {
+          stroke: false, fillColor: '#f4f6f8', fillOpacity: 0.62, interactive: false,
+        }).addTo(map);
+      }
+      for (const s of shapes) {
+        const layer = L.polygon(s.ring, styleFor(s)).addTo(map);
+        layer.bindTooltip(`${s.name} — ${s.count.toLocaleString()} parcels`, { sticky: true });
+        layer.on('click', () => pickRef.current && pickRef.current(s.name));
+        const held = layersRef.current.get(s.name) || { layers: [], s };
+        held.layers.push(layer);
+        layersRef.current.set(s.name, held);
+      }
+      const bounds = L.latLngBounds(every);
+      if (bounds.isValid()) map.fitBounds(bounds, { padding: [24, 24] });
+      setTimeout(() => map.invalidateSize(), 60);
+    }).catch(() => setErr('The map library could not be loaded.'));
+    return () => { dead = true; };
+  }, [open, shapes, styleFor]);
+
+  // Restyle on every selection change, and hide what the area filter excludes.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const show = new Set(visible.map((s) => s.name));
+    for (const [name, held] of layersRef.current) {
+      const want = show.has(name);
+      for (const layer of held.layers) {
+        if (want && !map.hasLayer(layer)) layer.addTo(map);
+        if (!want && map.hasLayer(layer)) map.removeLayer(layer);
+        if (want) layer.setStyle(styleFor(held.s));
+      }
+    }
+  }, [visible, styleFor]);
+
+  // Basemap toggle.
+  useEffect(() => {
+    const map = mapRef.current, b = baseRef.current;
+    if (!map || !b.light || !b.sat) return;
+    const on = basemap === 'sat' ? b.sat : b.light, off = basemap === 'sat' ? b.light : b.sat;
+    if (map.hasLayer(off)) map.removeLayer(off);
+    if (!map.hasLayer(on)) on.addTo(map);
+    if (fadeRef.current) fadeRef.current.setStyle({ fillOpacity: basemap === 'sat' ? 0.3 : 0.62 });
+  }, [basemap]);
+
+  // Tear the map down when the panel closes, so reopening starts clean.
+  useEffect(() => {
+    if (open) return;
+    if (mapRef.current) { mapRef.current.remove(); mapRef.current = null; }
+    layersRef.current = new Map();
+    fadeRef.current = null;
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const esc = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', esc);
+    return () => window.removeEventListener('keydown', esc);
+  }, [open, onClose]);
+
+  // Zooming to a split community has to cover all of its pieces, not the first.
+  const zoomTo = (name) => {
+    const held = layersRef.current.get(name);
+    if (!held || !mapRef.current || !held.layers.length) return;
+    const all = held.layers[0].getBounds();
+    for (const layer of held.layers.slice(1)) all.extend(layer.getBounds());
+    mapRef.current.fitBounds(all, { maxZoom: 16, padding: [50, 50] });
+  };
+
+  if (!open) return null;
+  // Counts are per community, so summing the shapes would double-count the
+  // split ones.
+  const uniqueShown = new Map();
+  for (const s of visible) if (!uniqueShown.has(s.name)) uniqueShown.set(s.name, s.count);
+  const totalShown = [...uniqueShown.values()].reduce((n, c) => n + c, 0);
+
+  return (
+    <div className="cmp-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="cmp-panel" role="dialog" aria-label="Pick communities on the map">
+        <div className="cmp-head">
+          <b>Pick communities on the map</b>
+          <span className="cmp-dim">
+            {picked.size ? `${picked.size} selected · ` : ''}
+            {uniqueShown.size} communities · {totalShown.toLocaleString()} parcels
+          </span>
+          <div className="cmp-base">
+            <button type="button" className={basemap === 'light' ? 'on' : ''} onClick={() => setBasemap('light')}>Map</button>
+            <button type="button" className={basemap === 'sat' ? 'on' : ''} onClick={() => setBasemap('sat')}>Satellite</button>
+          </div>
+          <button type="button" className="cmp-x" onClick={onClose} aria-label="Close">×</button>
+        </div>
+
+        <div className="cmp-areas">
+          <button type="button" className={area === '' ? 'on' : ''} onClick={() => setArea('')}>
+            All areas ({new Set(shapes.map((s) => s.name)).size})
+          </button>
+          {(data?.areas || []).map((a) => {
+            const n = new Set(shapes.filter((s) => s.area === a.name).map((s) => s.name)).size;
+            if (!n) return null;
+            return (
+              <button key={a.name} type="button" className={area === a.name ? 'on' : ''}
+                onClick={() => setArea(area === a.name ? '' : a.name)}>
+                {a.name} ({n})
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="cmp-body">
+          <div className="cmp-side">
+            <input className="cmp-search" placeholder="Search communities…" value={q}
+              onChange={(e) => setQ(e.target.value)} />
+            <div className="cmp-list">
+              {listed.length === 0 && <div className="cmp-empty">Nothing matches.</div>}
+              {listed.map((s) => (
+                <button key={s.name} type="button"
+                  className={'cmp-item' + (picked.has(s.name) ? ' on' : '')}
+                  onClick={() => toggle(s.name)}
+                  onDoubleClick={() => zoomTo(s.name)}
+                  onMouseEnter={() => {
+                    const held = layersRef.current.get(s.name);
+                    if (!held) return;
+                    for (const layer of held.layers) {
+                      if (mapRef.current?.hasLayer(layer)) { layer.setStyle(styleFor(s, true)); layer.bringToFront(); }
+                    }
+                  }}
+                  onMouseLeave={() => {
+                    const held = layersRef.current.get(s.name);
+                    if (held) for (const layer of held.layers) layer.setStyle(styleFor(s));
+                  }}>
+                  <span className="cmp-dot" style={{ background: picked.has(s.name) ? PICKED : shadeFor(s.count) }} />
+                  <span className="cmp-name">{s.name}</span>
+                  <span className="cmp-n">{s.count.toLocaleString()}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="cmp-mapwrap">
+            {busy && <div className="cmp-state">Loading the boundaries…</div>}
+            {err && <div className="cmp-state cmp-err">{err}</div>}
+            <div ref={boxRef} className="cmp-map" />
+          </div>
+        </div>
+
+        <div className="cmp-foot">
+          <span className="cmp-note">
+            These are your Google My Maps boundaries, and they cover Carmel Valley only.
+            Del Mar, Rancho Santa Fe and Fairbanks Ranch have parcels here but no shapes drawn,
+            so they cannot be picked on the map — use the ZIP box for those.
+          </span>
+          <span className="cmp-spacer" />
+          {picked.size > 0 && (
+            <button type="button" className="cmp-clear" onClick={() => onChange([])}>Clear {picked.size}</button>
+          )}
+          <button type="button" className="cmp-done" onClick={onClose}>Done</button>
+        </div>
+      </div>
+    </div>
+  );
+}

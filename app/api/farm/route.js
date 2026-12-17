@@ -160,6 +160,7 @@ async function readAllParcels(fields, cap = 25000) {
 // couple of minutes rather than rebuilt for every open of the filter bar. An
 // upload clears it, so a new community shows up as soon as it exists.
 let optionsCache = { at: 0, value: null };
+let boundaryCache = { at: 0, value: null };
 const OPTIONS_TTL = 120000;
 
 // Every community and area the map has tagged, read the way readAllParcels
@@ -357,6 +358,53 @@ export async function GET(request) {
       return NextResponse.json({ error: e.message || 'Could not read the homeowner database.' }, { status: 500 });
     }
     return NextResponse.json(out);
+  }
+
+  // The My Maps polygons, for picking a community on a map instead of out of a
+  // list of 161 names. Served apart from options=1 because the rings are far
+  // bigger than the rest of the filter bar put together and most page loads
+  // never open the map. Counts ride along so each shape can be shaded by how
+  // many parcels are actually in it.
+  if (url.searchParams.get('boundaries') === '1') {
+    if (boundaryCache.value && Date.now() - boundaryCache.at < OPTIONS_TTL) {
+      return NextResponse.json(boundaryCache.value, { headers: { 'X-Boundary-Cache': 'hit' } });
+    }
+    const { data, error } = await supabaseAdmin
+      .from('community_boundaries')
+      .select('name, layer, geometry_type, ring')
+      .order('name', { ascending: true });
+    if (error) {
+      if (error.code === '42P01' || error.code === 'PGRST205') {
+        return NextResponse.json({ error: 'Community boundaries are not imported yet: run add_community_boundaries.sql and upload the KML.' }, { status: 503 });
+      }
+      console.error(error);
+      return NextResponse.json({ error: 'Could not read the boundaries.' }, { status: 500 });
+    }
+    const opts = optionsCache.value || await filterOptions();
+    if (opts.error) {
+      return NextResponse.json({ error: opts.error.message, code: opts.error.code }, { status: 500 });
+    }
+    const counts = new Map((opts.communities || []).map((c) => [c.name, c.count]));
+    const areaCounts = new Map((opts.areas || []).map((a) => [a.name, a.count]));
+    // Leaflet wants [lat, lng]; the KML import stored [lng, lat].
+    const shapes = (data || [])
+      .filter((b) => b.geometry_type === 'polygon' && Array.isArray(b.ring) && b.ring.length > 2)
+      .map((b) => ({
+        name: b.name,
+        area: b.layer || null,
+        count: counts.get(b.name) || 0,
+        ring: b.ring.map((p) => [p[1], p[0]]),
+      }));
+    const value = {
+      shapes,
+      areas: [...areaCounts.entries()].map(([name, count]) => ({ name, count })),
+      // Said plainly so the map cannot imply it covers the whole database: the
+      // My Maps boundaries are Carmel Valley, and Del Mar, Rancho Santa Fe and
+      // Fairbanks Ranch have no polygons at all.
+      mapped_parcels: opts.mapped_parcels || 0,
+    };
+    boundaryCache = { at: Date.now(), value };
+    return NextResponse.json(value);
   }
 
   if (url.searchParams.get('options') === '1') {
@@ -977,6 +1025,7 @@ export async function POST(request) {
   // Anything that writes can add a community, a school or a sub-type, so the
   // held pick-lists stop being the truth the moment an upload starts.
   optionsCache = { at: 0, value: null };
+  boundaryCache = { at: 0, value: null };
 
   let body;
   try { body = await request.json(); } catch { return NextResponse.json({ ok: false, error: 'Bad request body.' }, { status: 400 }); }
