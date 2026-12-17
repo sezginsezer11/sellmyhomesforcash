@@ -27,12 +27,43 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 const LEAFLET_CSS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
 const LEAFLET_JS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
 const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/';
-const POSITRON = 'https://basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png';
+// Positron through OpenFreeMap, exactly as assets/basemap.js does it on the
+// public sites. CARTO's raster tiles now want an API key and stamp "API KEY
+// REQUIRED" across every one of them, which is what the first build drew.
+const ML = 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl';
+const MLL = 'https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.0.22/leaflet-maplibre-gl.js';
+const POSITRON_STYLE = 'https://tiles.openfreemap.org/styles/positron';
 
 // Low count to high. Same green family as the public map's single-family
 // shades, so the two read as one system.
 const SHADES = ['#d7efe4', '#a9ddc6', '#6fc7a4', '#3cb489', '#179c74', '#0a7f62'];
 const PICKED = '#0064e0';
+
+let mlLoader = null;
+function maplibre() {
+  if (window.L && window.L.maplibreGL) return Promise.resolve();
+  if (!mlLoader) {
+    mlLoader = new Promise((resolve, reject) => {
+      if (!document.querySelector(`link[href="${ML}.css"]`)) {
+        const css = document.createElement('link');
+        css.rel = 'stylesheet'; css.href = ML + '.css';
+        document.head.appendChild(css);
+      }
+      const a = document.createElement('script');
+      a.src = ML + '.js';
+      a.onload = () => {
+        const b = document.createElement('script');
+        b.src = MLL;
+        b.onload = resolve; b.onerror = reject;
+        document.head.appendChild(b);
+      };
+      a.onerror = reject;
+      document.head.appendChild(a);
+    });
+    mlLoader.catch(() => { mlLoader = null; });
+  }
+  return mlLoader;
+}
 
 let loader = null;
 function leaflet() {
@@ -87,6 +118,7 @@ export default function CommunityMapPicker({ open, onClose, selected, onChange, 
   const [area, setArea] = useState('');
   const [q, setQ] = useState('');
   const [basemap, setBasemap] = useState('light');
+  const basemapRef = useRef('light');
 
   const boxRef = useRef(null);
   const mapRef = useRef(null);
@@ -113,13 +145,22 @@ export default function CommunityMapPicker({ open, onClose, selected, onChange, 
   }, [open, data, busy, token]);
 
   const shapes = data?.shapes || [];
-  const maxCount = useMemo(
-    () => shapes.reduce((m, s) => Math.max(m, s.count || 0), 0) || 1, [shapes]);
+  // Shading by rank, not by value. The counts run from 1 to 584 with a long
+  // tail -- on a straight scale against the largest, four fifths of the
+  // neighbourhoods came out in the palest band and the map read as blank.
+  // Breaking at the quantiles gives every band roughly the same number of
+  // shapes, which is what makes the picture legible.
+  const breaks = useMemo(() => {
+    const sorted = [...new Set(shapes.map((s) => s.count).filter((n) => n > 0))].sort((a, b) => a - b);
+    if (!sorted.length) return [];
+    return SHADES.slice(1).map((_, i) => sorted[Math.floor(((i + 1) / SHADES.length) * (sorted.length - 1))]);
+  }, [shapes]);
   const shadeFor = useCallback((n) => {
     if (!n) return '#e7ebee';
-    const i = Math.min(SHADES.length - 1, Math.floor((n / maxCount) * SHADES.length));
-    return SHADES[i];
-  }, [maxCount]);
+    let i = 0;
+    while (i < breaks.length && n > breaks[i]) i += 1;
+    return SHADES[Math.min(i, SHADES.length - 1)];
+  }, [breaks]);
 
   const visible = useMemo(
     () => shapes.filter((s) => !area || s.area === area), [shapes, area]);
@@ -162,12 +203,24 @@ export default function CommunityMapPicker({ open, onClose, selected, onChange, 
       if (dead || !boxRef.current) return;
       const map = L.map(boxRef.current, { zoomControl: true, attributionControl: true, scrollWheelZoom: true });
       mapRef.current = map;
-      baseRef.current.light = L.tileLayer(POSITRON, { maxZoom: 19, attribution: '&copy; OpenStreetMap &middot; &copy; CARTO' });
       baseRef.current.sat = L.layerGroup([
         L.tileLayer(ESRI + 'World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: '&copy; Esri' }),
         L.tileLayer(ESRI + 'Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 }),
       ]);
-      baseRef.current.light.addTo(map);
+      // Satellite shows immediately; Positron swaps in when MapLibre lands, and
+      // if it never does the map stays usable rather than empty.
+      baseRef.current.sat.addTo(map);
+      maplibre().then(() => {
+        if (dead || !mapRef.current) return;
+        baseRef.current.light = L.maplibreGL({
+          style: POSITRON_STYLE,
+          attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> &middot; <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a>',
+        });
+        if (basemapRef.current === 'light') {
+          map.removeLayer(baseRef.current.sat);
+          baseRef.current.light.addTo(map);
+        }
+      }).catch(() => { /* vector tiles unavailable: satellite stands in */ });
 
       const every = [];
       for (const s of shapes) every.push(...s.ring);
@@ -207,13 +260,18 @@ export default function CommunityMapPicker({ open, onClose, selected, onChange, 
     }
   }, [visible, styleFor]);
 
-  // Basemap toggle.
+  // Basemap toggle. Positron may not have loaded yet, in which case there is
+  // nothing to switch to and satellite simply stays.
   useEffect(() => {
+    basemapRef.current = basemap;
     const map = mapRef.current, b = baseRef.current;
-    if (!map || !b.light || !b.sat) return;
+    if (!map || !b.sat) return;
     const on = basemap === 'sat' ? b.sat : b.light, off = basemap === 'sat' ? b.light : b.sat;
-    if (map.hasLayer(off)) map.removeLayer(off);
+    if (!on) return;
+    if (off && map.hasLayer(off)) map.removeLayer(off);
     if (!map.hasLayer(on)) on.addTo(map);
+    // No bringToBack here: MapLibre's layer sits in the same pane, so sending
+    // the fade back puts it behind the base map, where it does nothing.
     if (fadeRef.current) fadeRef.current.setStyle({ fillOpacity: basemap === 'sat' ? 0.3 : 0.62 });
   }, [basemap]);
 
