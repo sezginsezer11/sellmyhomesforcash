@@ -115,8 +115,11 @@ async function emailsFor(area) {
       (q) => q.like('postal_code', zip + '%').not('resolved_apn', 'is', null), 'resolved_apn'))
       .map((r) => r.resolved_apn));
   } else {
+    // Several areas at once, separated by "|". Run together rather than one
+    // after another so an address shared by two of them is paid for once.
+    const areas = String(area).split('|').map((a) => a.trim()).filter(Boolean);
     apns = new Set((await page(pub, 'parcel_communities', 'apn,area',
-      (q) => q.eq('area', area), 'apn')).map((r) => r.apn));
+      (q) => q.in('area', areas), 'apn')).map((r) => r.apn));
   }
   if (!apns.size) throw new Error('no parcels in "' + area + '"');
   const rows = await page(farm, 'owner_contacts', 'id,apn,value,kind', (q) => q.eq('kind', 'email'), 'id');
@@ -166,7 +169,8 @@ async function cmdEstimate(area) {
   const job = await nb('jobs/create', {
     input: todo.map((email) => ({ email })),
     input_location: 'supplied',
-    filename: 'farm-' + area.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + new Date().toISOString().slice(0, 10) + '.csv',
+    filename: ('farm-' + area.toLowerCase().replace(/[^a-z0-9]+/g, '-')).slice(0, 80)
+      + '-' + new Date().toISOString().slice(0, 10) + '.csv',
     auto_parse: true,
     auto_start: false,
   });
