@@ -77,6 +77,9 @@
 --   has_mailchimp_open  whether anyone on this parcel has opened at least one
 --                  Mailchimp email. Always a subset of has_mailchimp, since an
 --                  opener is a member; see add_mailchimp_openers.sql.
+--   has_mailchimp_subscribed  whether anyone on this parcel is still
+--                  subscribed, as against unsubscribed or cleaned. Also a
+--                  subset of has_mailchimp, which counts all three statuses.
 --   email_kinds    which styles of email address the owner has, as a set:
 --                  {gmail,company} for a home where one owner uses Gmail and
 --                  another writes from work. Null where there is no address at
@@ -340,7 +343,21 @@ select
   -- 6,416 rows that matched on a member's address bring their parcels with
   -- them. All three export statuses count: someone who opened and later
   -- unsubscribed still read one.
-  (op.apn is not null) as has_mailchimp_open
+  (op.apn is not null) as has_mailchimp_open,
+
+  -- Still on the list, rather than merely once on it. has_mailchimp counts
+  -- unsubscribed and cleaned members too, because having been on the list is
+  -- a fact about the household either way and an unsubscribe is worth seeing;
+  -- this is the column that answers "may I still write to them".
+  --
+  -- Parcel-level, like every flag here, which has one consequence worth
+  -- knowing: on a home with two members, this and has_mailchimp_open can be
+  -- true for two DIFFERENT people -- grandma subscribed and never reading,
+  -- her son unsubscribed but opening. 38 of the 2,520 homes that satisfy both
+  -- are like that. A per-person answer would need its own column; this one
+  -- composes with the rest of the dropdown, which a conjunction-specific
+  -- column would not.
+  (sub.apn is not null) as has_mailchimp_subscribed
 from public.mls_parcel_universe u
 left join public.mls_listings l on l.id = u.last_id
 left join public.parcel_communities pc on pc.apn = u.resolved_apn
@@ -412,6 +429,11 @@ left join (
   from public.parcel_mailchimp_members m
   join public.mailchimp_opener_members o on o.member_leid = m.member_leid
 ) op on op.apn = u.resolved_apn
+left join (
+  select distinct apn
+  from public.parcel_mailchimp_members
+  where status = 'subscribed'
+) sub on sub.apn = u.resolved_apn
 left join (
   select
     group_key,
@@ -500,7 +522,11 @@ select
   count(*) filter (where has_email <> (email_kinds is not null)) as email_style_disagrees,
   count(*) filter (where has_mailchimp_open) as opened_an_email,
   -- An opener is always a member of the audience: 0, or the join is wrong.
-  count(*) filter (where has_mailchimp_open and not has_mailchimp) as opener_but_not_member
+  count(*) filter (where has_mailchimp_open and not has_mailchimp) as opener_but_not_member,
+  count(*) filter (where has_mailchimp_subscribed) as still_subscribed,
+  count(*) filter (where has_mailchimp_subscribed and has_mailchimp_open) as subscribed_and_opened,
+  -- Both are subsets of membership: 0, or a join is wrong.
+  count(*) filter (where has_mailchimp_subscribed and not has_mailchimp) as subscribed_but_not_member
 from public.mls_parcels_mapped
 where postal_code like '92130%'
    or postal_code like '92067%'

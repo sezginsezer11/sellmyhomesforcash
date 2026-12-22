@@ -102,7 +102,7 @@ const SCORE_FIELDS = ',seller_score,scored_contacts';
 // add_mls_parcels_mapped_view.sql once add_parcel_mailchimp.sql has made the
 // table the first of them reads. Asked for in the same breath as the score,
 // because they arrive with it and go missing with it.
-const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest,has_mailchimp_open';
+const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest,has_mailchimp_open,has_mailchimp_subscribed';
 
 // The styles of email address on a parcel, as a set: ['gmail','company'] for a
 // home where one owner uses Gmail and another writes from work. An array
@@ -537,9 +537,13 @@ export async function GET(request) {
     value_interest: 'has_value_interest',
     // Opened at least one email. A signal and not a list, even though it comes
     // from Mailchimp: it narrows "In Mailchimp" rather than standing beside
-    // it, and an opener is always a member, so ORing the two would just give
-    // back the membership.
+    // it, and an opener is always a member.
     mailchimp_open: 'has_mailchimp_open',
+    // Still subscribed, as against unsubscribed or cleaned. Also a narrowing
+    // of membership -- "In Mailchimp" counts all three statuses, because
+    // having been on the list is a fact about the household either way, and
+    // this is how you ask for the ones you may still write to.
+    mailchimp_subscribed: 'has_mailchimp_subscribed',
   };
   const signalFilter = [...new Set(
     url.searchParams.getAll('lead').filter((v) => SIGNAL_COLUMNS[v]),
@@ -979,6 +983,7 @@ export async function GET(request) {
       failed_to_sell: m.failed_to_sell === true,
       has_value_interest: m.has_value_interest === true,
       has_mailchimp_open: m.has_mailchimp_open === true,
+      has_mailchimp_subscribed: m.has_mailchimp_subscribed === true,
       lat: m.best_lat ?? m.lat,
       lng: m.best_lng ?? m.lng,
       owner_names: mail.owner_names || null,

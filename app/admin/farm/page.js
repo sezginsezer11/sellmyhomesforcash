@@ -283,6 +283,7 @@ const LEAD_OPTIONS = [
   { value: 'failed_listing', label: "Listing that didn't sell" },
   { value: 'value_interest', label: 'Home value interest' },
   { value: 'mailchimp_open', label: 'Opened a Mailchimp email at least once' },
+  { value: 'mailchimp_subscribed', label: 'Still subscribed in Mailchimp' },
 ];
 
 // What each one means, where there is room to say it. The two signals need it
@@ -298,12 +299,13 @@ const LEAD_TITLES = {
   failed_listing: "Listed and did not sell since the owner bought it: expired, canceled or withdrawn after the last recorded purchase. A listing that failed under a previous owner doesn't count.",
   value_interest: 'Someone matched to this parcel asked what it is worth — a RealScout home report view, or a Real Geeks valuation request.',
   mailchimp_open: 'Someone on this parcel has opened at least one Mailchimp email, from the "Opened at least once" segment of 21 December. Narrows rather than widens: an opener is always in the audience, so this is "In Mailchimp, and they read it". Counts people who have since unsubscribed — they still read one.',
+  mailchimp_subscribed: 'Someone on this parcel is still subscribed, as against unsubscribed or cleaned, in the 19 December audience export. Tick it with "Opened at least once" for the homes you may still write to that have shown they read. On a home with two members those can be two different people — 38 homes are like that.',
 };
 
 // Which picks are a claim about what the owner DID rather than about which
 // list they are on. Kept apart only because a signal has no "not" form, so
 // nothing can contradict it.
-const LEAD_SIGNALS = ['failed_listing', 'value_interest', 'mailchimp_open'];
+const LEAD_SIGNALS = ['failed_listing', 'value_interest', 'mailchimp_open', 'mailchimp_subscribed'];
 
 // Under AND the only impossible combinations are the self-contradictory ones,
 // and there are just two kinds: a pick against its own "not", and "No lead at
@@ -411,6 +413,9 @@ function ParcelFacts({ row }) {
         {row.has_mailchimp && <span className="f-pill on" title="Matched to someone in the Mailchimp audience">In Mailchimp</span>}
         {row.has_mailchimp_open && (
           <span className="f-pill on" title="Has opened at least one Mailchimp email">Opened an email</span>
+        )}
+        {row.has_mailchimp_subscribed && (
+          <span className="f-pill on" title="Still subscribed in Mailchimp — not unsubscribed or cleaned">Still subscribed</span>
         )}
         {(row.email_kinds || []).map((k) => (
           <span key={k} className="f-pill" title={'Email address on file: ' + (EMAIL_LABELS[k] || k)}>
@@ -962,7 +967,7 @@ function Table({ token }) {
       'beds', 'baths', 'living_sqft', 'lot_sqft', 'year_built', 'last_sale_date', 'last_sale_price',
       'last_status', 'last_off_market_date', 'last_list_price', 'total_listings', 'times_sold',
       'seller_score', 'scored_contacts', 'has_mailchimp', 'failed_to_sell', 'has_value_interest',
-      'email_kinds', 'has_mailchimp_open',
+      'email_kinds', 'has_mailchimp_open', 'has_mailchimp_subscribed',
       'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual', 'lat', 'lng', 'source'];
     const esc = (v) => '"' + (v == null ? '' : String(v).replace(/"/g, '""')) + '"';
     // The ticked rows if any are ticked, otherwise the page you are looking at.
