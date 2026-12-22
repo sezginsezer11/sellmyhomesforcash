@@ -6,6 +6,8 @@ import { refreshParcelFlags } from '../../../lib/parcel-universe';
 import { mergeCounts, isImportWindow } from '../../../lib/realscout/activity-import';
 import { activityRow, newestOf, ACTION_LABELS,
   contactCounts, mergeContactCounts, clampWindow } from '../../../lib/realscout/activity';
+import { alertRow, alertTotals } from '../../../lib/realscout/home-value-alerts';
+import { resolveApnsByAddress } from '../../../lib/farm/resolve-apn';
 
 // Server-side proxy to the RealScout Agent API — the token lives only in
 // this process's env (REALSCOUT_API_TOKEN), never sent to the browser.
@@ -247,6 +249,99 @@ export async function POST(request) {
       }
       return NextResponse.json({ ok: true, stored, read, pages, done,
         cursor: done ? '' : cursor, from, newest: newest || body.newest || null });
+    }
+
+    // The home value report each contact is signed up for, read from
+    // RealScout and stored so it can be acted on later. Sez's case: a contact
+    // who gets a monthly report and never opens anything should be moved to
+    // quarterly. The schedule is here; whether they open anything is already
+    // in realscout_activity from sync_activity, so the two together answer it.
+    //
+    // Read-only. Nothing in this branch writes to RealScout -- changing a
+    // schedule is a thing Sez does in RealScout himself.
+    if (body.action === 'sync_home_value_alerts') {
+      const PAGES = 10;            // 10 x 100 alerts a request
+      const LIMIT = 100;
+      const sessionId = String(body.sessionId || '').slice(0, 255) || undefined;
+      let cursor = body.cursor ? String(body.cursor) : '';
+
+      let stored = 0, read = 0, pages = 0, placed = 0, unplaceable = 0;
+      for (let i = 0; i < PAGES; i += 1) {
+        const params = new URLSearchParams({ limit: String(LIMIT) });
+        if (cursor) params.set('cursor', cursor);
+        const r = await realscoutFetch('/home-value-alerts', params, {
+          sessionId,
+          purpose: "Read each contact's home value report schedule into the agent's own admin, to review who gets reports they never open",
+        });
+        if (!r.ok) {
+          if (r.status === 429) {
+            return NextResponse.json({ ok: true, stored, read, pages, cursor,
+              done: false, paused: 'rate_limited', retryAfter: Number(r.retryAfter) || 30 });
+          }
+          if (r.status === 403) {
+            return NextResponse.json({ ok: false, error: 'The API token is not allowed to read home value alerts (needs the home_value_alerts:read scope). Add the scope to the token on RealScout\'s Integrations page, then run this again.' }, { status: 400 });
+          }
+          return NextResponse.json({ ok: false, error: r.error?.message || 'RealScout refused the home value alert request.', status: r.status }, { status: 400 });
+        }
+        pages += 1;
+        const items = Array.isArray(r.body?.data) ? r.body.data : [];
+        read += items.length;
+        const rows = items.map(alertRow).filter(Boolean);
+
+        if (rows.length) {
+          // One lookup for the whole page rather than one per alert. The
+          // resolver prefers the county's own address points and falls back
+          // to MLS; where an address matches several parcels it picks one of
+          // them, which is the same ambiguity the owner data has at condo and
+          // townhome blocks, so a placed APN is a lead and not a proof.
+          const keys = [...new Set(rows.map((x) => x.address_key).filter(Boolean))];
+          let byKey = new Map();
+          if (keys.length) {
+            try { byKey = await resolveApnsByAddress(keys); } catch { byKey = new Map(); }
+          }
+          for (const row of rows) {
+            const apn = row.address_key ? (byKey.get(row.address_key) || null) : null;
+            row.resolved_apn = apn;
+            if (apn) placed += 1; else unplaceable += 1;
+          }
+
+          const { error } = await supabaseAdmin.from('realscout_home_value_alerts')
+            .upsert(rows.map((row) => ({ ...row, synced_at: new Date().toISOString() })),
+                    { onConflict: 'id' });
+          if (error) {
+            if (error.code === '42P01' || error.code === 'PGRST205') {
+              return NextResponse.json({ ok: false, error: 'hv_alert_table_missing' });
+            }
+            return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+          }
+          stored += rows.length;
+        }
+
+        cursor = r.body?.next_cursor || '';
+        if (!r.body?.has_more || !cursor) break;
+      }
+
+      const done = !cursor;
+      // The counts Sez can hold against his own screen, read back from the
+      // table rather than from this run, so a resumed sync still reports the
+      // whole picture instead of the last ten pages of it.
+      let totals = null;
+      if (done) {
+        const { data: all } = await supabaseAdmin
+          .from('realscout_home_value_alerts').select('schedule,disabled');
+        totals = alertTotals(all || []);
+        await supabaseAdmin.from('realscout_hv_alert_sync').upsert({
+          id: 1, cursor: null, last_run_at: new Date().toISOString(),
+          last_full_at: new Date().toISOString(), seen: totals.total,
+        }, { onConflict: 'id' });
+      } else {
+        await supabaseAdmin.from('realscout_hv_alert_sync').upsert({
+          id: 1, cursor, last_run_at: new Date().toISOString(),
+        }, { onConflict: 'id' });
+      }
+
+      return NextResponse.json({ ok: true, stored, read, pages, placed, unplaceable,
+        done, cursor: done ? '' : cursor, totals });
     }
 
     // Counting what was stored into the per-window numbers the filter bar
@@ -585,6 +680,22 @@ export async function GET(request) {
       const rgParam = url.searchParams.get('on_realgeeks');
       const rgFilter = ['yes', 'no'].includes(rgParam) ? rgParam : '';
 
+      // The home value report a contact is signed up for. Three separate
+      // questions, because they are asked separately: does this contact get
+      // one at all, is it sending or paused, and how often.
+      //
+      // Sez's reason for wanting these: a contact who gets a monthly report
+      // and opens nothing should be moved to quarterly. That is "schedule
+      // MONTHLY" here, next to the opens the activity filters already carry.
+      const hvParam = url.searchParams.get('hv_alert');
+      const hvFilter = ['yes', 'no'].includes(hvParam) ? hvParam : '';
+      const hvStateParam = url.searchParams.get('hv_state');
+      const hvState = ['active', 'manual'].includes(hvStateParam) ? hvStateParam : '';
+      // Repeated param: several schedules mean any of them, the way the other
+      // multi-picks on this page read.
+      const hvSchedules = url.searchParams.getAll('hv_schedule')
+        .map((v) => String(v).toUpperCase()).filter(Boolean);
+
       const buildQuery = () => {
         let q = supabaseAdmin.from('v_realscout_contacts').select('*');
         if (name) q = q.or(`first_name.ilike.%${escLike(name)}%,last_name.ilike.%${escLike(name)}%,email.ilike.%${escLike(name)}%`);
@@ -602,6 +713,14 @@ export async function GET(request) {
         }
         if (contactType) q = q.eq('contact_type', contactType);
         if (minScore) q = q.gte('scout_score', Number(minScore));
+        // Counted in the view, so the database answers these the same way it
+        // answers the rest -- which rows, how many, and in what order -- and
+        // the total describes the contacts the filter actually kept.
+        if (hvFilter === 'yes') q = q.gt('hv_alert_count', 0);
+        if (hvFilter === 'no') q = q.eq('hv_alert_count', 0);
+        if (hvState === 'active') q = q.gt('hv_active_count', 0);
+        if (hvState === 'manual') q = q.gt('hv_manual_count', 0);
+        if (hvSchedules.length) q = q.overlaps('hv_schedules', hvSchedules);
         // "Has all of these" is a plain jsonb containment check. "Has any of
         // these" would need an or= list, whose grammar breaks on the commas
         // and parens that appear in tag text, so it's applied below instead.

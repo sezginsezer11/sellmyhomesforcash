@@ -57,6 +57,14 @@ const SORT_KEYS = {
   realgeeks: (c) => (c.on_realgeeks ? 1 : 0),
   tags: (c) => (c.tags || []).length,
   scout_score: (c) => c.scout_score,
+  // Sorted by how often the report goes out, soonest-sending first, so the
+  // monthly ones -- the ones worth stepping down -- come to the top. A
+  // contact with none sorts last rather than first.
+  hv: (c) => {
+    const order = { MONTHLY: 1, QUARTERLY: 2, BIANNUALLY: 3, ANNUALLY: 4, MANUAL: 5 };
+    const best = (c.hv_schedules || []).map((x) => order[x] || 6).sort((a, b) => a - b)[0];
+    return best || 9;
+  },
   last_active_at: (c) => c.last_active_at,
   rs_created_at: (c) => c.rs_created_at,
 };
@@ -87,6 +95,26 @@ function compareBy(key, dir) {
 // itself: sort it, or keep only one side of it. The options are the same
 // three the filter bar offers and they drive the same state, so the two
 // controls can never disagree about what is on screen.
+// RealScout's own five schedule values. MANUAL is their word for paused: the
+// alert exists and never sends by itself, which is why the agent screen counts
+// "Manual Alerts" apart from "Active Alerts" -- one field, not two.
+const HV_SCHEDULES = [
+  ['MONTHLY', 'Monthly'],
+  ['QUARTERLY', 'Quarterly'],
+  ['BIANNUALLY', 'Twice a year'],
+  ['ANNUALLY', 'Yearly'],
+  ['MANUAL', 'Manual (paused)'],
+];
+const HV_LABELS = Object.fromEntries(HV_SCHEDULES);
+
+const HV_OPTIONS = [
+  ['', 'Any home value report'],
+  ['yes', 'Gets a home value report'],
+  ['no', 'Gets no home value report'],
+  ['active', 'Report is sending'],
+  ['manual', 'Report is paused (manual)'],
+];
+
 const RG_OPTIONS = [
   ['', 'Any \u2014 Real Geeks or not'],
   ['yes', 'Also on Real Geeks'],
@@ -204,7 +232,13 @@ function Contacts({ token }) {
   const [contactType, setContactType] = useState('');
   const [minScore, setMinScore] = useState('');
   // '' | 'yes' | 'no' — whether this contact is also a Real Geeks lead.
+  const [hvBusy, setHvBusy] = useState('');
+  const [hvNote, setHvNote] = useState(null);
   const [onRealGeeks, setOnRealGeeks] = useState('');
+  // One control for "does this contact get a home value report, and is it
+  // sending", and a separate multi-pick for how often.
+  const [hvAlert, setHvAlert] = useState('');
+  const [hvSchedules, setHvSchedules] = useState([]);
   // The page opens on the ones actually being nurtured, which is the list Sez
   // works from; the other two are a click away.
   const [nurture, setNurture] = useState(() => new Set(NURTURE_DEFAULT));
@@ -403,6 +437,8 @@ function Contacts({ token }) {
   const exportFull = () => {
     const cols = ['first_name', 'last_name', 'email', 'primary_mobile_phone', 'street', 'city', 'state',
       'zipcode', 'contact_type', 'status', 'lead_source', 'scout_score', 'on_realgeeks', 'tags',
+      'hv_schedules', 'hv_alert_count', 'hv_active_count', 'hv_manual_count',
+      'hv_last_sent_at', 'hv_next_send_at',
       'last_active_at', 'rs_created_at', 'realscout_url'];
     const esc = (v) => '"' + (v == null ? '' : String(Array.isArray(v) ? v.join('; ') : v).replace(/"/g, '""')) + '"';
     const rows = exportSet();
@@ -472,6 +508,11 @@ function Contacts({ token }) {
       if (zip.trim()) params.set('zip', zip.trim());
       if (contactType) params.set('contact_type', contactType);
       if (minScore) params.set('min_score', minScore);
+      // The first two choices ask whether an alert exists, the last two ask
+      // what state it is in; the server reads them as two params.
+      if (hvAlert === 'yes' || hvAlert === 'no') params.set('hv_alert', hvAlert);
+      if (hvAlert === 'active' || hvAlert === 'manual') params.set('hv_state', hvAlert);
+      for (const v of hvSchedules) params.append('hv_schedule', v);
       // Deliberately NOT sent to the server. The flag rides on every row, so
       // this one narrows in the browser -- see `visible` below. Sending it
       // would mean a refetch to answer a question the page can already answer.
@@ -638,6 +679,52 @@ function Contacts({ token }) {
   // Reads RealScout's /activity feed, which is where listing views, saves,
   // showing requests and home value report views live, with their dates.
   // The route hands back a cursor every ten pages so nothing times out.
+  // Reads every home value report alert and stores it against its contact.
+  // Paged the same way as the activity sync, because the same serverless
+  // timeout applies: ten pages a request, and the cursor comes back.
+  const runHvSync = async () => {
+    setHvBusy('Reading home value reports…'); setHvNote(null);
+    const sessionId = 'hva-' + Date.now().toString(36);
+    let cursor = '', stored = 0, read = 0, placed = 0, unplaceable = 0, guard = 0, totals = null;
+    try {
+      for (;;) {
+        if (guard++ > 400) { setHvNote({ bad: true, text: 'Stopped after 400 requests — something is looping.' }); break; }
+        const res = await fetch('/api/realscout', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
+          body: JSON.stringify({ action: 'sync_home_value_alerts', cursor, sessionId }),
+        });
+        const j = await res.json();
+        if (!j.ok) {
+          setHvNote({ bad: true, text: j.error === 'hv_alert_table_missing'
+            ? 'Run add_realscout_home_value_alerts.sql in Supabase first.'
+            : (j.error || 'The home value report sync failed.') });
+          setHvBusy(''); return;
+        }
+        stored += j.stored || 0; read += j.read || 0;
+        placed += j.placed || 0; unplaceable += j.unplaceable || 0;
+        if (j.totals) totals = j.totals;
+        setHvBusy(`Read ${read.toLocaleString()} report${read === 1 ? '' : 's'}…`);
+        if (j.paused === 'rate_limited') {
+          setHvBusy(`RealScout is pacing us — waiting ${j.retryAfter}s…`);
+          await new Promise((r) => setTimeout(r, Math.min(Number(j.retryAfter) || 30, 60) * 1000));
+        }
+        if (j.done) break;
+        cursor = j.cursor || '';
+      }
+      // Said as RealScout's own screen says it, so the two can be held
+      // against each other: its Active and Manual counts are this one field.
+      const parts = [`${stored.toLocaleString()} report${stored === 1 ? '' : 's'} stored`];
+      if (totals) {
+        parts.push(`${totals.active.toLocaleString()} sending`);
+        parts.push(`${totals.manual.toLocaleString()} paused (manual)`);
+      }
+      if (unplaceable) parts.push(`${unplaceable.toLocaleString()} whose address did not match a parcel`);
+      setHvNote({ text: parts.join(' · ') + '.' });
+    } catch { setHvNote({ bad: true, text: 'The connection dropped part way through.' }); }
+    setHvBusy('');
+    await loadContacts();
+  };
+
   const runActivitySync = async () => {
     setActBusy('Reading activity…'); setActNote(null);
     const sessionId = 'act-' + Date.now().toString(36);
@@ -811,6 +898,27 @@ function Contacts({ token }) {
         </div>
         {actNote && (
           <div className={'r-importnote ' + (actNote.bad ? 'r-warn' : 'r-good')}>{actNote.text}</div>
+        )}
+
+        <div className="r-importhead">
+          <b>Home value reports</b>
+          <span className="r-dim">
+            Which contacts are signed up for a home value report and how often it sends —
+            monthly, quarterly, twice a year, yearly, or <b>manual</b>, which is RealScout&rsquo;s
+            word for paused. Lands in the two filters above, next to the opens, so
+            &ldquo;gets a monthly report and never opens anything&rdquo; is one search.
+            Read-only: changing a schedule is still done in RealScout.
+          </span>
+        </div>
+
+        <div className="r-importrow">
+          <button type="button" className="r-syncbtn" onClick={runHvSync} disabled={!!hvBusy}>
+            {hvBusy || 'Sync home value reports'}
+          </button>
+          <span className="r-dim">Reads them all; a re-run updates rather than duplicates.</span>
+        </div>
+        {hvNote && (
+          <div className={'r-importnote ' + (hvNote.bad ? 'r-warn' : 'r-good')}>{hvNote.text}</div>
         )}
 
         <div className="r-tagpush">
@@ -992,6 +1100,22 @@ function Contacts({ token }) {
           title="This page is always your RealScout leads. This narrows them to the ones that are also Real Geeks leads, or the ones that are not — matched on email address.">
           {RG_OPTIONS.map(([v, label]) => <option key={v || 'any'} value={v}>{label}</option>)}
         </select>
+        {/* The home value report each contact is signed up for, read from
+            RealScout. Sez's use for it, in his words: a lead who "is not
+            opening emails and they receive monthly reports" gets moved to
+            quarterly -- so this sits next to the activity filters, and the
+            two together are the question. Changing a schedule is still done
+            in RealScout; nothing here writes back to it. */}
+        <select value={hvAlert} onChange={(e) => setHvAlert(e.target.value)}
+          title="Whether this contact gets a home value report from RealScout, and whether it is sending or paused. RealScout calls a paused one Manual.">
+          {HV_OPTIONS.map(([v, label]) => <option key={v || 'any'} value={v}>{label}</option>)}
+        </select>
+        <MultiSelect
+          placeholder="Any report schedule"
+          options={HV_SCHEDULES.map(([v, label]) => ({ value: v, label }))}
+          selected={hvSchedules}
+          onChange={setHvSchedules}
+        />
         <select value={contactType} onChange={(e) => setContactType(e.target.value)}>
           <option value="">Any type</option>
           <option value="SELLER">Seller</option>
@@ -1191,6 +1315,7 @@ function Contacts({ token }) {
               <RealGeeksTh sort={sort} dir={dir} onSort={setSorting}
                 value={onRealGeeks} onFilter={applyRealGeeks} />
               <Th sortKey="tags" label="Tags" sort={sort} dir={dir} onSort={setSorting} />
+              <Th sortKey="hv" label="Home value report" sort={sort} dir={dir} onSort={setSorting} />
               <Th sortKey="scout_score" label="Scout Score" cls="r-r" sort={sort} dir={dir} onSort={setSorting} />
               <Th sortKey="last_active_at" label="Last active" sort={sort} dir={dir} onSort={setSorting} />
               <Th sortKey="rs_created_at" label="Created" sort={sort} dir={dir} onSort={setSorting} />
@@ -1225,6 +1350,23 @@ function Contacts({ token }) {
                     </>
                   )}
                 </td>
+                {/* A contact can watch more than one home, so this is every
+                    schedule they are on, not one. Paused ones are marked,
+                    because "Monthly" and "Monthly, paused" are opposite
+                    answers to "is this person being sent anything". */}
+                <td title={c.hv_alert_count
+                  ? `${c.hv_alert_count} home${c.hv_alert_count === 1 ? '' : 's'} watched`
+                    + (c.hv_next_send_at ? `, next ${fmtDate(c.hv_next_send_at)}` : '')
+                    + (c.hv_last_sent_at ? `, last sent ${fmtDate(c.hv_last_sent_at)}` : ', never sent')
+                  : 'No home value report'}>
+                  {!c.hv_alert_count ? <span className="r-dim">—</span> : (
+                    <>
+                      {(c.hv_schedules || []).map((v) => HV_LABELS[v] || v).join(', ') || '—'}
+                      {c.hv_alert_count > 1 && <span className="r-more"> ×{c.hv_alert_count}</span>}
+                      {c.hv_active_count === 0 && <span className="r-dim"> (paused)</span>}
+                    </>
+                  )}
+                </td>
                 <td className="r-r">{c.scout_score ?? '—'}</td>
                 <td>{fmtDate(c.last_active_at)}</td>
                 <td>{fmtDate(c.rs_created_at)}</td>
@@ -1232,7 +1374,7 @@ function Contacts({ token }) {
               </tr>
             ))}
             {!loading && contacts.length === 0 && !error && (
-              <tr><td colSpan={12} className="r-dim">{total > 0 ? 'No contacts match those filters.' : 'Nothing synced yet.'}</td></tr>
+              <tr><td colSpan={13} className="r-dim">{total > 0 ? 'No contacts match those filters.' : 'Nothing synced yet.'}</td></tr>
             )}
           </tbody>
         </table>
