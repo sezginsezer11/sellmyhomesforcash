@@ -222,18 +222,24 @@ left join (
 ) sub on sub.apn = u.resolved_apn
 left join (
   select
-    group_key,
+    parcel_key,
     max(close_date) filter (where status_normalized = 'sold') as bought_on,
     max(off_market_date) filter (
       where status_normalized in ('expired','canceled','withdrawn')
     ) as last_failed
-  from public.mls_listings
-  group by group_key
-) ep on ep.group_key = u.group_key
--- Joined on group_key rather than the APN, because a listing episode is keyed
--- by group_key. The county half of the universe keys on its APN and matches
--- nothing here, which is the right answer: a home the MLS has never seen has
--- never failed to sell on it either.
+  from public.mls_listings_keyed
+  group by parcel_key
+) ep on ep.parcel_key = u.group_key
+-- Joined on the home's key rather than the APN, because a listing episode is
+-- keyed by the home, not by the parcel record. The county half of the universe
+-- keys on its APN and matches nothing here, which is the right answer: a home
+-- the MLS has never seen has never failed to sell on it either.
+--
+-- mls_listings_keyed, not mls_listings: grouping the raw table by its stored
+-- group_key split a home whose exports disagreed about its APN into two, and
+-- the two halves answered this question differently -- 63 of the 109 affected
+-- homes were both "a listing that didn't sell" and not. See the note at the
+-- top of add_mls_parcels_view.sql.
 left join (
   select distinct m.apn
   from public.lead_parcel_matches m

@@ -101,17 +101,14 @@ drop materialized view if exists public.mls_parcel_universe;
 create materialized view public.mls_parcel_universe as
 
 with mls_side as (
-  select
-    p.*,
-    -- Some MLS exports carry no APN, so those rows key on 'addr:<address_key>'
-    -- and cannot join to anything keyed by APN. The county's address points
-    -- answer what the export did not.
-    coalesce(p.apn_normalized, (
-      select s.apn from public.sangis_address_points s
-      where s.address_key = substring(p.group_key from 6) and s.apn is not null
-      limit 1
-    )) as resolved_apn
-  from public.mls_parcels p
+  -- One row per HOME, because mls_parcels is now keyed by the home rather than
+  -- by whichever group_key each listing arrived under -- see the note at the
+  -- top of add_mls_parcels_view.sql. resolved_apn comes from there too: the
+  -- APN lookup for exports that carried none used to be repeated here, against
+  -- substring(group_key from 6), which only worked while the key still began
+  -- 'addr:'. Doing it once, where the key is decided, is what stops one home
+  -- being two parcels.
+  select p.* from public.mls_parcels p
 ),
 
 -- Every APN the MLS half already accounts for, INCLUDING the ones recovered
@@ -227,11 +224,26 @@ where not exists (
     and i.zip is not distinct from c.zip
 );
 
--- Unique, because one parcel is one row in each half: mls_parcels is already
--- one row per group_key, and the county half is one row per APN.
+-- Unique, because one parcel is one row in each half: mls_parcels is one row
+-- per home (keyed by its resolved APN wherever one is known), and the county
+-- half is one row per APN.
 create unique index mls_parcel_universe_key
   on public.mls_parcel_universe (parcel_source, group_key);
 create index mls_parcel_universe_apn   on public.mls_parcel_universe (resolved_apn);
+-- One row per HOME, enforced rather than hoped for. 109 homes were in this
+-- list twice until 22 December, because the MLS half keyed some rows by APN
+-- and some by address and nothing collapsed the pair once the address rows
+-- had their APN recovered -- and a home counted twice is a home that can be
+-- on both sides of a yes/no filter, in two places in a mailing export, and
+-- showing last year's sale next to this year's. The key is decided once per
+-- home now (add_mls_parcels_view.sql), so this index should never fire; if a
+-- refresh ever fails on it, two rows are claiming one APN and the Main
+-- Database is wrong in a way that is far worse left quiet than loud.
+-- Partial, because the 173 homes neither the MLS nor the county can place
+-- have no APN to be unique on.
+create unique index mls_parcel_universe_one_row_per_home
+  on public.mls_parcel_universe (resolved_apn)
+  where resolved_apn is not null;
 create index mls_parcel_universe_zip   on public.mls_parcel_universe (postal_code);
 create index mls_parcel_universe_addr  on public.mls_parcel_universe (address);
 
