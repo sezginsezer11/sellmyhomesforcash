@@ -138,31 +138,33 @@ function openingFilters() {
 // numbers Public DNC, and "has a phone number" and "has a number you may call"
 // should be very different lists.
 //
-// IT NOW FILTERS, BUT ONLY OVER PART OF THE DATA. The PropStream import of
-// 22 December brought DNC flags with it: 5,065 of its 9,280 numbers (54.6%) are
-// marked Public DNC. Across everything stored that is 5,071 of 73,348 numbers,
-// and 133 homes now have a phone number but no number anyone may call, so
-// "Has a phone not on DNC" returns 15,584 parcels where "Has a phone number"
-// returns 15,717. Before that import the two were identical.
+// IT FILTERS PROPERLY NOW, AS OF 22 DECEMBER. 41,931 of the 73,348 stored
+// numbers are marked on DNC -- 57.2% -- and 1,910 homes have a phone number
+// but not one anyone may call. "Has a phone not on DNC" returns 13,807 parcels
+// where "Has a phone number" returns 15,717. This morning the two were
+// identical, because only 6 numbers in the whole table were flagged.
 //
-// THE TITLE HALF STILL CARRIES NO FLAGS: 6 of 64,068 numbers, which is 0.0%.
-// That is history, not logic -- both owner files were imported on 4 December at
-// 01:17 and 07:30 UTC, and the commit that taught the importer to read the
-// "Phone n DNC" column landed at 08:01 that morning, 31 minutes after the
-// second. The raw rows still in farm.import_rows show 21,278 flags on Phone 1
-// alone, so the information is held, just not where the filter reads it.
+// What was wrong was never the logic: it was that nothing had read the column.
+// Both owner files were imported on 4 December, at 01:17 and 07:30 UTC, and the
+// commit that taught the importer to read "Phone n DNC" landed at 08:01 that
+// morning -- 31 minutes after the second. The flags sat in the raw rows in
+// farm.import_rows the whole time: 81,683 "Public DNC" values across the two
+// title files, plus 15,381 more from the PropStream export.
 //
-// So the filter now excludes real DNC numbers, but it cannot see the 87% of
-// stored numbers that came from title. A home whose numbers all came from
-// those files still passes this filter whatever the truth is. Re-importing the
-// two owner files is what would close the gap.
+// So the flags were taken from the raw rows of all three batches and matched
+// onto the stored numbers by digits alone, with a leading 1 dropped, which is
+// how 41,043 distinct DNC numbers reached 36,866 title rows that had none.
+// A number carries its own DNC status, so flagging it on one home flags it on
+// every home it appears on, whatever file it came from. Nothing was ever
+// unflagged.
 //
-// Said out loud in the tooltip below, because a filter that protects you only
-// over part of the data, without saying so, is worse than no filter at all.
+// WHAT IT STILL CANNOT SEE: a number that appears in no file's DNC column is
+// treated as callable. That is an absence of evidence, not a clean number, and
+// it is the one thing this filter still cannot tell you.
 const CONTACT_TITLES = {
   owner: 'A name is on file for this parcel from the title data.',
   phone: 'At least one phone number is on file.',
-  callable: 'Filters, but only over part of the data. 5,071 of the 73,348 stored numbers are marked on DNC, nearly all from the PropStream import (5,065 of its 9,280, or 54.6%). 133 homes have a phone but no callable one, so this returns 15,584 parcels against 15,717 for "Has a phone number". The catch: the title files carry flags on 6 of 64,068 numbers, so a home whose numbers all came from those files passes this filter whatever the truth is. Re-import both owner files to close that gap.',
+  callable: 'Filters properly as of 22 December. 41,931 of the 73,348 stored numbers are marked on DNC (57.2%), and 1,910 homes have a phone but none you may call, so this returns 13,807 parcels against 15,717 for "Has a phone number". The flags had been sitting unread in the raw import rows since 4 December; they were matched onto the stored numbers by digits, so a number flagged on one home is flagged on every home it appears on. The remaining limit: a number no file marks is treated as callable, which is an absence of evidence rather than a clean number.',
   email: 'At least one email address is on file.',
   'no-owner': 'No name on file for this parcel.',
   'no-phone': 'No phone number on file.',
