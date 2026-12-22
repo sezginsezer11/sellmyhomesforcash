@@ -135,6 +135,51 @@ const main = async () => {
   }
   console.log('  ' + blocked.size + ' homes blocked for the postal mailers');
 
+  // Addresses at these homes that already said no, or already bounced.
+  //
+  // George Prater is on the upload as giprater@yahoo.com while
+  // giprater@hotmail.com bounced at the same house, and Brianna Lee as
+  // briannalovelee@gmail.com while brilee88@yahoo.com sits archived on
+  // RealScout. Same person, different provider: uploading them means
+  // contacting somebody who has already dropped off. The blocks are recorded
+  // per home, so the only way to tell a departed person from their neighbour
+  // is that the name in the address is the same.
+  console.log('Reading who already said no...');
+  const goneByApn = new Map();
+  const addGone = (apn, email) => {
+    if (!apn || !email || !email.includes('@')) return;
+    if (!goneByApn.has(apn)) goneByApn.set(apn, new Set());
+    goneByApn.get(apn).add(email.trim().toLowerCase());
+  };
+  for (const m of await page(pub, 'parcel_mailchimp_members', 'apn,matched_on,status', 'apn')) {
+    if (['unsubscribed', 'cleaned'].includes(m.status)) addGone(m.apn, m.matched_on);
+  }
+  {
+    const arch = new Set((await page(pub, 'realscout_contacts', 'email,archived_at', 'id'))
+      .filter((r) => r.archived_at && r.email).map((r) => r.email.trim().toLowerCase()));
+    for (const c of await page(farm, 'owner_contacts', 'apn,value,kind', 'id',
+        (q) => q.eq('kind', 'email'))) {
+      const e = (c.value || '').trim().toLowerCase();
+      if (arch.has(e)) addGone(c.apn, e);
+    }
+  }
+  console.log('  ' + goneByApn.size + ' homes have an address that unsubscribed, bounced or was archived');
+
+  // Two addresses belong to the same person when the part before the @ is the
+  // same once digits and punctuation go, or one contains the other.
+  const sameHand = (a, b) => {
+    const k = (e) => e.split('@')[0].toLowerCase().replace(/[^a-z]/g, '');
+    const x = k(a), y = k(b);
+    if (x.length < 5 || y.length < 5) return false;
+    if (x === y || x.includes(y) || y.includes(x)) return true;
+    // A nickname of the same name: brilee88@ against briannalovelee@ at 13331
+    // Kibbings Rd. One is not inside the other -- Bri is not Brianna letter for
+    // letter -- but they open and close the same way. Checked against all 759
+    // named rows, this catches that one and nothing else.
+    return x.length >= 6 && y.length >= 6
+      && x.slice(0, 3) === y.slice(0, 3) && x.slice(-3) === y.slice(-3);
+  };
+
   console.log('Building the name index...');
   const idxRows = await page(farm, 'owners', 'owner_name,first_name,last_name,company_name', 'id');
   const index = buildNameIndex(idxRows);
@@ -143,6 +188,7 @@ const main = async () => {
   const named = [];
   const unnamed = [];
   let nameOrderUnknown = 0;
+  let alreadyGone = 0;
   const bySource = {};
 
   for (const c of cands) {
@@ -186,8 +232,56 @@ const main = async () => {
       mailchimp_opener: c.is_opener ? 'yes' : '', seller_score: c.seller_score ?? '',
       home_on_do_not_mail: c.apn && blocked.has(c.apn) ? 'yes' : '',
     };
-    if (source && first) { named.push(row); bySource[source] = (bySource[source] || 0) + 1; }
+    const gone = [...(goneByApn.get(c.apn) || [])].find((g) => g !== c.email && sameHand(g, c.email));
+    if (gone) {
+      alreadyGone += 1;
+      unnamed.push({ ...row, name_source: (source || 'no dependable name')
+        + ' — looks like the same person as ' + gone + ', who already unsubscribed, bounced or was archived' });
+    } else if (source && first) { named.push(row); bySource[source] = (bySource[source] || 0) + 1; }
     else unnamed.push(row);
+  }
+
+  // One person, one RealScout contact.
+  //
+  // Jason Garewal is on his home twice, as garewal@ and jgarewal@; Ali Turksu
+  // as turksu@msn and turksu@hotmail. Uploading both makes two contacts for
+  // one man. The kept address is the one NeverBounce stands behind, and
+  // failing that the one carrying his own name, since that is the one he
+  // writes from. The other goes to the held-back file rather than vanishing.
+  const dropped = [];
+  {
+    const byPerson = new Map();
+    for (const r of named) {
+      const key = r.apn + '|' + (r.first_name + ' ' + r.last_name).toLowerCase().replace(/[^a-z ]/g, '');
+      if (!r.apn) continue;
+      if (!byPerson.has(key)) byPerson.set(key, []);
+      byPerson.get(key).push(r);
+    }
+    const better = (a, b) => {
+      const nb = (x) => (x.neverbounce === 'valid' ? 0 : x.neverbounce === 'catchall' ? 1 : 2);
+      if (nb(a) !== nb(b)) return nb(a) - nb(b);
+      const own = (x) => {
+        const l = x.email.split('@')[0].toLowerCase().replace(/[^a-z]/g, '');
+        const f = x.first_name.toLowerCase().replace(/[^a-z]/g, '');
+        return f.length > 2 && l.includes(f.slice(0, 4)) ? 0 : 1;
+      };
+      if (own(a) !== own(b)) return own(a) - own(b);
+      return a.email < b.email ? -1 : 1;
+    };
+    const keep = new Set();
+    for (const group of byPerson.values()) {
+      if (group.length === 1) { keep.add(group[0]); continue; }
+      group.sort(better);
+      keep.add(group[0]);
+      for (const r of group.slice(1)) {
+        dropped.push({ ...r, name_source: r.name_source + ' — second address for the same person, '
+          + group[0].email + ' kept' });
+      }
+    }
+    const kept = named.filter((r) => !r.apn || keep.has(r));
+    named.length = 0;
+    named.push(...kept);
+    unnamed.push(...dropped);
   }
 
   const rank = (r) => {
@@ -216,12 +310,32 @@ const main = async () => {
   fs.writeFileSync(f1, csv(named));
   fs.writeFileSync(f2, csv(unnamed));
 
+  // The next batch for one area, ready to hand to RealScout. Sez is sending 25
+  // a day and watching the bounce rate, so a batch is NeverBounce-valid only:
+  // the unproven ones are in the main file and can follow once the first
+  // batches have come back clean.
+  const batchArea = process.env.BATCH_AREA;
+  const batchSize = Number(process.env.BATCH_SIZE || 25);
+  if (batchArea) {
+    const pool = named.filter((r) => r.area === batchArea && r.neverbounce === 'valid'
+      && r.home_on_do_not_mail !== 'yes');
+    const batch = pool.slice(0, batchSize);
+    const bf = path.join(outdir, 'realscout-batch-'
+      + batchArea.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + stamp + '.csv');
+    fs.writeFileSync(bf, csv(batch));
+    console.log('\nBATCH for ' + batchArea + ': ' + batch.length + ' of ' + pool.length
+      + ' valid, named, not at a do-not-mail home');
+    console.log('  ' + bf);
+  }
+
   const tally = (rows, key) => {
     const m = new Map();
     for (const r of rows) m.set(r[key] || '(none)', (m.get(r[key] || '(none)') || 0) + 1);
     return [...m.entries()].sort((a, b) => b[1] - a[1]);
   };
 
+  console.log('\nSame person as one who already said no, held back: ' + alreadyGone);
+  console.log('One person on their home twice, second address held back: ' + dropped.length);
   console.log('\nREADY TO UPLOAD, with a name: ' + named.length);
   console.log('  ' + f1);
   console.log('\nNo dependable name, held back: ' + unnamed.length);
