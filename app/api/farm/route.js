@@ -103,7 +103,7 @@ const SCORE_FIELDS = ',seller_score,scored_contacts';
 // add_mls_parcels_mapped_view.sql once add_parcel_mailchimp.sql has made the
 // table the first of them reads. Asked for in the same breath as the score,
 // because they arrive with it and go missing with it.
-const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest,has_mailchimp_open,has_mailchimp_subscribed,has_realgeeks_subscribed';
+const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest,has_mailchimp_open,has_mailchimp_subscribed,has_realgeeks_subscribed,owner_lives_elsewhere';
 
 // The styles of email address on a parcel, as a set: ['gmail','company'] for a
 // home where one owner uses Gmail and another writes from work. An array
@@ -583,6 +583,13 @@ export async function GET(request) {
     'gmail', 'yahoo', 'hotmail', 'aol', 'microsoft', 'apple',
     'comcast', 'att', 'spectrum', 'cox', 'verizon', 'other_personal',
   ];
+  // Owner occupied / not. Three states, because "nobody on file" is not the
+  // same answer as "the owner lives here": 16,752 of the 31,911 parcels have no
+  // owner record at all, and calling those owner occupied would be a claim
+  // about 16,752 homes that nothing in the data supports.
+  const occupancyAsked = url.searchParams.get('occupancy') || '';
+  const occupancy = ['owner', 'absentee', 'unknown'].includes(occupancyAsked) ? occupancyAsked : '';
+
   const emailAsked = [...new Set(url.searchParams.getAll('email').filter(Boolean))];
   const emailFilter = [...new Set(emailAsked.flatMap((v) => (
     v === 'personal' ? EMAIL_STYLES
@@ -738,8 +745,18 @@ export async function GET(request) {
       // alongside the count and the paging, not over the fetched page.
       if (withScore) {
         if (emailFilter.length) sel = sel.overlaps('email_kinds', emailFilter);
+        // ANDs with everything else, like every other filter here. Asked for
+        // the owner-occupied half, a parcel with no owner on file is NOT
+        // included: it is not a home we know to be owner occupied.
+        if (occupancy === 'owner')    sel = sel.eq('owner_lives_elsewhere', false);
+        if (occupancy === 'absentee') sel = sel.eq('owner_lives_elsewhere', true);
+        if (occupancy === 'unknown')  sel = sel.is('owner_lives_elsewhere', null);
       } else if (emailFilter.length) {
         const msg = 'The email address filter needs add_email_domain_styles.sql and then add_mls_parcels_mapped_view.sql to be run — they add the column that answers it. Until then it is ignored, and these results are NOT filtered by email.';
+        if (!warnings.includes(msg)) warnings.push(msg);
+      }
+      if (!withScore && occupancy) {
+        const msg = 'The owner-occupied filter needs add_parcel_flags.sql and then add_mls_parcels_mapped_view.sql to be run — they add the column that answers it. Until then it is ignored, and these results are NOT filtered by occupancy.';
         if (!warnings.includes(msg)) warnings.push(msg);
       }
 
@@ -991,6 +1008,9 @@ export async function GET(request) {
       has_mailchimp_open: m.has_mailchimp_open === true,
       has_mailchimp_subscribed: m.has_mailchimp_subscribed === true,
       has_realgeeks_subscribed: m.has_realgeeks_subscribed === true,
+      // Passed through as the three states, not flattened to a boolean.
+      owner_lives_elsewhere: typeof m.owner_lives_elsewhere === 'boolean'
+        ? m.owner_lives_elsewhere : null,
       lat: m.best_lat ?? m.lat,
       lng: m.best_lng ?? m.lng,
       owner_names: mail.owner_names || null,

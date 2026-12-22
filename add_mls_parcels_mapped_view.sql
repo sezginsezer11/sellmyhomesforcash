@@ -307,7 +307,12 @@ select
   f.email_kinds,
   coalesce(f.has_mailchimp_open, false)       as has_mailchimp_open,
   coalesce(f.has_mailchimp_subscribed, false) as has_mailchimp_subscribed,
-  coalesce(f.has_realgeeks_subscribed, false)  as has_realgeeks_subscribed
+  coalesce(f.has_realgeeks_subscribed, false)  as has_realgeeks_subscribed,
+
+  -- Three states, and the null is load-bearing: no owner on file is not the
+  -- same answer as an owner who lives at the property. NOT coalesced, unlike
+  -- every flag above it.
+  f.owner_lives_elsewhere
 
 from public.mls_parcel_universe u
 left join public.mls_listings l on l.id = u.last_id
@@ -426,7 +431,10 @@ select
   -- Both are subsets of membership: 0, or a join is wrong.
   count(*) filter (where has_mailchimp_subscribed and not has_mailchimp) as subscribed_but_not_member,
   count(*) filter (where has_realgeeks_subscribed) as realgeeks_email_ok,
-  count(*) filter (where has_realgeeks_subscribed and not has_realgeeks) as rg_email_ok_but_no_lead
+  count(*) filter (where has_realgeeks_subscribed and not has_realgeeks) as rg_email_ok_but_no_lead,
+  count(*) filter (where owner_lives_elsewhere is true)  as non_owner_occupied,
+  count(*) filter (where owner_lives_elsewhere is false) as owner_occupied,
+  count(*) filter (where owner_lives_elsewhere is null)  as occupancy_not_known
 from public.mls_parcels_mapped
 where postal_code like '92130%'
    or postal_code like '92067%'

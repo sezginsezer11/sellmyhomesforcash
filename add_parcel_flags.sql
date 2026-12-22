@@ -98,7 +98,44 @@ select
   -- What the tests cost, in parcels: 390 have a Real Geeks lead, 338 have one
   -- who has not opted out, 327 survive bad_email, 191 survive the missing
   -- address.
-  (rgs.apn is not null) as has_realgeeks_subscribed
+  (rgs.apn is not null) as has_realgeeks_subscribed,
+
+  -- Owner occupied, or not. THREE states, and the null is the whole point.
+  --
+  -- The rule is copied from farm.v_mail_recipients.owner_lives_elsewhere, the
+  -- one behind the "lives elsewhere" label on the owner panel, so the filter
+  -- and the label can never disagree on screen: take the earliest-filed
+  -- CURRENT owner who has a mailing address, strip the address down to
+  -- letters and digits, and compare it to the property's own address_key.
+  --
+  --   true   mails somewhere else            non owner occupied   3,476
+  --   false  mails to the property itself    owner occupied      11,683
+  --   null   no owner on file at all         not known           16,752
+  --
+  -- The null is NOT coalesced to false anywhere. More than half the farm has
+  -- no owner record, and folding those into "owner occupied" would assert
+  -- something about 16,752 homes that nothing in the data supports.
+  --
+  -- Two inherited quirks, both kept deliberately so this matches the label:
+  --   * 5 parcels have an owner on file with no mailing address. The view's
+  --     `mailing_address_line is not null AND ...` makes those false rather
+  --     than null, which is three-valued logic rather than a decision. Kept,
+  --     because a filter that disagreed with the label on screen is worse
+  --     than 5 parcels sitting in the better-populated bucket.
+  --   * The 17 parcels holding the Airoso owner pileup all read as non owner
+  --     occupied, because the owner that wins the created_at ordering there
+  --     is one of two dozen strangers. They will keep reading that way until
+  --     the APN-resolution fix is decided; see the 21 December investigation.
+  --
+  -- distinct on, not a lateral per parcel: one pass instead of 31,911 index
+  -- lookups. Verified against the view's lateral form on all 15,084 parcels
+  -- it covers, ties included -- 0 disagreements.
+  case
+    when fpk.apn is null then null
+    else (mail.mailing_address_line is not null
+          and regexp_replace(upper(mail.mailing_address_line), '[^A-Z0-9]', '', 'g')
+              <> fpk.address_key)
+  end as owner_lives_elsewhere
 
 from public.mls_parcel_universe u
 left join (
@@ -109,6 +146,16 @@ left join (
 ) rg on rg.apn = u.resolved_apn
 left join (select apn from farm.properties) fp on fp.apn = u.resolved_apn
 left join (select distinct apn from farm.property_owners) po on po.apn = u.resolved_apn
+-- The property row itself, for its address_key: the thing a mailing address is
+-- compared against, and the test for "is there an owner record at all".
+left join farm.properties fpk on fpk.apn = u.resolved_apn
+left join (
+  select distinct on (po2.apn) po2.apn, o.mailing_address_line
+  from farm.property_owners po2
+  join farm.owners o on o.id = po2.owner_id
+  where po2.is_current and o.mailing_address_line is not null
+  order by po2.apn, o.created_at, o.id
+) mail on mail.apn = u.resolved_apn
 left join (
   select
     apn,
@@ -215,6 +262,9 @@ create unique index parcel_flags_group_key on public.parcel_flags (group_key);
 -- email_kinds is filtered with &&, which is what GIN is for. It takes the
 -- "company domain" search from a full scan to a 0.4 ms bitmap scan.
 create index parcel_flags_email_kinds on public.parcel_flags using gin (email_kinds);
+-- Three-way split with a large null bucket, so a plain btree serves all three
+-- of the filter's choices, `is null` included.
+create index parcel_flags_occupancy on public.parcel_flags (owner_lives_elsewhere);
 
 -- Autovacuum does not touch materialized views, so without this the planner
 -- has no statistics at all -- not stale ones, none. Same reason as the
@@ -245,5 +295,12 @@ select
   count(*) filter (where has_mailchimp_open and not has_mailchimp) as opener_but_not_member,
   count(*) filter (where has_mailchimp_subscribed and not has_mailchimp) as subscribed_but_not_member,
   -- An emailable Real Geeks lead is always a Real Geeks lead.
-  count(*) filter (where has_realgeeks_subscribed and not has_realgeeks) as rg_email_ok_but_no_lead
+  count(*) filter (where has_realgeeks_subscribed and not has_realgeeks) as rg_email_ok_but_no_lead,
+  count(*) filter (where owner_lives_elsewhere is true)  as non_owner_occupied,
+  count(*) filter (where owner_lives_elsewhere is false) as owner_occupied,
+  count(*) filter (where owner_lives_elsewhere is null)  as occupancy_not_known,
+  -- Every parcel is in exactly one of the three: this must equal the total.
+  count(*) filter (where owner_lives_elsewhere is true)
+    + count(*) filter (where owner_lives_elsewhere is false)
+    + count(*) filter (where owner_lives_elsewhere is null) as three_buckets_sum
 from public.parcel_flags;

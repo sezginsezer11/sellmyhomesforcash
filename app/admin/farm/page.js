@@ -91,7 +91,7 @@ const EMPTY = {
   // like '40-49', or 'custom' -- and for 'custom' alone, the two boxes below.
   // The band is kept as the band rather than as the numbers it stands for, so
   // the dropdown can show which one is chosen after a reload.
-  scoreBand: '', scoreMin: '', scoreMax: '',
+  scoreBand: '', scoreMin: '', scoreMax: '', occupancy: '',
   // What you have to reach the owner with: any of ['owner','phone','email',
   // 'callable'], or the 'no-' form of the first three. ANDed, so picking phone
   // and email means both.
@@ -234,6 +234,31 @@ function normalizeContacts(prev, next) {
 // 31,492 parcels in the four ZIPs have never been scored, and letting a floor
 // sweep them in would make every option mean "almost everything". A floor
 // matches scored parcels only.
+// Owner occupied, or not. One choice, not a multi-select: a home cannot be
+// both, and two ticks that ANDed to nothing would be a filter that looks set
+// and matches zero.
+//
+// Three states, and the third is the point. The rule is the one the "lives
+// elsewhere" label on the owner panel already uses -- the earliest-filed
+// current owner's mailing address, stripped of punctuation, against the
+// property's own address key -- and it can only answer where there IS an
+// owner on file. 16,752 of the 31,911 parcels have none. Calling those owner
+// occupied, as a two-way split would have to, states something about 16,752
+// homes that nothing in the data supports, so they get their own choice and
+// neither of the other two includes them.
+const OCCUPANCY = [
+  ['', 'Any occupancy'],
+  ['owner', 'Owner occupied'],
+  ['absentee', 'Non owner occupied'],
+  ['unknown', 'Occupancy not known'],
+];
+const OCCUPANCY_TITLES = {
+  '': 'Owner occupied or not, by whether the owner on file mails to the property itself.',
+  owner: 'The owner on file mails to this property, so they appear to live in it. 11,683 parcels.',
+  absentee: 'The owner on file mails somewhere else — the same test as the "lives elsewhere" label on the owner panel. 3,476 parcels. Includes the 17 parcels carrying the Airoso owner pileup, which read as non owner occupied until that is fixed.',
+  unknown: 'No owner on file, so there is nothing to compare. 16,752 parcels — more than half the farm, and the reason this is not a two-way split.',
+};
+
 const SCORE_BANDS = [
   ['', 'Any score'],
   ...Array.from({ length: 9 }, (_, i) => {
@@ -422,6 +447,12 @@ function ParcelFacts({ row }) {
         )}
         {row.has_realgeeks_subscribed && (
           <span className="f-pill on" title="A Real Geeks lead here has not opted out of email and has a working address">Real Geeks email OK</span>
+        )}
+        {row.owner_lives_elsewhere === true && (
+          <span className="f-pill" title="The owner on file mails somewhere else">Non owner occupied</span>
+        )}
+        {row.owner_lives_elsewhere === false && (
+          <span className="f-pill on" title="The owner on file mails to this property">Owner occupied</span>
         )}
         {(row.email_kinds || []).map((k) => (
           <span key={k} className="f-pill" title={'Email address on file: ' + (EMAIL_LABELS[k] || k)}>
@@ -863,6 +894,7 @@ function Table({ token }) {
       if (score.min !== '' && score.min != null) p.set('score_min', String(score.min));
       if (score.max !== '' && score.max != null) p.set('score_max', String(score.max));
     }
+    if (a.occupancy) p.set('occupancy', a.occupancy);
     // Repeated params, not comma-joined — a hand-typed tag may contain a comma.
     for (const t of a.tags) p.append('tag_in', t);
     for (const v of a.leads) p.append('lead', v);
@@ -974,7 +1006,7 @@ function Table({ token }) {
       'last_status', 'last_off_market_date', 'last_list_price', 'total_listings', 'times_sold',
       'seller_score', 'scored_contacts', 'has_mailchimp', 'failed_to_sell', 'has_value_interest',
       'email_kinds', 'has_mailchimp_open', 'has_mailchimp_subscribed',
-      'has_realgeeks_subscribed',
+      'has_realgeeks_subscribed', 'owner_lives_elsewhere',
       'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual', 'lat', 'lng', 'source'];
     const esc = (v) => '"' + (v == null ? '' : String(v).replace(/"/g, '""')) + '"';
     // The ticked rows if any are ticked, otherwise the page you are looking at.
@@ -1162,6 +1194,13 @@ function Table({ token }) {
           onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
         {/* What you hold for the owner: a name, a number, an address to write
             to. Filled by the owner imports on the Upload tab. */}
+        <select className={'f-scoreband' + (draft.occupancy ? ' on' : '')}
+          value={draft.occupancy}
+          title={OCCUPANCY_TITLES[draft.occupancy]}
+          onChange={(e) => set('occupancy')(e.target.value)}>
+          {OCCUPANCY.map(([v, l]) => <option key={v || 'any'} value={v}>{l}</option>)}
+        </select>
+
         <MultiSelect placeholder="Any contact info"
           options={CONTACT_OPTIONS}
           note="Every box you tick must be true — two ticks means both."
