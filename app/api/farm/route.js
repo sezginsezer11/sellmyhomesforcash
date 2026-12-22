@@ -4,7 +4,6 @@ import { farmDb } from '../../../lib/farm/db';
 // Shared with the lead matcher: the same address must resolve to the same
 // parcel during an upload and on screen.
 import { resolveApnsByAddress, apnKey, chunked } from '../../../lib/farm/resolve-apn';
-import { LEAD_SOURCES } from '../../../lib/leadmatch';
 import { parseFarmCsv, summarize, classifyOwner } from '../../../lib/farm/import';
 import { mailingRow, mailingCsv, isMailable } from '../../../lib/mailing-csv';
 import { buildNameIndex, buildExpansion, expand, mailingPersonName }
@@ -98,6 +97,12 @@ const MAPPED_FIELDS = PARCEL_FIELDS +
 // too -- the 42703 the missing column raises is the same code that means
 // "this view is too old", and the two want different answers.
 const SCORE_FIELDS = ',seller_score,scored_contacts';
+
+// The three signals the seller score is built out of, added to the view by
+// add_mls_parcels_mapped_view.sql once add_parcel_mailchimp.sql has made the
+// table the first of them reads. Asked for in the same breath as the score,
+// because they arrive with it and go missing with it.
+const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest';
 
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
@@ -499,10 +504,35 @@ export async function GET(request) {
   // the homes RealScout knows and Real Geeks does not.
   const leadFilter = url.searchParams.getAll('lead').filter(Boolean);
   const wantNoLead = leadFilter.includes('none');
-  const leadSources = leadFilter.filter((v) => LEAD_SOURCES.includes(v));
+
+  // Mailchimp stands beside the two CRMs here: it is another list a person can
+  // already be on. It is NOT in LEAD_SOURCES, because that list drives
+  // lib/leadmatch.js, which rebuilds a source by reading a Supabase table --
+  // and Mailchimp has no table to rebuild from. It is a CSV export matched by
+  // tools/match_mailchimp.cjs. Adding it there would promise a rebuild that
+  // cannot happen.
+  const PRESENCE_COLUMNS = {
+    realscout: 'has_realscout',
+    realgeeks: 'has_realgeeks',
+    mailchimp: 'has_mailchimp',
+  };
+  const presenceNames = Object.keys(PRESENCE_COLUMNS);
+  const leadSources = leadFilter.filter((v) => presenceNames.includes(v));
   const leadExcluded = leadFilter
-    .filter((v) => v.startsWith('-') && LEAD_SOURCES.includes(v.slice(1)))
+    .filter((v) => v.startsWith('-') && presenceNames.includes(v.slice(1)))
     .map((v) => v.slice(1));
+
+  // The two derived signals. Unlike the sources these do not widen each other:
+  // each one narrows, because "listed and didn't sell" OR "asked what it is
+  // worth" is not a question anyone asks -- you want the homes where both
+  // things are true, or one of them, picked deliberately.
+  const SIGNAL_COLUMNS = {
+    failed_listing: 'failed_to_sell',
+    value_interest: 'has_value_interest',
+  };
+  const signalFilter = [...new Set(
+    url.searchParams.getAll('lead').filter((v) => SIGNAL_COLUMNS[v]),
+  )];
 
   // "Whose owner I can actually reach": ?contact=phone&contact=email. ANDed,
   // not ORed -- asking for both means a parcel where you have both, which is
@@ -566,7 +596,7 @@ export async function GET(request) {
     let sel = supabaseAdmin
       .from(table)
       .select(
-        fields || (withMap ? MAPPED_FIELDS + (withScore ? SCORE_FIELDS : '') : PARCEL_FIELDS),
+        fields || (withMap ? MAPPED_FIELDS + (withScore ? SCORE_FIELDS + SIGNAL_FIELDS : '') : PARCEL_FIELDS),
         { count: 'exact' },
       )
       .or(zipFilter);
@@ -642,14 +672,38 @@ export async function GET(request) {
     // matched APNs sent in the URL, which failed the moment there were more
     // than about a thousand of them.
     if (withMap) {
+      // "No lead at all" still means what it has always meant: no RealScout
+      // contact and no Real Geeks lead. Mailchimp is deliberately left out of
+      // it even though it now sits in the same dropdown -- widening this
+      // would quietly change the answer for a filter that is used to pick
+      // homes nobody has been contacted about, and a list built last week
+      // would stop matching. "Not in Mailchimp" is there to add by hand.
+      // Mailchimp and the two signals arrived with the seller score and go
+      // missing with it, so on a view that predates them they are dropped
+      // rather than asked for -- a filter on a column that is not there fails
+      // the whole search, which is a blank page instead of a wrong one.
+      const sources = withScore ? leadSources : leadSources.filter((v) => v !== 'mailchimp');
+      const excluded = withScore ? leadExcluded : leadExcluded.filter((v) => v !== 'mailchimp');
+      const signals = withScore ? signalFilter : [];
+      if (!withScore && (sources.length !== leadSources.length
+          || excluded.length !== leadExcluded.length || signalFilter.length)) {
+        const msg = 'In Mailchimp, "listing that didn\'t sell" and "home value interest" need add_parcel_mailchimp.sql and then add_mls_parcels_mapped_view.sql to be run — they add the columns that answer them. Until then those picks are ignored.';
+        if (!warnings.includes(msg)) warnings.push(msg);
+      }
+
       if (wantNoLead) sel = sel.eq('has_realscout', false).eq('has_realgeeks', false);
-      else if (leadSources.length === 1) sel = sel.eq('has_' + leadSources[0], true);
-      else if (leadSources.length > 1) sel = sel.or('has_realscout.eq.true,has_realgeeks.eq.true');
+      else if (sources.length === 1) sel = sel.eq(PRESENCE_COLUMNS[sources[0]], true);
+      else if (sources.length > 1) {
+        sel = sel.or(sources.map((v) => PRESENCE_COLUMNS[v] + '.eq.true').join(','));
+      }
       // Each exclusion is its own AND: asked for both, a parcel must be in
       // neither, which is what "no lead at all" says in the long way round.
-      for (const s2 of new Set(leadExcluded)) sel = sel.eq('has_' + s2, false);
+      for (const s2 of new Set(excluded)) sel = sel.eq(PRESENCE_COLUMNS[s2], false);
       for (const c of contactFilter) sel = sel.eq(CONTACT_COLUMNS[c], !c.startsWith('no-'));
-    } else if (leadSources.length || leadExcluded.length || wantNoLead || contactFilter.length) {
+      // ANDed, as above: two signals asked for together means both are true.
+      for (const g of signals) sel = sel.eq(SIGNAL_COLUMNS[g], true);
+    } else if (leadSources.length || leadExcluded.length || wantNoLead || contactFilter.length
+               || signalFilter.length) {
       warnings.push('The lead filter needs add_mls_parcels_mapped_view.sql to be run again — it adds the column that answers it.');
     }
 
@@ -875,6 +929,9 @@ export async function GET(request) {
       // for it rather than putting it bottom of a ranking it was never in.
       seller_score: m.seller_score ?? null,
       scored_contacts: m.scored_contacts ?? null,
+      has_mailchimp: m.has_mailchimp === true,
+      failed_to_sell: m.failed_to_sell === true,
+      has_value_interest: m.has_value_interest === true,
       lat: m.best_lat ?? m.lat,
       lng: m.best_lng ?? m.lng,
       owner_names: mail.owner_names || null,

@@ -1,6 +1,7 @@
 -- Run this in Supabase > SQL Editor for the sellmyhomesforcash project.
--- Needs add_mls_parcels_mapped_view.sql to have been run first. Safe to
--- re-run: it only replaces the plain view and re-grants.
+-- Grants the server read access to the scores table. The column on the parcel
+-- list comes from add_mls_parcels_mapped_view.sql; run that after this. Safe
+-- to re-run.
 --
 -- ===== the seller score, on the parcel row =====
 --
@@ -35,75 +36,14 @@ grant select on public.parcel_seller_scores to service_role;
 -- No index is created here: apn is the table's primary key, so the unique
 -- index behind it is already the one this join uses.
 
--- CREATE OR REPLACE, not DROP: the two score columns go on the end, which is
--- the one change Postgres will make to a view in place. Dropping it would
--- leave a window -- however short -- where the Main Database has no list to
--- read, and would take the grants with it.
+-- The column itself comes from add_mls_parcels_mapped_view.sql, which is the
+-- one place the view is defined. Re-run that file after this one.
 --
--- Everything above the score columns is add_mls_parcels_mapped_view.sql's
--- definition, unchanged. That file carries the same join now, so re-running
--- it does not undo this.
-create or replace view public.mls_parcels_mapped
-with (security_invoker = true) as
-select
-  u.group_key, u.apn_normalized, u.resolved_apn, u.parcel_source,
-  coalesce(l.flagged, false) as flagged,
-  coalesce(l.starred, false) as starred,
-  l.tag,
-  u.last_id, u.last_mls_number,
-  u.address, u.postal_code,
-  u.community_name, u.subdivision, u.neighborhood, u.mls_area,
-  u.property_sub_type,
-  u.beds_total, u.baths_total, u.living_area, u.lot_size_sqft, u.year_built,
-  u.last_status, u.last_list_price, u.last_current_price, u.last_close_price,
-  u.original_list_price, u.last_off_market_date,
-  (current_date - u.last_off_market_date) as days_since_off_market,
-  u.total_listings, u.times_listed_without_selling, u.times_sold, u.last_close_date,
-  u.lat, u.lng,
-  u.elementary_school, u.middle_school, u.high_school,
-  u.hoa_fee, u.hoa_fee_frequency, u.hoa_fee_2, u.hoa_fee_2_frequency,
-  u.mello_roos_annual, u.hoa_mello_source_mls,
-  nullif(pc.community, '') as map_community,
-  nullif(pc.area, '')      as map_area,
-  (pc.apn is not null)     as map_tested,
-  pc.coord_source          as map_coord_source,
-  coalesce(pc.lat, u.lat) as best_lat,
-  coalesce(pc.lng, u.lng) as best_lng,
-  (rs.apn is not null) as has_realscout,
-  (rg.apn is not null) as has_realgeeks,
-  (fp.apn is not null) as in_homeowner_db,
-  (po.apn is not null) as has_owner,
-  (ph.apn is not null) as has_phone,
-  (em.apn is not null) as has_email,
-  (cp.apn is not null) as has_callable_phone,
-
-  -- Null where nobody has scored the parcel. Never coalesced to 0.
-  ss.seller_score,
-  ss.scored_contacts
-from public.mls_parcel_universe u
-left join public.mls_listings l on l.id = u.last_id
-left join public.parcel_communities pc on pc.apn = u.resolved_apn
-left join (
-  select distinct apn from public.lead_parcel_matches where source = 'realscout'
-) rs on rs.apn = u.resolved_apn
-left join (
-  select distinct apn from public.lead_parcel_matches where source = 'realgeeks'
-) rg on rg.apn = u.resolved_apn
-left join (select apn from farm.properties) fp on fp.apn = u.resolved_apn
-left join (select distinct apn from farm.property_owners) po on po.apn = u.resolved_apn
-left join (
-  select distinct apn from farm.owner_contacts where kind = 'phone' and apn is not null
-) ph on ph.apn = u.resolved_apn
-left join (
-  select distinct apn from farm.owner_contacts where kind = 'email' and apn is not null
-) em on em.apn = u.resolved_apn
-left join (
-  select distinct apn from farm.owner_contacts
-  where kind = 'phone' and apn is not null and not dnc
-) cp on cp.apn = u.resolved_apn
-left join public.parcel_seller_scores ss on ss.apn = u.resolved_apn;
-
-grant select on public.mls_parcels_mapped to service_role;
+-- It used to be redefined here as well, so that this file could stand alone.
+-- Two copies of a sixty-line view is how the copies drift apart, and the
+-- second one landed the day a third column was added -- so there is one
+-- definition now, and this file does the one thing the other cannot: the
+-- grant above, without which every score reads as blank.
 
 -- Check: how the four ZIPs fall into the bands the filter offers.
 select

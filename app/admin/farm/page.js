@@ -196,23 +196,62 @@ function scoreQuery(f) {
   return {};
 }
 
+// Three lists a person can already be on, and two things they have done.
+//
+// The lists widen each other, as they always have: asking for a RealScout
+// contact and a Mailchimp member gives you either. The two signals narrow --
+// picked with anything else they are an extra condition, not an alternative --
+// because "didn't sell, or asked what it's worth" is not a list anyone wants,
+// while "didn't sell AND is on the email list" very much is.
+//
+// "No lead at all" still means no RealScout contact and no Real Geeks lead,
+// exactly as before. Mailchimp is not folded into it: that filter is used to
+// find homes nobody has been contacted about, and quietly widening it would
+// change the answer for searches already in use. "Not in Mailchimp" sits
+// right there to add by hand.
 const LEAD_OPTIONS = [
   { value: 'realscout', label: 'Has a RealScout contact' },
   { value: 'realgeeks', label: 'Has a Real Geeks lead' },
+  { value: 'mailchimp', label: 'In Mailchimp' },
   { value: '-realscout', label: 'Not in RealScout' },
   { value: '-realgeeks', label: 'Not in Real Geeks' },
+  { value: '-mailchimp', label: 'Not in Mailchimp' },
   { value: 'none', label: 'No lead at all' },
+  { value: 'failed_listing', label: "Listing that didn't sell" },
+  { value: 'value_interest', label: 'Home value interest' },
 ];
+
+// What each one means, where there is room to say it. The two signals need it
+// most: both are a claim about this owner rather than about the house.
+const LEAD_TITLES = {
+  mailchimp: 'Someone in the Mailchimp audience matched this parcel — by an owner email on file, or by their own address. Subscribed, unsubscribed and cleaned all count as being in the audience.',
+  '-mailchimp': 'Nobody in the Mailchimp audience matched this parcel.',
+  none: 'No RealScout contact and no Real Geeks lead. Mailchimp is not counted here — add "Not in Mailchimp" as well if you want homes on none of the three.',
+  failed_listing: "Listed and did not sell since the owner bought it: expired, canceled or withdrawn after the last recorded purchase. A listing that failed under a previous owner doesn't count.",
+  value_interest: 'Someone matched to this parcel asked what it is worth — a RealScout home report view, or a Real Geeks valuation request.',
+};
+
+// Which picks are a claim about what the owner DID rather than about which
+// list they are on. These contradict nothing, so they survive every rule
+// below: "no lead at all" and "listed and didn't sell" together is one of the
+// most useful searches on this page -- a home that failed to sell and that
+// nobody has contacted since.
+const LEAD_SIGNALS = ['failed_listing', 'value_interest'];
 
 // Keep the picks from contradicting each other: a parcel cannot both have a
 // RealScout contact and not have one, and "No lead at all" already says
-// everything the others could. Resolved in favour of what was just clicked, so
-// clicking never does nothing.
+// everything the other list-membership picks could. Resolved in favour of what
+// was just clicked, so clicking never does nothing.
 function normalizeLeads(prev, next) {
   const added = next.filter((v) => !prev.includes(v));
-  if (added.includes('none')) return ['none'];
-  let out = added.length ? next.filter((v) => v !== 'none') : next;
+  const signals = next.filter((v) => LEAD_SIGNALS.includes(v));
+  // Clicking "No lead at all" clears the other lists, but not the signals.
+  if (added.includes('none')) return ['none', ...signals];
+  let out = added.some((a) => !LEAD_SIGNALS.includes(a))
+    ? next.filter((v) => v !== 'none')
+    : next;
   for (const a of added) {
+    if (LEAD_SIGNALS.includes(a)) continue;
     const opposite = a.startsWith('-') ? a.slice(1) : '-' + a;
     out = out.filter((v) => v !== opposite);
   }
@@ -296,6 +335,17 @@ function ParcelFacts({ row }) {
         {row.never_listed && <span className="f-pill">Never listed</span>}
         {row.has_realscout && <span className="f-pill on">RealScout contact</span>}
         {row.has_realgeeks && <span className="f-pill on">Real Geeks lead</span>}
+        {row.has_mailchimp && <span className="f-pill on" title="Matched to someone in the Mailchimp audience">In Mailchimp</span>}
+        {row.failed_to_sell && (
+          <span className="f-pill warn" title="Expired, canceled or withdrawn since the owner bought it">
+            Didn&rsquo;t sell
+          </span>
+        )}
+        {row.has_value_interest && (
+          <span className="f-pill on" title="Viewed a RealScout home report, or asked Real Geeks what it is worth">
+            Asked what it&rsquo;s worth
+          </span>
+        )}
       </div>
     </>
   );
@@ -477,7 +527,7 @@ function TypedDateInput({ value, onChange, title }) {
 
 // Checkbox list in a popover — several communities, schools or statuses at
 // once, which a <select> can't do without becoming a multi-line box.
-function MultiSelect({ placeholder, options, selected, onChange, pending, error }) {
+function MultiSelect({ placeholder, options, selected, onChange, pending, error, titles }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const ref = useRef(null);
@@ -526,7 +576,7 @@ function MultiSelect({ placeholder, options, selected, onChange, pending, error 
           {selected.length > 0 && <button type="button" className="f-multiselectclear" onClick={() => onChange([])}>Clear</button>}
           {filteredOptions.length === 0 && options.length > 0 && <div className="f-multiselectempty">No matches.</div>}
           {filteredOptions.map((o) => (
-            <label key={o.value} className="f-multiselectopt">
+            <label key={o.value} className="f-multiselectopt" title={titles?.[o.value]}>
               <input type="checkbox" checked={selected.includes(o.value)} onChange={() => toggle(o.value)} />
               {o.label}
             </label>
@@ -824,7 +874,7 @@ function Table({ token }) {
       'mail_address_line', 'mail_city', 'mail_state', 'mail_zip', 'owner_lives_elsewhere',
       'beds', 'baths', 'living_sqft', 'lot_sqft', 'year_built', 'last_sale_date', 'last_sale_price',
       'last_status', 'last_off_market_date', 'last_list_price', 'total_listings', 'times_sold',
-      'seller_score', 'scored_contacts',
+      'seller_score', 'scored_contacts', 'has_mailchimp', 'failed_to_sell', 'has_value_interest',
       'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual', 'lat', 'lng', 'source'];
     const esc = (v) => '"' + (v == null ? '' : String(v).replace(/"/g, '""')) + '"';
     // The ticked rows if any are ticked, otherwise the page you are looking at.
@@ -1006,6 +1056,7 @@ function Table({ token }) {
             lookup rather than something computed per search. */}
         <MultiSelect placeholder="Any lead"
           options={LEAD_OPTIONS}
+          titles={LEAD_TITLES}
           selected={draft.leads}
           onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
         {/* What you hold for the owner: a name, a number, an address to write

@@ -63,6 +63,17 @@
 --   seller_score   the parcel's seller score, 0-100, and the number of
 --   scored_contacts contacts it was worked out from. Null for a parcel nobody
 --                  has scored -- not zero.
+--   has_mailchimp  whether anyone in the Mailchimp audience matched this
+--                  parcel, by owner email or by their own address.
+--   failed_to_sell whether this home was listed and did not sell SINCE the
+--                  owner bought it -- expired, canceled or withdrawn after the
+--                  last recorded purchase. A listing that failed under the
+--                  previous owner says nothing about this one, which is why
+--                  times_listed_without_selling (every episode, ever) is a
+--                  different and much blunter number.
+--   has_value_interest  whether someone matched to this parcel has asked what
+--                  it is worth: a RealScout home report view, or a Real Geeks
+--                  valuation request.
 --
 -- The MLS's own community_name / subdivision / neighborhood / mls_area come
 -- through unchanged. They are kept for searching and for the back end, and are
@@ -276,10 +287,30 @@ select
 
   -- How likely this owner is to sell, scored elsewhere and stored per APN.
   -- Null where nobody has scored the parcel -- which is most of them, and is
-  -- not the same thing as a score of zero. See add_parcel_seller_scores.sql,
-  -- which carries this same join so either file can be run on its own.
+  -- not the same thing as a score of zero.
   ss.seller_score,
-  ss.scored_contacts
+  ss.scored_contacts,
+
+  -- Already on the email list. Any status counts as membership; the status
+  -- itself is on parcel_mailchimp_members for anything that needs to tell an
+  -- unsubscribe from a live subscriber.
+  (mc.apn is not null) as has_mailchimp,
+
+  -- Tried to sell since buying, and failed. Both halves of the comparison come
+  -- out of one pass over the listing episodes: the last purchase, and the last
+  -- failed exit. If the last failure is more recent than the last purchase,
+  -- the owner on title now is the one who could not sell.
+  --
+  -- A parcel with failures and no recorded sale at all counts too: the MLS
+  -- has no purchase for it, so the attempt is the only thing known, and it
+  -- belongs to whoever owns it.
+  (ep.last_failed is not null
+     and (ep.bought_on is null or ep.last_failed > ep.bought_on)) as failed_to_sell,
+
+  -- Asked what the home is worth. A different question from "is a lead
+  -- attached to this parcel": plenty of contacts are attached because they
+  -- bought through you, and never asked about value since.
+  (vi.apn is not null) as has_value_interest
 from public.mls_parcel_universe u
 left join public.mls_listings l on l.id = u.last_id
 left join public.parcel_communities pc on pc.apn = u.resolved_apn
@@ -301,7 +332,43 @@ left join (
   select distinct apn from farm.owner_contacts
   where kind = 'phone' and apn is not null and not dnc
 ) cp on cp.apn = u.resolved_apn
-left join public.parcel_seller_scores ss on ss.apn = u.resolved_apn;
+left join public.parcel_seller_scores ss on ss.apn = u.resolved_apn
+left join (
+  select distinct apn from public.parcel_mailchimp_members
+) mc on mc.apn = u.resolved_apn
+-- One grouped pass over every episode, not two. Written first as two
+-- subqueries -- the last purchase, and the failed exits -- it scanned
+-- mls_listings twice and hash-joined the results, and that pair was by far
+-- the largest node in the plan. Folded into one aggregate with FILTER it
+-- returns the identical 2,161 parcels (checked against the two-subquery
+-- version row for row) from a single scan. Steady-state searches measure
+-- 400-900 ms either way; this is the version that does not scan the sold
+-- episodes a second time, against a database that gives up at eight seconds.
+left join (
+  select
+    group_key,
+    max(close_date) filter (where status_normalized = 'sold') as bought_on,
+    max(off_market_date) filter (
+      where status_normalized in ('expired','canceled','withdrawn')
+    ) as last_failed
+  from public.mls_listings
+  group by group_key
+) ep on ep.group_key = u.group_key
+-- Joined on group_key rather than the APN, because a listing episode is keyed
+-- by group_key. The county half of the universe keys on its APN and matches
+-- nothing here, which is the right answer: a home the MLS has never seen has
+-- never failed to sell on it either.
+left join (
+  select distinct m.apn
+  from public.lead_parcel_matches m
+  join public.realscout_activity a on a.contact_id = m.lead_id
+  where m.source = 'realscout' and a.action = 'home_report_view'
+  union
+  select distinct m.apn
+  from public.lead_parcel_matches m
+  join public.realgeeks_leads g on g.id = m.lead_id
+  where m.source = 'realgeeks' and g.last_valuation_at is not null
+) vi on vi.apn = u.resolved_apn;
 
 -- "Automatically expose new tables" is off, so a new view arrives with no
 -- grants at all and the API answers 42501. Server only, as everywhere else.
@@ -311,6 +378,7 @@ grant select on public.mls_parcel_universe to service_role;
 -- the reader needs its own grant. Without this the API answers 42501, which
 -- reads on screen as "no parcel has a score".
 grant select on public.parcel_seller_scores to service_role;
+grant select on public.parcel_mailchimp_members to service_role;
 
 -- ===== 3. rebuilding it =====
 --
@@ -352,7 +420,10 @@ select
   count(*) filter (where has_email)               as with_an_email,
   count(*) filter (where has_realscout)           as with_a_realscout_contact,
   count(*) filter (where has_realgeeks)           as with_a_realgeeks_lead,
-  count(*) filter (where seller_score is not null) as with_a_seller_score
+  count(*) filter (where seller_score is not null) as with_a_seller_score,
+  count(*) filter (where has_mailchimp)           as in_mailchimp,
+  count(*) filter (where failed_to_sell)          as failed_to_sell,
+  count(*) filter (where has_value_interest)      as asked_what_it_is_worth
 from public.mls_parcels_mapped
 where postal_code like '92130%'
    or postal_code like '92067%'
