@@ -60,6 +60,9 @@
 --   has_realscout  whether a lead of that source has been matched to this
 --   has_realgeeks  parcel. A column rather than a list of APNs in a URL:
 --                  1,321 of those is a 17 KB URL and the request fails.
+--   seller_score   the parcel's seller score, 0-100, and the number of
+--   scored_contacts contacts it was worked out from. Null for a parcel nobody
+--                  has scored -- not zero.
 --
 -- The MLS's own community_name / subdivision / neighborhood / mls_area come
 -- through unchanged. They are kept for searching and for the back end, and are
@@ -269,7 +272,14 @@ select
   (em.apn is not null) as has_email,
   -- A number nobody is allowed to call is not a number you can call. 44,381 of
   -- the first owner file's phone numbers came marked Public DNC.
-  (cp.apn is not null) as has_callable_phone
+  (cp.apn is not null) as has_callable_phone,
+
+  -- How likely this owner is to sell, scored elsewhere and stored per APN.
+  -- Null where nobody has scored the parcel -- which is most of them, and is
+  -- not the same thing as a score of zero. See add_parcel_seller_scores.sql,
+  -- which carries this same join so either file can be run on its own.
+  ss.seller_score,
+  ss.scored_contacts
 from public.mls_parcel_universe u
 left join public.mls_listings l on l.id = u.last_id
 left join public.parcel_communities pc on pc.apn = u.resolved_apn
@@ -290,12 +300,17 @@ left join (
 left join (
   select distinct apn from farm.owner_contacts
   where kind = 'phone' and apn is not null and not dnc
-) cp on cp.apn = u.resolved_apn;
+) cp on cp.apn = u.resolved_apn
+left join public.parcel_seller_scores ss on ss.apn = u.resolved_apn;
 
 -- "Automatically expose new tables" is off, so a new view arrives with no
 -- grants at all and the API answers 42501. Server only, as everywhere else.
 grant select on public.mls_parcels_mapped to service_role;
 grant select on public.mls_parcel_universe to service_role;
+-- The scores table is read through the view above, and security_invoker means
+-- the reader needs its own grant. Without this the API answers 42501, which
+-- reads on screen as "no parcel has a score".
+grant select on public.parcel_seller_scores to service_role;
 
 -- ===== 3. rebuilding it =====
 --
@@ -336,7 +351,8 @@ select
   count(*) filter (where has_callable_phone)      as with_a_callable_phone,
   count(*) filter (where has_email)               as with_an_email,
   count(*) filter (where has_realscout)           as with_a_realscout_contact,
-  count(*) filter (where has_realgeeks)           as with_a_realgeeks_lead
+  count(*) filter (where has_realgeeks)           as with_a_realgeeks_lead,
+  count(*) filter (where seller_score is not null) as with_a_seller_score
 from public.mls_parcels_mapped
 where postal_code like '92130%'
    or postal_code like '92067%'

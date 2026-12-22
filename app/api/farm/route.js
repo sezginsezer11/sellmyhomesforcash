@@ -91,6 +91,14 @@ const MAPPED_FIELDS = PARCEL_FIELDS +
   ',has_realscout,has_realgeeks,parcel_source' +
   ',in_homeowner_db,has_owner,has_phone,has_email,has_callable_phone';
 
+// The seller score and the number of contacts it was worked out from, added
+// to the view by add_parcel_seller_scores.sql. Asked for separately so that a
+// view which predates that file costs a clear warning rather than dropping the
+// page back to the unjoined parcel list, which would lose Community and Area
+// too -- the 42703 the missing column raises is the same code that means
+// "this view is too old", and the two want different answers.
+const SCORE_FIELDS = ',seller_score,scored_contacts';
+
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
 // dates are nearly always wanted largest or most recent first.
@@ -115,6 +123,11 @@ const SORTABLE = {
   sale_price:   { col: 'last_close_price',     asc: false },
   off_market:   { col: 'last_off_market_date', asc: false },
   times_listed: { col: 'total_listings',       asc: false },
+  // Highest first: the point of the score is who to call, and nobody opens
+  // this column to find the least likely seller. Parcels with no score sort
+  // last either way -- nullsFirst is false on every order below -- so an
+  // unscored home never takes a place at the top it has not earned.
+  seller_score: { col: 'seller_score',         asc: false },
 };
 
 // Read every parcel in the four ZIPs in pages, with a stable order. Without an
@@ -506,6 +519,23 @@ export async function GET(request) {
   };
   const contactFilter = [...new Set(url.searchParams.getAll('contact').filter((v) => CONTACT_COLUMNS[v]))];
 
+  // The seller score: ?score_min= and ?score_max= are an inclusive band, and
+  // ?score=none asks for the parcels nobody has scored. A band and "no score"
+  // are different questions -- a score of 0 is a judgement, no score is the
+  // absence of one -- so "none" wins and the bounds are ignored with it.
+  //
+  // Read as numbers here rather than passed through as text: 'score_min=abc'
+  // would otherwise reach PostgREST as a comparison against a non-number and
+  // come back as a 400 the screen has no better word for than "Request
+  // failed". Anything that is not a number is simply no bound.
+  const wantNoScore = url.searchParams.get('score') === 'none';
+  const scoreNum = (v) => {
+    const n = Number(v);
+    return v !== null && v !== '' && Number.isFinite(n) ? Math.round(n) : null;
+  };
+  const scoreMin = wantNoScore ? null : scoreNum(url.searchParams.get('score_min'));
+  const scoreMax = wantNoScore ? null : scoreNum(url.searchParams.get('score_max'));
+
   const warnings = [];
 
   // "Within any of these lists" resolves to a union of group_keys up front, so
@@ -528,10 +558,17 @@ export async function GET(request) {
   }
 
   // ---- the parcel page, filtered and counted by the database ----
-  const build = (table, withMap, fields) => {
+  //
+  // withScore says whether the view in front of us carries the seller score.
+  // It is a separate flag from withMap because the two can fail apart: the
+  // mapped view can exist and still predate add_parcel_seller_scores.sql.
+  const build = (table, withMap, fields, withScore = withMap) => {
     let sel = supabaseAdmin
       .from(table)
-      .select(fields || (withMap ? MAPPED_FIELDS : PARCEL_FIELDS), { count: 'exact' })
+      .select(
+        fields || (withMap ? MAPPED_FIELDS + (withScore ? SCORE_FIELDS : '') : PARCEL_FIELDS),
+        { count: 'exact' },
+      )
       .or(zipFilter);
 
     // The community and area filters read the map, the same column the table
@@ -616,6 +653,26 @@ export async function GET(request) {
       warnings.push('The lead filter needs add_mls_parcels_mapped_view.sql to be run again — it adds the column that answers it.');
     }
 
+    // The seller score, filtered by the database like every other column, so
+    // the match count, the pager and the mailing list all describe the same
+    // set of homes.
+    if (withScore) {
+      // `is null` rather than a 0, because they are not the same thing: 7
+      // parcels in the farm scored under 10, and 28,528 have never been
+      // scored at all. A band must not sweep the second group in.
+      if (wantNoScore) sel = sel.is('seller_score', null);
+      else {
+        if (scoreMin !== null) sel = sel.gte('seller_score', scoreMin);
+        if (scoreMax !== null) sel = sel.lte('seller_score', scoreMax);
+      }
+    } else if (wantNoScore || scoreMin !== null || scoreMax !== null) {
+      // Said once, however many times this builder runs. The mailing export
+      // calls it once per thousand parcels, and fifty copies of one sentence
+      // is a header the browser refuses rather than a warning anyone reads.
+      const msg = 'The seller score filter needs add_parcel_seller_scores.sql to be run in the Supabase SQL editor — it adds the column that answers it. Until then it is ignored, and these results are NOT filtered by score.';
+      if (!warnings.includes(msg)) warnings.push(msg);
+    }
+
     if (q) {
       const digits = q.replace(/\D/g, '');
       const terms = [
@@ -639,6 +696,9 @@ export async function GET(request) {
     let sortCol = SORTABLE[sortKey].col;
     // Nothing to sort by until the view exists.
     if (!withMap && sortCol.startsWith('map_')) sortCol = 'address';
+    // Same for the score: sorting by a column this view has not got would
+    // fail the whole query, and a list in the wrong order beats no list.
+    if (!withScore && sortCol === 'seller_score') sortCol = 'address';
     // Sorting by APN should put a recovered APN where it belongs, not with the
     // blanks at the end.
     if (withMap && sortCol === 'apn_normalized') sortCol = 'resolved_apn';
@@ -686,14 +746,27 @@ export async function GET(request) {
   let parcels = [];
   let matched = 0;
   let usedMap = true;
+  let usedScore = true;
   {
     let { data, count, error } = await build('mls_parcels_mapped', true).range(offset, offset + limit - 1);
+
+    // A view that predates add_parcel_seller_scores.sql has every other column
+    // this page needs and only wants the score dropped. Tried first, because
+    // falling straight through to the unjoined list would throw away Community
+    // and Area as well for the sake of one missing column.
+    if (error && error.code === '42703') {
+      usedScore = false;
+      warnings.push('Seller score is not joined yet: run add_parcel_seller_scores.sql in the Supabase SQL editor. Until then the column is blank and cannot be filtered or sorted.');
+      ({ data, count, error } = await build('mls_parcels_mapped', true, null, false)
+        .range(offset, offset + limit - 1));
+    }
 
     // The joined view may not exist yet. Fall back to the plain parcel view so
     // the page still works, and say plainly what is missing — but never fill
     // the community in from MLS text to cover the gap.
     if (error && (error.code === '42P01' || error.code === 'PGRST205' || error.code === '42703')) {
       usedMap = false;
+      usedScore = false;
       warnings.push('Community and Area are not joined yet: run add_mls_parcels_mapped_view.sql in the Supabase SQL editor. Until then they cannot be sorted or filtered.');
       ({ data, count, error } = await build('mls_parcels', false).range(offset, offset + limit - 1));
     }
@@ -798,6 +871,10 @@ export async function GET(request) {
       has_phone: m.has_phone === true,
       has_email: m.has_email === true,
       has_callable_phone: m.has_callable_phone === true,
+      // Null, not 0, for a parcel nobody has scored: the screen shows a dash
+      // for it rather than putting it bottom of a ranking it was never in.
+      seller_score: m.seller_score ?? null,
+      scored_contacts: m.scored_contacts ?? null,
       lat: m.best_lat ?? m.lat,
       lng: m.best_lng ?? m.lng,
       owner_names: mail.owner_names || null,
@@ -845,7 +922,9 @@ export async function GET(request) {
     zips: ZIPS,
     sort: sortKey,
     dir: ascending ? 'asc' : 'desc',
-    sortable: Object.keys(SORTABLE),
+    // Only the columns this view can actually order by. The screen greys the
+    // rest rather than offering a click that would come back as an error.
+    sortable: Object.keys(SORTABLE).filter((k) => usedScore || k !== 'seller_score'),
     warnings,
   });
 }
@@ -895,9 +974,19 @@ async function mailingExport(build, warnings, picked) {
   } else {
     // ---- which parcels, in the same order the table shows them ----
     let usedMap = true;
+    let usedScore = true;
     let first = await build('mls_parcels_mapped', true, MAIL_FIELDS).range(0, 999);
+    // The score is a filter here, not a column -- the file is six columns and
+    // never carries it -- so an old view costs the filter, not the export.
+    // Retried without it rather than dropping to the unmapped list, which
+    // would also lose the community filter the search was built on.
+    if (first.error && first.error.code === '42703') {
+      usedScore = false;
+      first = await build('mls_parcels_mapped', true, MAIL_FIELDS, false).range(0, 999);
+    }
     if (first.error && ['42P01', 'PGRST205', '42703'].includes(first.error.code)) {
       usedMap = false;
+      usedScore = false;
       first = await build('mls_parcels', false, 'apn_normalized,group_key').range(0, 999);
     }
     if (first.error) {
@@ -911,7 +1000,7 @@ async function mailingExport(build, warnings, picked) {
     const starts = [];
     for (let from = 1000; from < wanted; from += 1000) starts.push(from);
     const rest = await Promise.all(
-      starts.map((from) => build(table, usedMap, fields).range(from, from + 999)),
+      starts.map((from) => build(table, usedMap, fields, usedScore).range(from, from + 999)),
     );
     const failed = rest.find((r) => r.error);
     if (failed) {

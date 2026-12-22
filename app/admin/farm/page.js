@@ -59,6 +59,10 @@ const SOURCES = [
 const COLUMNS = [
   ['address', 'Address', 'f-addr'],
   ['apn', 'APN', null],
+  // Near the front rather than out at the end with "In database": it is a
+  // column you sort by and then read down, which you cannot do if it sits
+  // past fourteen others off the right-hand edge.
+  ['seller_score', 'Seller score', 'f-r'],
   [null, 'Owner', null],
   [null, 'Mailing address', null],
   ['community', 'Community', null],
@@ -83,6 +87,11 @@ const EMPTY = {
   zip: '', areas: [], statuses: [], offFrom: '', offTo: '', priceMin: '', priceMax: '',
   sqftMin: '', sqftMax: '', beds: '', baths: '', builtFrom: '', builtTo: '',
   subTypes: [], lists: [], tags: [], source: 'all',
+  // The seller score. One of '' (any), 'none' (nobody has scored it), a band
+  // like '40-49', or 'custom' -- and for 'custom' alone, the two boxes below.
+  // The band is kept as the band rather than as the numbers it stands for, so
+  // the dropdown can show which one is chosen after a reload.
+  scoreBand: '', scoreMin: '', scoreMax: '',
   // What you have to reach the owner with: any of ['owner','phone','email',
   // 'callable'], or the 'no-' form of the first three. ANDed, so picking phone
   // and email means both.
@@ -152,6 +161,38 @@ function normalizeContacts(prev, next) {
     if (a === 'phone') out = out.filter((v) => v !== 'callable');
   }
   return out;
+}
+
+// Ten-point bands, as asked for, with the top one running 90-100 so that a
+// perfect score has somewhere to land. Today's scores run 6 to 82, so the
+// highest band matches nothing yet -- it is offered anyway, because the band
+// that is empty this month is the one a rescore fills.
+//
+// 'none' is its own answer and not the bottom of the scale: 28,528 of the
+// 31,492 parcels in the four ZIPs have never been scored, and sweeping them
+// into "0-9" would turn the lowest band into "almost everything".
+const SCORE_BANDS = [
+  ['', 'Any score'],
+  ...Array.from({ length: 10 }, (_, i) => {
+    const lo = i * 10;
+    const hi = lo === 90 ? 100 : lo + 9;
+    return [`${lo}-${hi}`, `${lo}-${hi}`];
+  }),
+  ['custom', 'Custom…'],
+  ['none', 'No score'],
+];
+
+// What a chosen band asks the server for. The two boxes are only read for
+// 'custom'; a band carries its own numbers, so the one cannot contradict the
+// other.
+function scoreQuery(f) {
+  if (f.scoreBand === 'none') return { none: true };
+  if (f.scoreBand === 'custom') return { min: f.scoreMin, max: f.scoreMax };
+  if (f.scoreBand) {
+    const [lo, hi] = f.scoreBand.split('-');
+    return { min: lo, max: hi };
+  }
+  return {};
 }
 
 const LEAD_OPTIONS = [
@@ -242,6 +283,13 @@ function ParcelFacts({ row }) {
         <div><dt>Sale price</dt><dd>{fmtMoney(row.last_sale_price)}</dd></div>
         <div><dt>MLS status</dt><dd>{STATUS_LABEL[row.last_status] || (row.last_status || 'Never listed')}</dd></div>
         <div><dt>Times listed</dt><dd>{row.total_listings ?? '—'}</dd></div>
+        <div>
+          <dt>Seller score</dt>
+          <dd>{row.seller_score == null ? '—'
+            : row.scored_contacts
+              ? `${row.seller_score} · ${fmtNum(row.scored_contacts)} contact${row.scored_contacts === 1 ? '' : 's'}`
+              : String(row.seller_score)}</dd>
+        </div>
       </dl>
       <div className="f-drawertags">
         {row.never_listed && <span className="f-pill">Never listed</span>}
@@ -658,6 +706,15 @@ function Table({ token }) {
       filter_list_id: a.lists.join(','),
       source: a.source, sort,
     });
+    // The score, as the server asks for it: an inclusive band, or "the ones
+    // nobody has scored". A band chosen and then left blank in the Custom
+    // boxes sends no bound at all rather than a 0, which would be a filter.
+    const score = scoreQuery(a);
+    if (score.none) p.set('score', 'none');
+    else {
+      if (score.min !== '' && score.min != null) p.set('score_min', String(score.min));
+      if (score.max !== '' && score.max != null) p.set('score_max', String(score.max));
+    }
     // Repeated params, not comma-joined — a hand-typed tag may contain a comma.
     for (const t of a.tags) p.append('tag_in', t);
     for (const v of a.leads) p.append('lead', v);
@@ -733,9 +790,13 @@ function Table({ token }) {
       : []),
   ];
 
+  // scoreMin and scoreMax are left out on purpose: they are the Custom band's
+  // own two boxes, and scoreBand already counts that choice. Counting all
+  // three would report "3 filters on" for one filter.
   const activeCount = Object.keys(EMPTY).filter((k) => {
     const v = applied[k];
     if (k === 'source') return v !== 'all';
+    if (k === 'scoreMin' || k === 'scoreMax') return false;
     return Array.isArray(v) ? v.length > 0 : !!v;
   }).length;
 
@@ -762,6 +823,7 @@ function Table({ token }) {
       'mail_address_line', 'mail_city', 'mail_state', 'mail_zip', 'owner_lives_elsewhere',
       'beds', 'baths', 'living_sqft', 'lot_sqft', 'year_built', 'last_sale_date', 'last_sale_price',
       'last_status', 'last_off_market_date', 'last_list_price', 'total_listings', 'times_sold',
+      'seller_score', 'scored_contacts',
       'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual', 'lat', 'lng', 'source'];
     const esc = (v) => '"' + (v == null ? '' : String(v).replace(/"/g, '""')) + '"';
     // The ticked rows if any are ticked, otherwise the page you are looking at.
@@ -951,6 +1013,34 @@ function Table({ token }) {
           options={CONTACT_OPTIONS}
           selected={draft.contacts}
           onChange={(v) => set('contacts')(normalizeContacts(draft.contacts, v))} />
+        {/* How likely the owner is to sell, 0-100. Beside the lead and contact
+            filters because it answers the same question they do: who is worth
+            the call. */}
+        <span className="f-scorefield">
+          <select className={'f-scoreband' + (draft.scoreBand ? ' on' : '')}
+            value={draft.scoreBand}
+            title="Seller score, 0-100. 2,956 parcels have one; the rest have none, which is not a zero."
+            onChange={(e) => {
+              const v = e.target.value;
+              // Leaving Custom throws its two boxes away rather than keeping
+              // numbers that are no longer being asked for: a stale 40 in a
+              // hidden box is how a search quietly stops matching.
+              setDraft((d) => ({ ...d, scoreBand: v, ...(v === 'custom' ? {} : { scoreMin: '', scoreMax: '' }) }));
+            }}>
+            {SCORE_BANDS.map(([v, l]) => <option key={v || 'any'} value={v}>{v && v !== 'custom' && v !== 'none' ? `Score ${l}` : l}</option>)}
+          </select>
+          {draft.scoreBand === 'custom' && (
+            <span className="f-scorerange">
+              <input className="f-scorenum" type="number" min="0" max="100" placeholder="Min"
+                title="Lowest score to include (inclusive). Leave blank for no floor."
+                value={draft.scoreMin} onChange={(e) => set('scoreMin')(e.target.value)} />
+              <span>to</span>
+              <input className="f-scorenum" type="number" min="0" max="100" placeholder="Max"
+                title="Highest score to include (inclusive). Leave blank for no ceiling."
+                value={draft.scoreMax} onChange={(e) => set('scoreMax')(e.target.value)} />
+            </span>
+          )}
+        </span>
 
         <button className="f-searchbtn" type="submit" disabled={loading}>
           {loading ? 'Searching…' : 'Search'}
@@ -1051,6 +1141,17 @@ function Table({ token }) {
                       </button>
                     </td>
                     <td className={'f-mono' + (r.apn ? '' : ' f-noapn')}>{fmtApn(r.apn)}</td>
+                    {/* A dash, not a zero, for a parcel nobody has scored. The
+                        contact count rides in the tooltip: a score worked out
+                        from one contact and one from six are not the same
+                        claim, and the column has no room to say so. */}
+                    <td className="f-r">
+                      {r.seller_score == null
+                        ? <span className="f-noscore" title="Nobody has scored this parcel yet — which is not the same as a low score">—</span>
+                        : <span title={r.scored_contacts
+                            ? `From ${fmtNum(r.scored_contacts)} contact${r.scored_contacts === 1 ? '' : 's'} on file`
+                            : 'Scored with no contacts on file'}>{r.seller_score}</span>}
+                    </td>
                     <td className="f-owner">{r.owner_names || '—'}</td>
                     <td className="f-addr">
                       {r.mail_address_line
@@ -1441,6 +1542,13 @@ const css = `
   .f-dateyy { width: 38px; }
   .f-dateclear { border: 0; background: none; color: #9aa4ab; cursor: pointer; font-size: 13px; padding: 0 2px; }
   .f-dateclear:hover { color: #8a2020; }
+
+  /* Seller score: a band dropdown, and two boxes only when Custom is picked. */
+  .f-scorefield { display: inline-flex; align-items: center; gap: 6px; }
+  .f-scoreband.on { border-color: #296190; color: #1a2630; font-weight: 600; }
+  .f-scorerange { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #6a7a82; }
+  .f-filters .f-scorenum[type=number] { width: 76px; }
+  .f-noscore { color: #b4bdc3; }
 
   /* Multi-select popover */
   .f-multiselect { position: relative; }
