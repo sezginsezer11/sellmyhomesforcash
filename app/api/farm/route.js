@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../lib/supabase';
+import { buildRoster, makeMatcher, pairByOrder } from '../../../lib/farm/people';
 import { farmDb } from '../../../lib/farm/db';
 import { refreshParcelFlags } from '../../../lib/parcel-universe';
 // Shared with the lead matcher: the same address must resolve to the same
@@ -637,132 +638,27 @@ export async function GET(request) {
       // compares token by token, so the order does not matter to it either.
       //
       // "Owner 1 Last Name" with no first name is almost always the trust, and
-      // PropStream cuts it to 30 characters mid-word. It is shown exactly as
-      // given and never split into people: there is no way to do that without
-      // inventing somebody.
-      const titleCase = (n) => String(n).toLowerCase().replace(/\b([a-z])([a-z'-]*)/g,
-        (m, a, b) => a.toUpperCase() + b);
-      // Words that are part of an entity's name, not a person's. Matching on
-      // these would tie every address at a trust to the word "trust".
-      const NOT_A_NAME = new Set(['trust','trustee','tr','family','living','revocable','irrevocable',
-        'the','and','survivors','survivor','estate','of','llc','inc','lp','llp','co','company',
-        'properties','property','partnership','dated','agreement','jt','ten','etal','et','al',
-        'joint','tenants','community','separate','decd','deceased','a','an','his','her','their']);
-      const roster = [];
-      const seen = new Set();
-      const addPerson = (label, name, isEntity) => {
-        const raw = (name || '').toString().trim();
-        if (!raw) return;
-        const tokens = raw.toLowerCase().replace(/[^a-z\s'-]/g, ' ').split(/\s+/)
-          .filter((t) => t.length > 1 && !NOT_A_NAME.has(t));
-        const key = tokens.slice().sort().join(' ');
-        // The same person reached by two sources is one row, with both labels.
-        if (key && seen.has(key)) {
-          const hit = roster.find((r) => r.key === key);
-          if (hit && !hit.labels.includes(label)) hit.labels.push(label);
-          return;
-        }
-        if (key) seen.add(key);
-        roster.push({ key, labels: [label], name: titleCase(raw), as_given: raw,
-          tokens, is_entity: !!isEntity || tokens.length === 0 });
-      };
-
-      for (const o of out.owners) addPerson('Name on title', o.owner_names, true);
-      const ps = out.propstream;
-      if (ps) {
-        const o1 = [ps.owner_1_first, ps.owner_1_last].filter(Boolean).join(' ');
-        const o2 = [ps.owner_2_first, ps.owner_2_last].filter(Boolean).join(' ');
-        // A first name means PropStream resolved a person; without one the
-        // field is the entity as recorded.
-        if (o1) addPerson(ps.owner_1_first ? 'Owner 1' : 'Owner 1 as recorded', o1, !ps.owner_1_first);
-        if (o2) addPerson(ps.owner_2_first ? 'Owner 2' : 'Owner 2 as recorded', o2, !ps.owner_2_first);
-        (ps.last_sale_buyers || []).forEach((b, i) => addPerson('Buyer ' + (i + 1), b));
-        (ps.prior_sale_buyers || []).forEach((b, i) => addPerson('Earlier buyer ' + (i + 1), b));
-        if (ps.care_of_name) addPerson('Mail addressed to', ps.care_of_name);
-      }
-      for (const c of out.people) {
-        addPerson('Skip trace', [c.first_name, c.last_name].filter(Boolean).join(' '));
-      }
+      // Everyone this home has a name for, and whose each address looks like.
+      // Both live in lib/farm/people.js because the RealScout upload builder
+      // asks the same questions and must get the same answers.
+      const roster = buildRoster({
+        titleNames: out.owners.map((o) => o.owner_names),
+        propstream: out.propstream,
+        skipTrace: out.people,
+      });
       out.roster = roster.map(({ key, ...r }) => r);
+      const matchPerson = makeMatcher(roster);
 
-      // Which person an address looks like it belongs to. A LIKELY match, not
-      // proof: it only reports that the part before the @ carries that
-      // person's name, which is why the screen says "looks like".
-      // How many people carry each name. A surname shared by a couple cannot
-      // tell them apart, so a name that belongs to one person only is worth
-      // far more than one they share.
-      const sharedBy = new Map();
-      for (const r of roster) {
-        if (r.is_entity) continue;
-        for (const t of new Set(r.tokens)) sharedBy.set(t, (sharedBy.get(t) || 0) + 1);
-      }
+      // Addresses in the order the export numbered them, Email 1 first.
+      const everyEmailInOrder = [];
+      for (const o of out.owners) for (const c of (o.emails || [])) everyEmailInOrder.push(c);
+      for (const c of out.contacts.emails) everyEmailInOrder.push(c);
 
-      const matchPerson = (email) => {
-        const local = (email || '').split('@')[0].toLowerCase().replace(/[^a-z]/g, '');
-        if (local.length < 3) return null;
-        let best = null;
-        for (const r of roster) {
-          // A trust carries the names of the people inside it, so it matches
-          // every address at the house and beats the person it belongs to.
-          // The question is which PERSON an address belongs to.
-          if (r.is_entity) continue;
-          const hits = [];
-          let score = 0;
-          for (const t of new Set(r.tokens)) {
-            let on = null, whole = false;
-            if (t.length >= 4 && local.includes(t)) { on = t; whole = true; }
-            else if (t.length > 5) {
-              // A surname cut short, as addresses often do: veerapan88 for
-              // Veerapanane. Five characters at least, so a short prefix
-              // cannot tie an address to the wrong family.
-              for (let k = t.length - 1; k >= 5; k--) {
-                if (local.includes(t.slice(0, k))) { on = t.slice(0, k); break; }
-              }
-            }
-            if (!on) continue;
-            hits.push({ t, on, whole });
-            score += (whole ? 40 : 25) + on.length + (sharedBy.get(t) > 1 ? 0 : 35);
-          }
-          // Two of a person's names in one address is near certain, and it is
-          // what separates irina.masarsky from her husband: they share the
-          // surname, she alone has the first name.
-          if (hits.length > 1) score += (hits.length - 1) * 60;
-          // An initial and a surname, when nothing stronger was found.
-          if (!hits.length) {
-            for (const x of r.tokens) {
-              for (const y of r.tokens) {
-                if (x === y) continue;
-                for (let k = y.length; k >= 5; k--) {
-                  const pat = x[0] + y.slice(0, k);
-                  if (local.startsWith(pat)) {
-                    hits.push({ t: y, on: pat, whole: false, initial: x[0] });
-                    score = 30 + k;
-                    break;
-                  }
-                }
-                if (hits.length) break;
-              }
-              if (hits.length) break;
-            }
-          }
-          if (hits.length && (!best || score > best.score)) best = { r, score, hits };
-        }
-        if (!best) return null;
-        const h = best.hits;
-        const why = h.length > 1
-          ? 'the address carries ' + h.map((x) => '"' + x.on + '"').join(' and ')
-          : h[0].initial
-            ? 'it starts with ' + h[0].initial.toUpperCase() + ' and "' + h[0].on + '"'
-            : h[0].whole
-              ? 'the name "' + h[0].on + '" is in the address'
-              : 'the address carries "' + h[0].on + '", the start of "' + h[0].t + '"';
-        return { name: best.r.name, labels: best.r.labels,
-          matched_on: h.map((x) => x.on).join(' + '), why };
-      };
-      for (const o of out.owners) {
-        for (const c of (o.emails || [])) c.person = matchPerson(c.value);
+      for (const c of everyEmailInOrder) {
+        const m = matchPerson(c.value);
+        if (m) c.person = { ...m, basis: 'name' };
       }
-      for (const c of out.contacts.emails) c.person = matchPerson(c.value);
+      pairByOrder(everyEmailInOrder, roster);
     } catch (e) {
       return NextResponse.json({ error: e.message || 'Could not read the homeowner database.' }, { status: 500 });
     }

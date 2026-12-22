@@ -603,10 +603,17 @@ const VERDICTS = {
 // Who an address looks like it belongs to. A likely match, never proof: it
 // says only that the part before the @ carries that person's name.
 function EmailPerson({ p }) {
-  if (!p) return <span className="f-whose none" title="Nothing in the part before the @ matches any name we hold for this home.">no name match</span>;
+  if (!p) return <span className="f-whose none" title="Nothing in the part before the @ matches any name we hold for this home, and there is no unpaired person left to pair it with.">no name match</span>;
+  // Two different strengths of claim, and they are NOT shown alike. A name in
+  // the address is evidence; a position in a list is an assumption, and the
+  // lighter type is there so it never gets read as the first kind.
+  const byName = p.basis === 'name';
   return (
-    <span className="f-whose" title={'Looks like ' + p.name + ': ' + p.why + '. A likely match from the name alone, not proof the address is theirs.'}>
-      looks like {p.name}
+    <span className={'f-whose' + (byName ? '' : ' guess')}
+      title={(byName ? 'Looks like ' : 'Paired by position, not by name: ') + p.name + ' \u2014 ' + p.why
+        + (byName ? '. A likely match from the name alone, not proof the address is theirs.'
+                  : '. Nothing in the address supports this, so it is kept off upload lists.')}>
+      {byName ? 'looks like ' : 'paired by order: '}{p.name}
       {p.labels && p.labels.length ? <span className="f-whosefrom"> ({p.labels.join(', ')})</span> : null}
     </span>
   );
@@ -2647,6 +2654,7 @@ const css = `
   /* Said quietly: it is a guess from the name, not a fact about the address. */
   .f-whose { font-size: 12px; color: #4a5b66; margin-left: 6px; }
   .f-whose.none { color: #9aa6ad; font-style: italic; }
+  .f-whose.guess { color: #9aa6ad; font-style: italic; }
   .f-whosefrom { color: #8a969d; }
   .f-ownercard { border: 1px solid #e6ecef; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
   .f-ownername { font-weight: 600; color: #1a2630; margin-bottom: 4px; }
