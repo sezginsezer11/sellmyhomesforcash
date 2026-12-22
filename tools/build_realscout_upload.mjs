@@ -156,7 +156,10 @@ const main = async () => {
           skipTrace: [],
         });
         const hit = makeMatcher(roster)(c.email);
-        if (hit) {
+        // A weak match is a three-letter surname at the end of the address and
+        // nothing else. Good enough to show Sez as a possibility, not good
+        // enough to greet somebody by.
+        if (hit && !hit.weak) {
           const split = splitName(hit.name, index);
           if (split) { first = split.first; last = split.last; source = 'Name in the address'; }
           else nameOrderUnknown += 1;

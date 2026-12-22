@@ -96,6 +96,10 @@ const EMPTY = {
   // 'callable'], or the 'no-' form of the first three. ANDed, so picking phone
   // and email means both.
   contacts: [],
+  // Which NeverBounce verdicts count, ORed: any of ['valid','invalid',
+  // 'catchall','unknown','disposable','unchecked']. A home qualifies if one of
+  // its addresses came back any of them.
+  nb: [],
   // Which lead sources must point at a parcel for it to show: any of
   // ['realscout', 'realgeeks'], '-realscout' / '-realgeeks' for the ones that
   // must NOT, or ['none'] for the parcels no lead points at.
@@ -162,6 +166,10 @@ function openingFilters() {
 // treated as callable. That is an absence of evidence, not a clean number, and
 // it is the one thing this filter still cannot tell you.
 const CONTACT_TITLES = {
+  'owner-1': 'PropStream resolved a real person as Owner 1 -- it has a first name for them, not just the trust. 6,317 homes.',
+  'owner-2': 'PropStream resolved a real person as Owner 2, a second name on title. 5,903 homes.',
+  'named-person': 'Somebody is named here as a person: Owner 1, Owner 2, or the buyer on the last sale. 13,148 homes.',
+  'no-named-person': 'Only a trust, an LLC or a company -- no person resolved behind it. 18,434 homes.',
   owner: 'A name is on file for this parcel from the title data.',
   phone: 'At least one phone number is on file.',
   callable: 'Filters properly as of 22 December. 41,931 of the 73,348 stored numbers are marked on DNC (57.2%), and 1,910 homes have a phone but none you may call, so this returns 13,807 parcels against 15,717 for "Has a phone number". The flags had been sitting unread in the raw import rows since 4 December; they were matched onto the stored numbers by digits, so a number flagged on one home is flagged on every home it appears on. The remaining limit: a number no file marks is treated as callable, which is an absence of evidence rather than a clean number.',
@@ -189,7 +197,34 @@ const CONTACT_OPTIONS = [
   { value: 'no-verified-email', label: 'No verified email' },
   { value: 'doubtful-email', label: 'Email could not be settled' },
   { value: 'invalid-email', label: 'Has an email that is dead' },
+  { value: 'owner-1', label: 'Owner 1 is a person' },
+  { value: 'owner-2', label: 'Owner 2 is a person' },
+  { value: 'named-person', label: 'Has a named person, not just a trust' },
+  { value: 'no-named-person', label: 'Only a trust or company' },
 ];
+
+// What NeverBounce said about the addresses on a home.
+//
+// These OR each other, unlike the contact boxes: Sez picks the verdicts he is
+// willing to work with, and a home qualifies if ANY address on it came back
+// one of them. Ticking valid and catch-all means "either", because "a home
+// holding one of each" is not a list anybody wants.
+const NB_OPTIONS = [
+  { value: 'valid', label: 'Valid' },
+  { value: 'invalid', label: 'Invalid (dead)' },
+  { value: 'catchall', label: 'Catch-all' },
+  { value: 'unknown', label: 'Unproven (unknown)' },
+  { value: 'disposable', label: 'Disposable' },
+  { value: 'unchecked', label: 'Not checked' },
+];
+const NB_TITLES = {
+  valid: 'NeverBounce delivered to this address and the mailbox accepted it. 11,546 homes.',
+  invalid: 'The mailbox does not exist. Still fine to post a letter to -- the house is real, the inbox is not. 2,227 homes.',
+  catchall: 'The domain accepts anything sent to it, so NeverBounce could not tell whether this particular mailbox exists. 1,706 homes.',
+  unknown: 'The mail server would not answer either way. Not a verdict, just no answer -- these may well be live. 9,543 homes.',
+  disposable: 'A throwaway address from a temporary-mailbox service. 16 homes.',
+  unchecked: 'An address on this home has never been sent to NeverBounce. 57 homes.',
+};
 
 // What sort of email address the owner uses. Ordered by how many parcels in
 // the four ZIPs actually have one, because a list ordered by anything else
@@ -249,6 +284,8 @@ const EMAIL_SHORT = {
 
 // Keep a pick and its opposite from being asked for at once, the same way the
 // lead filter does.
+// Ticking "Owner 1 is a person" and "Only a trust" at once asks for nothing,
+// so the newer pick wins, as it does for the other opposed pairs.
 function normalizeContacts(prev, next) {
   const added = next.filter((v) => !prev.includes(v));
   let out = next;
@@ -262,6 +299,9 @@ function normalizeContacts(prev, next) {
     // the stricter one does not already say.
     if (a === 'callable') out = out.filter((v) => v !== 'phone');
     if (a === 'phone') out = out.filter((v) => v !== 'callable');
+    // A home with no person named cannot have Owner 1 or Owner 2 as a person.
+    if (a === 'no-named-person') out = out.filter((v) => v !== 'owner-1' && v !== 'owner-2' && v !== 'named-person');
+    if (a === 'owner-1' || a === 'owner-2' || a === 'named-person') out = out.filter((v) => v !== 'no-named-person');
   }
   return out;
 }
@@ -641,13 +681,23 @@ function EmailPerson({ p }) {
   // Two different strengths of claim, and they are NOT shown alike. A name in
   // the address is evidence; a position in a list is an assumption, and the
   // lighter type is there so it never gets read as the first kind.
-  const byName = p.basis === 'name';
+  // Three strengths of claim, and they are not shown alike. A name in the
+  // address is evidence. A short surname at the end of it is thin evidence. A
+  // position in a list is an assumption. Only the first is firm enough to put
+  // on something that greets the person by name.
+  const byName = p.basis === 'name' && !p.weak;
+  const label = p.basis !== 'name' ? 'paired by order: ' : p.weak ? 'may be ' : 'looks like ';
+  const why = p.basis !== 'name'
+    ? 'Paired by position, not by name: ' + p.name + ' \u2014 ' + p.why
+      + '. Nothing in the address supports this, so it is kept off upload lists.'
+    : p.weak
+      ? 'Possibly ' + p.name + ' \u2014 ' + p.why
+        + '. Thin enough that it is kept off upload lists.'
+      : 'Looks like ' + p.name + ' \u2014 ' + p.why
+        + '. A likely match from the name alone, not proof the address is theirs.';
   return (
-    <span className={'f-whose' + (byName ? '' : ' guess')}
-      title={(byName ? 'Looks like ' : 'Paired by position, not by name: ') + p.name + ' \u2014 ' + p.why
-        + (byName ? '. A likely match from the name alone, not proof the address is theirs.'
-                  : '. Nothing in the address supports this, so it is kept off upload lists.')}>
-      {byName ? 'looks like ' : 'paired by order: '}{p.name}
+    <span className={'f-whose' + (byName ? '' : ' guess')} title={why}>
+      {label}{p.name}
       {p.labels && p.labels.length ? <span className="f-whosefrom"> ({p.labels.join(', ')})</span> : null}
     </span>
   );
@@ -1590,6 +1640,7 @@ function Table({ token }) {
     for (const t of a.tags) p.append('tag_in', t);
     for (const v of a.leads) p.append('lead', v);
     for (const v of a.contacts) p.append('contact', v);
+    for (const v of a.nb) p.append('nb', v);
     for (const v of a.emails) p.append('email', v);
     // dir is null right after switching column: leave it off so the server
     // applies that column's own default rather than receiving "null".
@@ -1939,6 +1990,15 @@ function Table({ token }) {
           note="Every box you tick must be true — two ticks means both."
           selected={draft.contacts}
           onChange={(v) => set('contacts')(normalizeContacts(draft.contacts, v))} />
+        {/* What NeverBounce said. Beside the contact filter because it narrows
+            the same thing -- not whether an address is on file, but whether
+            anyone is behind it. */}
+        <MultiSelect placeholder="Any NeverBounce result"
+          options={NB_OPTIONS}
+          titles={NB_TITLES}
+          note="Any box you tick will do — a home qualifies if one of its addresses came back that way."
+          selected={draft.nb}
+          onChange={(v) => set('nb')(v)} />
         {/* The style of the owner's email address, by who runs the mailbox.
             Next to the contact filter because it narrows the same thing: not
             whether you have an address, but what kind you have. */}

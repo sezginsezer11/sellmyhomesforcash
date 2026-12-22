@@ -1,0 +1,24 @@
+-- Applied to the live database 2026-12-22. Authoritative copies are the
+-- migrations named below; this file is the record of what was applied.
+--
+-- index_import_rows_apn10
+--   The home profile found its PropStream row by scanning all 49,290 import
+--   rows. 8,120 ms -> 3.6 ms.
+--
+-- email_verdicts_per_result
+--   public.email_verified_parcels now reports each NeverBounce verdict
+--   separately -- catch-all, unknown and disposable were rolled into one
+--   "doubtful" -- plus has_unchecked_email, and those four columns are
+--   appended to public.mls_parcels_mapped.
+--
+-- add_owner_person_parcels
+--   public.owner_person_parcels: did PropStream resolve a person for Owner 1
+--   and Owner 2, and is anyone named at all rather than only a trust. Appended
+--   to public.mls_parcels_mapped as owner_1_is_person, owner_2_is_person,
+--   has_named_person.
+--
+-- Counts after, all against 31,582 parcels (unchanged):
+--   valid 11,546  dead 2,227  catch-all 1,706  unknown 9,543
+--   disposable 16  never checked 57
+--   any of those six = 14,540 = every home with an email, so nothing falls through
+--   Owner 1 a person 6,317   Owner 2 a person 5,903   any named person 13,148

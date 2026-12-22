@@ -120,7 +120,9 @@ const EMAIL_FIELDS = ',email_kinds';
 // that group is, rather than failing the whole search on a view that predates
 // them.
 const BLOCK_FIELDS = ',rs_archived,mc_unsubscribed,mc_bounced'
-  + ',has_verified_email,has_invalid_email,has_doubtful_email';
+  + ',has_verified_email,has_invalid_email,has_doubtful_email'
+  + ',has_catchall_email,has_unknown_email,has_disposable_email,has_unchecked_email'
+  + ',owner_1_is_person,owner_2_is_person,has_named_person';
 
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
@@ -846,8 +848,31 @@ export async function GET(request) {
     'invalid-email': 'has_invalid_email',
     'doubtful-email': 'has_doubtful_email',
     'no-verified-email': 'has_verified_email',
+    // Did PropStream resolve a person behind the home. A first name is the
+    // test: a lone last name is nearly always the trust, cut at 30 characters.
+    'owner-1': 'owner_1_is_person',
+    'owner-2': 'owner_2_is_person',
+    'named-person': 'has_named_person',
+    'no-named-person': 'has_named_person',
   };
   const contactFilter = [...new Set(url.searchParams.getAll('contact').filter((v) => CONTACT_COLUMNS[v]))];
+
+  // What NeverBounce said, as a multi-select: ?nb=valid&nb=catchall.
+  //
+  // ORed, not ANDed like the contact flags. Sez picks the verdicts he is
+  // willing to work with, and a home qualifies if ANY address on it came back
+  // one of them. ANDing would have meant "a home holding one of each", which
+  // nobody wants.
+  const NB_COLUMNS = {
+    valid: 'has_verified_email',
+    invalid: 'has_invalid_email',
+    catchall: 'has_catchall_email',
+    unknown: 'has_unknown_email',
+    disposable: 'has_disposable_email',
+    unchecked: 'has_unchecked_email',
+  };
+  const nbFilter = [...new Set(url.searchParams.getAll('nb').filter((v) => NB_COLUMNS[v]))];
+  const nbOr = nbFilter.map((v) => NB_COLUMNS[v] + '.eq.true').join(',');
 
   // "What sort of email address is on file": ?email=gmail&email=aol. ORed, not
   // ANDed like the contact flags above -- these are alternatives, and nobody
@@ -1057,9 +1082,10 @@ export async function GET(request) {
       for (const v of sources) sel = sel.eq(PRESENCE_COLUMNS[v], true);
       for (const v of new Set(excluded)) sel = sel.eq(PRESENCE_COLUMNS[v], false);
       for (const c of contactFilter) sel = sel.eq(CONTACT_COLUMNS[c], !c.startsWith('no-'));
+      if (nbOr) sel = sel.or(nbOr);
       for (const g of signals) sel = sel.eq(SIGNAL_COLUMNS[g], true);
     } else if (leadSources.length || leadExcluded.length || wantNoLead || contactFilter.length
-               || signalFilter.length) {
+               || nbFilter.length || signalFilter.length) {
       warnings.push('The lead filter needs add_mls_parcels_mapped_view.sql to be run again — it adds the column that answers it.');
     }
 
