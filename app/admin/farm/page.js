@@ -553,7 +553,7 @@ function ParcelLeadStatus({ row }) {
       <div className="f-peoplehead">Where this home stands</div>
       {noLead && (
         <p className="f-leadnone" title="Not in RealScout, not in Real Geeks and not in Mailchimp.">
-          No lead at all \u2014 nobody here is in RealScout, Real Geeks or Mailchimp.
+          No lead at all. Nobody here is in RealScout, Real Geeks or Mailchimp.
         </p>
       )}
       {!!blocked.length && (
