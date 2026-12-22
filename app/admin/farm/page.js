@@ -138,10 +138,12 @@ function openingFilters() {
 // numbers Public DNC, and "has a phone number" and "has a number you may call"
 // should be very different lists.
 //
-// THEY ARE NOT, IN THE DATA LOADED TODAY. All 64,068 stored phone numbers carry
-// dnc = false, so this option currently returns exactly what "Has a phone
-// number" returns -- 14,879 parcels either way. The reason is history, not
-// logic: both owner files were imported on 4 December at 01:17 and 07:30 UTC,
+// THEY ARE NOT, IN THE DATA LOADED TODAY. 6 of the 64,070 stored phone numbers
+// carry dnc = true -- all 6 from the PropStream test of 22 December, across 3
+// homes -- and no home has every one of its numbers flagged, so this option
+// still returns exactly what "Has a phone number" returns: 14,789 parcels
+// either way. The bulk of the data is the problem, and the reason is history,
+// not logic: both owner files were imported on 4 December at 01:17 and 07:30 UTC,
 // and the commit that taught the importer to read the "Phone n DNC" column
 // landed at 08:01 UTC that morning, 31 minutes after the second one. The
 // importer is correct now (it reads "Public DNC" as dnc = true, and the raw
@@ -153,7 +155,7 @@ function openingFilters() {
 const CONTACT_TITLES = {
   owner: 'A name is on file for this parcel from the title data.',
   phone: 'At least one phone number is on file.',
-  callable: 'NOT FILTERING ANYTHING RIGHT NOW. Every stored number is marked "not on DNC", because the owner files were imported 31 minutes before the importer learned to read the DNC column. This returns the same 14,879 parcels as "Has a phone number". Re-import both owner files to make it mean what it says.',
+  callable: 'NOT FILTERING ANYTHING RIGHT NOW. Only 6 of 64,070 stored numbers are marked on DNC (the PropStream test of 22 December, across 3 homes), and no home has every number flagged, so this returns the same 14,789 parcels as "Has a phone number". The owner files were imported 31 minutes before the importer learned to read the DNC column; re-import both to make this mean what it says.',
   email: 'At least one email address is on file.',
   'no-owner': 'No name on file for this parcel.',
   'no-phone': 'No phone number on file.',
@@ -537,15 +539,21 @@ function ParcelLinks({ row }) {
 
 function ParcelOwners({ data, err, loading }) {
   const owners = data?.owners || [];
+  const people = data?.people || [];
   return (
     <>
       {loading && <p className="f-drawernote">Loading…</p>}
       {err && <p className="f-drawererr">{err}</p>}
       {(data?.warnings || []).map((w) => <p className="f-drawererr" key={w}>{w}</p>)}
-      {!loading && !err && !owners.length && (
+      {!loading && !err && !owners.length && !people.length && (
         <p className="f-drawernote">
           No owner on file for this parcel. Owners come from the files on the Upload tab;
           a home the county knows but no owner file has covered shows nothing here.
+        </p>
+      )}
+      {!loading && !err && !owners.length && !!people.length && (
+        <p className="f-drawernote">
+          No name on title for this parcel, but a data vendor has supplied the people below.
         </p>
       )}
       {owners.map((o) => (
@@ -572,7 +580,8 @@ function ParcelOwners({ data, err, loading }) {
                 <li key={c.value}>
                   <a href={'tel:' + c.value.replace(/[^0-9+]/g, '')}>{c.value}</a>
                   {c.label && <span className="f-contactlabel">{c.label}</span>}
-                  {c.dnc && <span className="f-pill warn">DNC</span>}
+                  {c.dnc && <span className="f-pill warn" title="On the Do Not Call list. Do not cold-call this number.">DNC</span>}
+                  {c.source === 'propstream' && <span className="f-pill ps">PropStream</span>}
                 </li>
               ))}
             </ul>
@@ -580,7 +589,11 @@ function ParcelOwners({ data, err, loading }) {
           {!!o.emails?.length && (
             <ul className="f-contacts">
               {o.emails.map((c) => (
-                <li key={c.value}><a href={'mailto:' + c.value}>{c.value}</a></li>
+                <li key={c.value}>
+                  <a href={'mailto:' + c.value}>{c.value}</a>
+                  {c.label && <span className="f-contactlabel">{c.label}</span>}
+                  {c.source === 'propstream' && <span className="f-pill ps">PropStream</span>}
+                </li>
               ))}
             </ul>
           )}
@@ -589,7 +602,111 @@ function ParcelOwners({ data, err, loading }) {
           )}
         </div>
       ))}
+
+      {!!people.length && (
+        <div className="f-people">
+          <div className="f-peoplehead">
+            {people.length === 1 ? 'The person behind the name' : 'The people behind the name'}
+            {people.some((c) => c.from_propstream) && <span className="f-pill ps">PropStream</span>}
+          </div>
+          <ul className="f-contacts">
+            {people.slice(0, 2).map((c) => (
+              <li key={c.id}>
+                <strong>{[c.first_name, c.last_name].filter(Boolean).join(' ') || '\u2014'}</strong>
+                {c.relationship && c.relationship !== 'owner'
+                  ? <span className="f-contactlabel">{c.relationship}</span> : null}
+                {c.email
+                  ? <> &middot; <a href={'mailto:' + c.email}>{c.email}</a></>
+                  : <span className="f-contactlabel">no email</span>}
+                {c.email && c.email_opt_in === false && (
+                  <span className="f-pill warn" title="Nobody has said this address may be emailed. It came from a data vendor, not from the owner.">no opt-in</span>
+                )}
+              </li>
+            ))}
+          </ul>
+          {people.length > 2 && (
+            <div className="f-drawernote">
+              {people.length - 2} more {people.length - 2 === 1 ? 'person' : 'people'} on this home.
+            </div>
+          )}
+        </div>
+      )}
     </>
+  );
+}
+
+// What PropStream says about a home, kept apart from what the MLS and the
+// county say and labelled on every line. These are a vendor's estimates: the
+// value, the equity and the loan balances are modelled rather than recorded,
+// and the sale is the deed rather than the listing, so an MLS sale beats it.
+function ParcelPropstream({ data }) {
+  const ps = data?.propstream;
+  if (!ps) return null;
+  // The export stores everything as text -- "2439000", "1788830.0", "26.657" --
+  // so it is formatted here rather than shown as it was typed.
+  const money = (v) => (v == null || v === '' || Number.isNaN(Number(v)) ? null : fmtMoney(Math.round(Number(v))));
+  const pct = (v) => (v == null || v === '' || Number.isNaN(Number(v)) ? null : Number(v).toFixed(1) + '%');
+  const rows = [
+    ['Est. value', money(ps.est_value)],
+    ['Est. equity', money(ps.est_equity)],
+    ['Est. loan-to-value', pct(ps.est_ltv)],
+    ['Open loan balance', money(ps.open_loan_balance)],
+    ['Open loans', ps.total_open_loans],
+    ['Owner occupied', ps.owner_occupied],
+    ['Vacant', ps.vacant],
+    ['Est. monthly rent', money(ps.monthly_rent)],
+  ].filter(([, v]) => v != null && v !== '');
+  const saleParts = [ps.last_sale_date, money(ps.last_sale_amount)].filter(Boolean).join(' \u00b7 ');
+  const loans = ps.loans || [];
+  const buyers = ps.last_sale_buyers || [];
+  return (
+    <div className="f-ps">
+      <h4>PropStream data <span className="f-pill ps">PropStream</span></h4>
+      <p className="f-drawernote">
+        <strong>Estimates only.</strong> The value, equity and loan figures are PropStream&rsquo;s
+        own models, not recorded amounts, and the sale below is the recorded deed rather than the
+        listing. Where the MLS has a sale for this home, the MLS figure is the one shown under
+        The home, and it overrides this.
+      </p>
+      {!!rows.length && (
+        <dl className="f-facts">
+          {rows.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}
+        </dl>
+      )}
+      {!!loans.length && (
+        <ul className="f-contacts">
+          {loans.map((l) => (
+            <li key={l.n}>
+              <strong>Loan {l.n}</strong>
+              {money(l.balance) ? <> &middot; balance {money(l.balance)}</>
+                : (money(l.amount) ? <> &middot; {money(l.amount)}</> : null)}
+              {l.lender ? <> &middot; {l.lender}</> : null}
+              {pct(l.rate) ? <> &middot; {pct(l.rate)}</> : null}
+              {l.type ? <span className="f-contactlabel">{l.type}</span> : null}
+              {l.date ? <span className="f-contactlabel">{l.date}</span> : null}
+            </li>
+          ))}
+        </ul>
+      )}
+      {(saleParts || buyers.length > 0) && (
+        <div className="f-pssale">
+          <div className="f-peoplehead">County record (PropStream)</div>
+          {saleParts && <div className="f-drawersub">Recorded sale: {saleParts}</div>}
+          {!!buyers.length && (
+            <div className="f-drawersub">
+              {buyers.length > 1 ? 'Buyers on that sale' : 'Buyer on that sale'}: {buyers.join(' and ')}
+            </div>
+          )}
+          {ps.last_cash_buyer && <div className="f-drawersub">Cash buyer: {ps.last_cash_buyer}</div>}
+        </div>
+      )}
+      {ps.do_not_mail && /^(y|t|1|true|yes)/i.test(ps.do_not_mail) && (
+        <p className="f-drawererr">
+          PropStream marks this home <strong>Do Not Mail</strong>. That is not one of the three
+          mailing blocks, so the export does not hold it back on its own &mdash; leave it out by hand.
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -612,6 +729,11 @@ function ParcelDetailRow({ token, row, colSpan }) {
             <h4>Owners {owners.length ? <span className="f-count">{owners.length}</span> : null}</h4>
             <ParcelOwners data={data} err={err} loading={loading} />
           </div>
+          {data?.propstream && (
+            <div className="f-detailcol f-detailwide">
+              <ParcelPropstream data={data} />
+            </div>
+          )}
         </div>
       </td>
     </tr>
@@ -657,6 +779,12 @@ function ParcelDetail({ token, row, onClose }) {
           <h4>Owners {owners.length ? <span className="f-count">{owners.length}</span> : null}</h4>
           <ParcelOwners data={data} err={err} loading={loading} />
         </div>
+
+        {data?.propstream && (
+          <div className="f-drawersection">
+            <ParcelPropstream data={data} />
+          </div>
+        )}
       </aside>
     </div>
   );
@@ -1894,6 +2022,13 @@ const css = `
   .f-table tr.f-open td, .f-table tr.f-open td.f-check, .f-table tr.f-open td.f-expand, .f-table tr.f-open td.f-addr { background: #f4f8f6; }
 
   /* The facts and the owners, opened in place under the row. */
+  .f-pill.ps { background: #ede4fb; color: #4a2a7a; border-color: #d4c2f0; }
+  .f-people { margin: 12px 0 0; padding: 10px 12px; background: #f6f8fa; border-radius: 8px; }
+  .f-peoplehead { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: #5a6672; margin-bottom: 6px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .f-people .f-contacts { margin: 0; }
+  .f-ps { margin: 0; }
+  .f-ps h4 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .f-pssale { margin-top: 10px; padding-top: 8px; border-top: 1px solid #e4e9ee; }
   .f-detailrow td { background: #fbfcfd; white-space: normal; }
   .f-detail { display: flex; gap: 28px; flex-wrap: wrap; padding: 4px 2px 12px; }
   .f-detailcol { min-width: 260px; flex: 1 1 260px; }

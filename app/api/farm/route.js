@@ -370,7 +370,7 @@ export async function GET(request) {
   const detailApn = apnKey(url.searchParams.get('detail') || '');
   if (detailApn) {
     const db = farmDb();
-    const out = { apn: detailApn, property: null, owners: [], warnings: [] };
+    const out = { apn: detailApn, property: null, owners: [], people: [], propstream: null, warnings: [] };
     try {
       const [{ data: prop }, { data: links }] = await Promise.all([
         db.from('properties').select('*').eq('apn', detailApn).maybeSingle(),
@@ -381,7 +381,7 @@ export async function GET(request) {
       if (ownerIds.length) {
         const [{ data: owners }, { data: contacts, error: contactErr }] = await Promise.all([
           db.from('owners').select('*').in('id', ownerIds),
-          db.from('owner_contacts').select('owner_id,kind,value,label,dnc,rank').in('owner_id', ownerIds),
+          db.from('owner_contacts').select('owner_id,kind,value,label,dnc,rank,source').in('owner_id', ownerIds),
         ]);
         // The contacts table arrived in a later migration than owners did, so
         // say which half is missing rather than showing an owner with no way
@@ -408,6 +408,90 @@ export async function GET(request) {
             emails: mine.filter((c) => c.kind === 'email').sort((a, b) => rank(a) - rank(b)),
           };
         });
+      }
+      // ---- the people, as against the name on title ----
+      //
+      // farm.owners is whoever the deed says; farm.contacts is a person, with
+      // a first and last name and sometimes their own email. A skip trace puts
+      // two of them behind one "JOHN A SMITH TR" and neither is reachable from
+      // the title name alone.
+      const { data: links2, error: pErr } = await db
+        .from('contact_properties').select('contact_id,relationship').eq('apn', detailApn);
+      if (pErr && pErr.code !== '42P01' && pErr.code !== 'PGRST205') {
+        out.warnings.push('Could not read the people on this home: ' + pErr.message);
+      }
+      const contactIds = [...new Set((links2 || []).map((l) => l.contact_id))];
+      if (contactIds.length) {
+        const { data: people } = await db
+          .from('contacts')
+          .select('id,first_name,last_name,email,phone,source,source_id,email_opt_in,notes')
+          .in('id', contactIds);
+        out.people = (people || []).map((c) => ({
+          ...c,
+          relationship: (links2 || []).find((l) => l.contact_id === c.id)?.relationship || null,
+          // The import writes source 'other' with the vendor in source_id, so
+          // the vendor is read from there rather than guessed from the source.
+          from_propstream: typeof c.source_id === 'string' && c.source_id.startsWith('propstream:'),
+        }));
+      }
+
+      // ---- the PropStream row behind this home ----
+      const { data: psRows, error: psErr } = await db
+        .from('import_rows').select('batch_id,data').eq('data->>_apn10', detailApn);
+      if (psErr && psErr.code !== '42P01' && psErr.code !== 'PGRST205') {
+        out.warnings.push('Could not read the PropStream row: ' + psErr.message);
+      }
+      if (psRows && psRows.length) {
+        const batchIds = [...new Set(psRows.map((r) => r.batch_id))];
+        const { data: batches } = await db
+          .from('import_batches').select('id,source,file_name,notes,imported_at').in('id', batchIds);
+        // Only a batch that says PropStream. The uploader files it under
+        // source 'other', so the name is in the notes and nowhere else.
+        const psBatch = (batches || []).find((b) => /propstream/i.test(b.notes || b.file_name || ''));
+        const psRow = psBatch ? psRows.find((r) => r.batch_id === psBatch.id) : null;
+        if (psRow) {
+          const d = psRow.data || {};
+          const v = (k) => {
+            const x = d[k];
+            if (x === undefined || x === null) return null;
+            const t = String(x).trim();
+            return t === '' ? null : t;
+          };
+          const loans = [1, 2, 3].map((n) => ({
+            n,
+            amount: v(`Loan ${n} Amount`),
+            balance: v(`Loan ${n} Balance`),
+            date: v(`Loan ${n} Date`),
+            lender: v(`Loan ${n} Lender`),
+            rate: v(`Loan ${n} Rate`),
+            type: v(`Loan ${n} Type`),
+          })).filter((l) => l.amount || l.balance || l.lender);
+          out.propstream = {
+            imported_at: psBatch.imported_at,
+            batch_notes: psBatch.notes || null,
+            est_value: v('Est. Value'),
+            est_equity: v('Est. Equity'),
+            est_ltv: v('Est. Loan-to-Value'),
+            open_loan_balance: v('Est. Remaining balance of Open Loans'),
+            total_open_loans: v('Total Open Loans'),
+            loans,
+            // PropStream reads these off the recorded deed. MLS is the better
+            // source for a sale and overrides it, so these are labelled as the
+            // county record rather than shown as the sale.
+            last_sale_date: v('Last Sale Date'),
+            last_sale_amount: v('Last Sale Amount'),
+            last_sale_recording_date: v('Last Sale Recording Date'),
+            // Two names on ONE sale -- joint buyers -- not a last and a prior
+            // sale. The export carries no earlier sale at all.
+            last_sale_buyers: [v('Last Sale Buyer Name 1'), v('Last Sale Buyer Name 2')].filter(Boolean),
+            last_cash_buyer: v('Last Cash Buyer'),
+            owner_occupied: v('Owner Occupied'),
+            vacant: v('Vacant'),
+            do_not_mail: v('Do Not Mail'),
+            monthly_rent: v('Monthly Rent'),
+            est_year_built: v('Effective Year Built'),
+          };
+        }
       }
     } catch (e) {
       return NextResponse.json({ error: e.message || 'Could not read the homeowner database.' }, { status: 500 });
