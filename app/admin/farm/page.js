@@ -84,7 +84,7 @@ const COLUMNS = [
 // this shape across to what's actually being queried.
 const EMPTY = {
   q: '', address: '', community: '', mapped: [], elementary: [], middle: [], high: [],
-  zip: '', areas: [], statuses: [], offFrom: '', offTo: '', priceMin: '', priceMax: '',
+  zip: '', zipNot: '', areas: [], statuses: [], offFrom: '', offTo: '', priceMin: '', priceMax: '',
   sqftMin: '', sqftMax: '', beds: '', baths: '', builtFrom: '', builtTo: '',
   subTypes: [], lists: [], tags: [], source: 'all',
   // The seller score. One of '' (any), 'none' (nobody has scored it), a band
@@ -925,6 +925,7 @@ function Table({ token }) {
       sqft_min: a.sqftMin, sqft_max: a.sqftMax,
       beds: a.beds, baths: a.baths,
       built_from: a.builtFrom, built_to: a.builtTo,
+      zip_not: a.zipNot,
       sub_type: a.subTypes.join(','),
       filter_list_id: a.lists.join(','),
       source: a.source, sort,
@@ -1191,6 +1192,11 @@ function Table({ token }) {
         <input className="f-zipinput" placeholder="Zip(s)…"
           title="One or more zip codes, separated by commas or spaces"
           value={draft.zip} onChange={(e) => set('zip')(e.target.value)} />
+        <input className="f-zipinput" placeholder="Not zip(s)…"
+          title={'Zip codes to leave out, separated by commas or spaces. The farm is '
+            + '92130, 92067, 92014 and 92091, so "not 92130" is often shorter than naming '
+            + 'the other three. A zip in both boxes is left out.'}
+          value={draft.zipNot} onChange={(e) => set('zipNot')(e.target.value)} />
 
         <MultiSelect placeholder="All statuses" options={statusOptions}
           selected={draft.statuses} onChange={set('statuses')} pending={optsPending} error={optsError} />

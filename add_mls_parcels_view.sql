@@ -67,11 +67,34 @@
 -- Drive. Stripping here can only merge two APNs that differ by punctuation,
 -- which is exactly the pair that should never have been two.
 --
--- It does NOT invent a fix for the other way an APN can be wrong: 716 MLS
--- parcels carry an APN that is all digits but not ten of them (266200050 for
--- what is almost certainly 2662000500). Those join to nothing in the county or
--- owner tables, and guessing the missing digit would be making data up. They
--- are left alone and reported.
+-- The other way an APN can be wrong is an APN of the wrong LENGTH: all digits,
+-- but not ten of them. 383 of these sit inside the farm -- 674 of the 719 in
+-- the whole table are eight digits, which is the APN with its trailing "00"
+-- dropped, so most of them are a field that was cut short rather than mistyped.
+-- Sez asked on 22 December for these to be matched by address and filed under
+-- the full APN where the address is the same.
+--
+-- Done below, and deliberately hard to fool. A short APN is only replaced when
+--   * the same normalized address key -- which already carries the unit and the
+--     ZIP -- is known to the county's address points or the owner table,
+--   * that address lands on EXACTLY ONE ten-digit APN, and
+--   * the short value is consistent with it: the full APN starts with the short
+--     one (or, where the stored value is too long, starts the stored one).
+--
+-- That last check is why this is not a guess. 2641105300 at 18588 Calle Flores
+-- accepts the stored 26411053, because the full APN starts with it. The stored
+-- 03716153 at 3965 Carmel Springs Way does NOT accept 3071615300 -- the digits
+-- are transposed, not truncated -- and 26430001 at 6722 Calle Ponte Bella does
+-- not accept 2643041600 either. Those stay as they are.
+--
+-- Of the 383 in the farm: 227 resolve, 37 have an address match whose digits
+-- disagree, 5 sit on more than one APN, and 114 have no address the county or
+-- the owner table knows. The 156 that do not resolve keep their own digits as
+-- their key, exactly as before, and still show no community and no owner --
+-- they need a re-export, not a guess.
+--
+-- The 426 short APNs in 92886 are Yorba Linda, which is outside the farm and
+-- outside San Diego County's address points, so nothing here can touch them.
 
 drop view if exists public.mls_parcels;
 drop view if exists public.mls_listings_keyed;
@@ -80,19 +103,63 @@ create view public.mls_listings_keyed
 with (security_invoker = true) as
 select
   l.*,
-  coalesce(ap.apn, sg.apn, l.group_key) as parcel_key,
-  coalesce(ap.apn, sg.apn)              as parcel_apn
+  -- ap.digits as the last APN-shaped fallback, before the address key: a short
+  -- APN that could not be resolved keeps the key it has today rather than
+  -- moving, and it is the DIGITS rather than l.group_key so a punctuated value
+  -- can never come back in through this door.
+  coalesce(ap.usable, fx.apn, sg.apn, ap.digits, l.group_key) as parcel_key,
+  coalesce(ap.usable, fx.apn, sg.apn)                         as parcel_apn
 from public.mls_listings l
 left join lateral (
-  select nullif(regexp_replace(coalesce(l.apn_normalized, ''), '[^0-9]', '', 'g'), '') as apn
+  select
+    nullif(regexp_replace(coalesce(l.apn_normalized, ''), '[^0-9]', '', 'g'), '') as digits
+) raw on true
+left join lateral (
+  select
+    raw.digits as digits,
+    -- Ten digits is what a San Diego APN is. Anything else is not trusted as a
+    -- key on its own; it goes to the address lookup below.
+    case when length(raw.digits) = 10 then raw.digits end as usable
 ) ap on true
 left join lateral (
+  -- (a) The export carried no APN at all. Unchanged: the county's address
+  -- points, min() so the answer cannot move between refreshes.
   select min(s.apn) as apn
   from public.sangis_address_points s
-  where ap.apn is null
+  where ap.digits is null
     and s.address_key = l.address_key
     and s.apn is not null
-) sg on true;
+) sg on true
+left join lateral (
+  -- (b) The export carried an APN of the wrong length. One address, one APN,
+  -- and the digits have to line up -- see the note above.
+  -- The count is taken over EVERY APN at the address, before the digits are
+  -- compared -- not over the ones that already agree. An address on two APNs
+  -- is an address this cannot answer for, even when only one of the two would
+  -- have passed the digit check: letting the digits break that tie is how a
+  -- duplex quietly becomes one parcel.
+  select case
+           when count(distinct x.apn) = 1
+            and case
+                  when length(ap.digits) < 10 then min(x.apn) like ap.digits || '%'
+                  when length(ap.digits) > 10 then ap.digits like min(x.apn) || '%'
+                  else false
+                end
+           then min(x.apn)
+         end as apn
+  from (
+    select s.apn
+      from public.sangis_address_points s
+      where s.address_key = l.address_key
+        and s.apn is not null and length(s.apn) = 10
+    union
+    select p.apn
+      from farm.properties p
+      where p.address_key = l.address_key and length(p.apn) = 10
+  ) x
+  where ap.digits is not null
+    and ap.usable is null
+) fx on true;
 
 grant select on public.mls_listings_keyed to service_role;
 

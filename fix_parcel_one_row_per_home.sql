@@ -110,3 +110,65 @@ select
 -- 2662000500. They join to nothing in the county or owner tables, so they show
 -- no community and no owner. Guessing the missing digit would be inventing
 -- data; they need either a re-export or a decision from Sez.
+
+
+-- =====================================================================
+-- 22 December, later the same day: the wrong-length APNs, after all
+-- =====================================================================
+--
+-- The note above says these are left alone. Sez decided otherwise: match them
+-- by address and file them under the full APN where the address is the same.
+-- Done in mls_listings_keyed, so again nothing stored is rewritten.
+--
+-- The rule is in add_mls_parcels_view.sql. What it comes to in this data, for
+-- the 391 wrong-length APNs inside the farm:
+--
+--   231  filed under the full APN       (the address is known, lands on exactly
+--                                        one APN, and the digits line up)
+--   160  left exactly as they were      (no address the county or the owner
+--                                        table knows, more than one APN at that
+--                                        address, or digits that disagree)
+--
+-- 66 of the 231 gained a community and an owner they had never had. The rest
+-- resolved to an APN the county has no record of, which is a real answer: the
+-- key is right now even where there is nothing yet to join to.
+--
+-- 146 parcels disappeared from the list, which is the point: each was a second
+-- copy of a home that already had a row under its proper APN.
+--
+-- The 426 wrong-length APNs in 92886 are Yorba Linda, outside the farm and
+-- outside San Diego County's address points. Nothing here touches them.
+--
+-- WATCH OUT when re-running the chain: dropping mls_parcel_universe and
+-- parcel_flags drops their GRANTS with them, and mls_parcels_mapped is
+-- security_invoker, so the API answers 42501 "permission denied for
+-- materialized view mls_parcel_universe" until every one is granted again.
+-- The page looked broken for a few minutes on 22 December for exactly this.
+-- Then: notify pgrst, 'reload schema';
+--
+--   grant select on public.mls_listings_keyed        to service_role;
+--   grant select on public.mls_parcels               to service_role;
+--   grant select on public.mls_parcel_universe       to service_role;
+--   grant select on public.parcel_flags              to service_role;
+--   grant select on public.mls_parcels_mapped        to service_role;
+--   grant select on public.realscout_blocked_parcels to service_role;
+--   grant select on public.mailchimp_blocked_parcels to service_role;
+--   notify pgrst, 'reload schema';
+
+-- Check, after the re-key: every APN is ten digits or absent, and nothing is
+-- doubled or orphaned. All five must read 0.
+select
+  (select count(*) from (
+     select resolved_apn from public.mls_parcel_universe
+     where resolved_apn is not null
+     group by resolved_apn having count(*) > 1) t)          as homes_listed_twice,
+  (select count(*) from public.mls_list_items i
+     left join public.mls_parcel_universe u on u.group_key = i.group_key
+     where u.group_key is null)                             as orphaned_list_items,
+  (select count(*) from public.mls_parcel_universe
+     where resolved_apn ~ '[^0-9]')                         as apns_with_punctuation,
+  (select count(*) from public.mls_parcel_universe
+     where resolved_apn is not null and length(resolved_apn) <> 10) as apns_wrong_length,
+  (select count(*) from public.mls_parcels_mapped
+     where has_realscout is null or has_realgeeks is null or has_mailchimp is null
+        or rs_archived is null or mc_unsubscribed is null)  as null_list_flags;

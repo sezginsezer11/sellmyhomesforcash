@@ -492,6 +492,12 @@ export async function GET(request) {
   const highSchools = splitCsv(url.searchParams.get('high_school'));
   // Zips are typed free-form, so accept commas or whitespace between them.
   const zips = (url.searchParams.get('zip') || '').trim().split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+  // ZIPs to leave OUT. Sez asked for this on 22 December: "everything except
+  // 92014" is otherwise three ticks and a thing to remember, and the farm only
+  // has four ZIPs so the complement is the shorter way to say it. A ZIP named
+  // in both boxes is excluded -- the narrower instruction wins, and saying so
+  // beats quietly picking one.
+  const zipsNot = (url.searchParams.get('zip_not') || '').trim().split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
   const statuses = splitCsv(url.searchParams.get('status')).filter((s) => s !== 'all');
   const offFrom = url.searchParams.get('off_from') || '';
   const offTo = url.searchParams.get('off_to') || '';
@@ -679,6 +685,10 @@ export async function GET(request) {
     // .or() is ANDed with the one above. Matched with like+* for the same
     // reason — postal codes arrive carrying +4 suffixes.
     if (zips.length) sel = sel.or(zips.map((z) => `postal_code.like.${escLike(z)}*`).join(','));
+    // One not.like per ZIP, which PostgREST ANDs together: "not 92130 and not
+    // 92067". Applied in the database beside the rest, so the count, the rows,
+    // the pager and both exports all describe the same set.
+    for (const z of zipsNot) sel = sel.not('postal_code', 'like', `${escLike(z)}*`);
 
     if (address) sel = sel.ilike('address', `%${escLike(address)}%`);
     if (community) {
