@@ -686,6 +686,7 @@ function Contacts({ token }) {
     setHvBusy('Reading home value reports…'); setHvNote(null);
     const sessionId = 'hva-' + Date.now().toString(36);
     let cursor = '', stored = 0, read = 0, placed = 0, unplaceable = 0, guard = 0, totals = null;
+    const notes = [];
     try {
       for (;;) {
         if (guard++ > 400) { setHvNote({ bad: true, text: 'Stopped after 400 requests — something is looping.' }); break; }
@@ -703,6 +704,7 @@ function Contacts({ token }) {
         stored += j.stored || 0; read += j.read || 0;
         placed += j.placed || 0; unplaceable += j.unplaceable || 0;
         if (j.totals) totals = j.totals;
+        for (const n of j.notes || []) if (!notes.includes(n)) notes.push(n);
         setHvBusy(`Read ${read.toLocaleString()} report${read === 1 ? '' : 's'}…`);
         if (j.paused === 'rate_limited') {
           setHvBusy(`RealScout is pacing us — waiting ${j.retryAfter}s…`);
@@ -719,7 +721,7 @@ function Contacts({ token }) {
         parts.push(`${totals.manual.toLocaleString()} paused (manual)`);
       }
       if (unplaceable) parts.push(`${unplaceable.toLocaleString()} whose address did not match a parcel`);
-      setHvNote({ text: parts.join(' · ') + '.' });
+      setHvNote({ text: parts.join(' · ') + '.' + (notes.length ? ' ' + notes.join(' ') : '') });
     } catch { setHvNote({ bad: true, text: 'The connection dropped part way through.' }); }
     setHvBusy('');
     await loadContacts();

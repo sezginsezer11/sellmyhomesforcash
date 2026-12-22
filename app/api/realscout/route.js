@@ -266,6 +266,10 @@ export async function POST(request) {
       let cursor = body.cursor ? String(body.cursor) : '';
 
       let stored = 0, read = 0, pages = 0, placed = 0, unplaceable = 0;
+      // Anything the parcel lookup wanted to say, said once however many
+      // pages it ran over.
+      const lookupNotes = [];
+      try {
       for (let i = 0; i < PAGES; i += 1) {
         const params = new URLSearchParams({ limit: String(LIMIT) });
         if (cursor) params.set('cursor', cursor);
@@ -295,9 +299,20 @@ export async function POST(request) {
           // them, which is the same ambiguity the owner data has at condo and
           // townhome blocks, so a placed APN is a lead and not a proof.
           const keys = [...new Set(rows.map((x) => x.address_key).filter(Boolean))];
+          // resolveApnsByAddress answers { found, sources, note } -- `found`
+          // is the Map, and the other two say how it got there. Reading the
+          // answer itself as the Map is what broke the first run of this
+          // sync: it threw a TypeError on the first page, every time.
           let byKey = new Map();
           if (keys.length) {
-            try { byKey = await resolveApnsByAddress(keys); } catch { byKey = new Map(); }
+            try {
+              const look = await resolveApnsByAddress(keys);
+              if (look?.found instanceof Map) byKey = look.found;
+              if (look?.note && !lookupNotes.includes(look.note)) lookupNotes.push(look.note);
+            } catch (e) {
+              const msg = 'Addresses could not be matched to parcels (' + (e?.message || 'lookup failed') + '), so these alerts were stored without one.';
+              if (!lookupNotes.includes(msg)) lookupNotes.push(msg);
+            }
           }
           for (const row of rows) {
             const apn = row.address_key ? (byKey.get(row.address_key) || null) : null;
@@ -341,7 +356,19 @@ export async function POST(request) {
       }
 
       return NextResponse.json({ ok: true, stored, read, pages, placed, unplaceable,
-        done, cursor: done ? '' : cursor, totals });
+        done, cursor: done ? '' : cursor, totals,
+        notes: lookupNotes.length ? lookupNotes : undefined });
+      } catch (e) {
+        // Said out loud rather than folded into the generic "Server error."
+        // below. The first run of this sync failed on a one-line mistake and
+        // the screen could only say "server error", which cost a round trip
+        // to find out what a sentence would have told us.
+        console.error('realscout sync_home_value_alerts error:', e);
+        return NextResponse.json({ ok: false,
+          error: 'The home value report sync stopped: ' + (e?.message || String(e))
+            + (stored ? ` (${stored} stored before it stopped)` : ''),
+        }, { status: 500 });
+      }
     }
 
     // Counting what was stored into the per-window numbers the filter bar
@@ -615,7 +642,11 @@ export async function POST(request) {
     });
   } catch (e) {
     console.error('realscout POST error:', e);
-    return NextResponse.json({ ok: false, error: 'Server error.' }, { status: 500 });
+    // The message, not just "Server error.". Everything past requireAdmin is
+    // Sez looking at his own data, and a bare "server error" sent us hunting
+    // through logs for what one sentence would have said.
+    return NextResponse.json({ ok: false,
+      error: 'Server error: ' + (e?.message || String(e)) }, { status: 500 });
   }
 }
 
