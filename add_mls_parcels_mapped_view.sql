@@ -74,6 +74,9 @@
 --   has_value_interest  whether someone matched to this parcel has asked what
 --                  it is worth: a RealScout home report view, or a Real Geeks
 --                  valuation request.
+--   has_mailchimp_open  whether anyone on this parcel has opened at least one
+--                  Mailchimp email. Always a subset of has_mailchimp, since an
+--                  opener is a member; see add_mailchimp_openers.sql.
 --   email_kinds    which styles of email address the owner has, as a set:
 --                  {gmail,company} for a home where one owner uses Gmail and
 --                  another writes from work. Null where there is no address at
@@ -329,7 +332,15 @@ select
   -- address. Null where no address is on file -- which is not the same as a
   -- parcel whose only address is unrecognised, since that one reads
   -- {company}.
-  oc.email_kinds
+  oc.email_kinds,
+
+  -- Read at least one email, rather than merely being on the list. The
+  -- segment comes out of Mailchimp -- nothing here records a campaign open --
+  -- and is joined through the same member mapping "In Mailchimp" uses, so the
+  -- 6,416 rows that matched on a member's address bring their parcels with
+  -- them. All three export statuses count: someone who opened and later
+  -- unsubscribed still read one.
+  (op.apn is not null) as has_mailchimp_open
 from public.mls_parcel_universe u
 left join public.mls_listings l on l.id = u.last_id
 left join public.parcel_communities pc on pc.apn = u.resolved_apn
@@ -397,6 +408,11 @@ left join (
 -- 400-900 ms either way; this is the version that does not scan the sold
 -- episodes a second time, against a database that gives up at eight seconds.
 left join (
+  select distinct m.apn
+  from public.parcel_mailchimp_members m
+  join public.mailchimp_opener_members o on o.member_leid = m.member_leid
+) op on op.apn = u.resolved_apn
+left join (
   select
     group_key,
     max(close_date) filter (where status_normalized = 'sold') as bought_on,
@@ -432,6 +448,7 @@ grant select on public.mls_parcel_universe to service_role;
 grant select on public.parcel_seller_scores to service_role;
 grant select on public.parcel_mailchimp_members to service_role;
 grant select on public.email_domain_styles to service_role;
+grant select on public.mailchimp_opener_members to service_role;
 
 -- ===== 3. rebuilding it =====
 --
@@ -480,7 +497,10 @@ select
   count(*) filter (where email_kinds is not null) as with_an_email_style,
   -- email_kinds must be filled exactly when has_email is true: 0, or the
   -- classification has dropped an address it should have placed.
-  count(*) filter (where has_email <> (email_kinds is not null)) as email_style_disagrees
+  count(*) filter (where has_email <> (email_kinds is not null)) as email_style_disagrees,
+  count(*) filter (where has_mailchimp_open) as opened_an_email,
+  -- An opener is always a member of the audience: 0, or the join is wrong.
+  count(*) filter (where has_mailchimp_open and not has_mailchimp) as opener_but_not_member
 from public.mls_parcels_mapped
 where postal_code like '92130%'
    or postal_code like '92067%'

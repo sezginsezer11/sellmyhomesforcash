@@ -1,30 +1,34 @@
 #!/usr/bin/env node
 // Which parcels have someone who has opened a Mailchimp email at least once?
 //
-//   node tools/match_mailchimp_openers.cjs <openers-file> <audience-export-dir>
-//   node tools/match_mailchimp_openers.cjs <openers-file> <dir> --dry-run
-//   node tools/match_mailchimp_openers.cjs <openers-file> <dir> --segment-on 2026-12-21
+//   node tools/match_mailchimp_openers.cjs <segment-export> [audience-export-dir]
+//   node tools/match_mailchimp_openers.cjs <segment-export> --dry-run
+//   node tools/match_mailchimp_openers.cjs <segment-export> --segment-on 2026-12-21
 //
-// e.g. node tools/match_mailchimp_openers.cjs \
-//        ~/Downloads/mailchimp-openers-segment-2026-12-21.txt \
-//        ~/Downloads/audience_export_b2ea23ca5d
+// e.g. node tools/match_mailchimp_openers.cjs ~/Downloads/segment_export_616a9de401
 //
-// "Opened at least once" is a Mailchimp segment, exported as a list of email
-// addresses. This turns that list into the one fact the parcel list needs --
-// which members opened -- and stores nothing else.
+// "Opened at least once" is a Mailchimp segment. This turns its export into
+// the one fact the parcel list needs -- which members have opened something --
+// and stores nothing else.
 //
-// Why it needs the audience export as well as the segment file:
-// public.parcel_mailchimp_members deliberately holds no email addresses. It
-// holds member LEIDs, because the audience belongs in Mailchimp and this
-// database should not become a second copy of it. So an email-keyed segment
-// list cannot be joined to it directly; the export that produced those LEIDs
-// is what maps an address back to a member. Every future segment filter will
-// need the same pair, and that is the cost of not storing the emails -- a cost
-// worth paying.
+// <segment-export> is the unzipped export directory (Mailchimp ships one CSV
+// per status: subscribed, unsubscribed, cleaned), a single CSV, or a plain
+// list of addresses one per line. All three statuses count: a member who
+// opened and later unsubscribed is still a member who opened, and the question
+// is whether this household has ever read anything.
 //
-// (6,416 of the 9,206 stored rows matched on the member's ADDRESS, not their
-// email, so joining the segment straight to owner_contacts instead would miss
-// 4,777 parcels. Going through the members table is what keeps those.)
+// A Mailchimp segment export carries the LEID on every row, so it joins
+// straight to public.parcel_mailchimp_members, which holds LEIDs and no email
+// addresses -- the audience belongs in Mailchimp and this database should not
+// become a second copy of it. The audience export is only needed for a segment
+// handed over as bare addresses with no LEID, where it supplies the
+// email-to-member map; pass it as the second argument in that case and the
+// tool will say so if it is missing.
+//
+// Parcels are reached through parcel_mailchimp_members rather than by matching
+// addresses to farm.owner_contacts, because 6,416 of its 9,206 rows matched on
+// the member's ADDRESS rather than their email: the direct route would miss
+// 4,777 parcels.
 //
 // Stores only: the LEID, and which segment export it came from. No emails, no
 // names, no open counts, no campaign history.
@@ -47,8 +51,12 @@ const dryRun = args.includes('--dry-run');
 const onFlag = args.indexOf('--segment-on');
 const [openersFile, dir] = positional;
 
-if (!openersFile || !dir) {
-  console.error('usage: match_mailchimp_openers.cjs <openers-file> <audience-export-dir> [--dry-run] [--segment-on YYYY-MM-DD]');
+if (!openersFile) {
+  console.error('usage: match_mailchimp_openers.cjs <segment-export> [audience-export-dir] [--dry-run] [--segment-on YYYY-MM-DD]');
+  process.exit(1);
+}
+if (!fs.existsSync(openersFile)) {
+  console.error(`Not there: ${openersFile}`);
   process.exit(1);
 }
 
@@ -68,24 +76,55 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(segmentOn)) {
 const normEmail = (s) => String(s || '').trim().toLowerCase();
 const isEmail = (s) => /^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$/.test(s);
 
-// The segment file as Mailchimp hands it over: one address per line, or a CSV
-// with a header. Read loosely on purpose -- a list of addresses is a list of
-// addresses, and refusing it over a header row would be theatre. Anything on a
-// line that is not an address is reported rather than guessed at.
-function readOpeners(file) {
-  const text = fs.readFileSync(file, 'utf8');
-  const emails = new Set();
-  const skipped = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    // A CSV row: take whichever field is an address.
-    const fields = line.includes(',') ? Papa.parse(line).data[0] || [line] : [line];
-    const hit = fields.map(normEmail).find(isEmail);
-    if (hit) emails.add(hit);
-    else skipped.push(line.slice(0, 60));
+// The segment as Mailchimp hands it over, in whichever of its shapes arrived:
+// an unzipped export directory of per-status CSVs, one CSV, or a bare list of
+// addresses. Read loosely on purpose -- a list of addresses is a list of
+// addresses, and refusing one over a header row would be theatre -- but a CSV
+// is parsed as a CSV, whole, not line by line: these files carry 35 columns
+// including free-text notes, and a quoted comma inside one would otherwise
+// split a row in the wrong place.
+//
+// Anything that is neither is reported rather than guessed at.
+function readOpeners(target) {
+  const files = fs.statSync(target).isDirectory()
+    ? fs.readdirSync(target)
+        .filter((f) => /\.(csv|txt)$/i.test(f))
+        .map((f) => path.join(target, f))
+    : [target];
+  if (!files.length) {
+    console.error(`No .csv or .txt in ${target}`);
+    process.exit(1);
   }
-  return { emails, skipped };
+
+  const members = new Map();   // email -> LEID or null
+  const skipped = [];
+  for (const file of files) {
+    const text = fs.readFileSync(file, 'utf8');
+    const firstLine = (text.split(/\r?\n/, 1)[0] || '');
+    const looksLikeCsv = /\.csv$/i.test(file) || /email address/i.test(firstLine);
+
+    if (looksLikeCsv) {
+      const parsed = Papa.parse(text, { header: true, skipEmptyLines: true });
+      for (const row of parsed.data) {
+        const email = normEmail(row['Email Address']);
+        const leid = String(row.LEID || '').trim();
+        if (isEmail(email)) members.set(email, leid || members.get(email) || null);
+        else if (email || leid) skipped.push(`${file.split('/').pop()}: ${(email || leid).slice(0, 50)}`);
+      }
+      console.log(`  ${path.basename(file)}: ${parsed.data.length} rows`);
+    } else {
+      let n = 0;
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const email = normEmail(line);
+        if (isEmail(email)) { members.set(email, members.get(email) || null); n++; }
+        else skipped.push(`${path.basename(file)}: ${line.slice(0, 50)}`);
+      }
+      console.log(`  ${path.basename(file)}: ${n} addresses`);
+    }
+  }
+  return { members, skipped };
 }
 
 // email -> LEID, from every status file in the export. All three, because a
@@ -109,37 +148,55 @@ function readMembers(exportDir) {
 }
 
 (async () => {
-  const { emails, skipped } = readOpeners(openersFile);
-  console.log(`openers file: ${emails.size} addresses` + (skipped.length ? `, ${skipped.length} lines skipped` : ''));
+  console.log(`reading ${openersFile}`);
+  const { members, skipped } = readOpeners(openersFile);
+  console.log(`segment: ${members.size} distinct addresses` + (skipped.length ? `, ${skipped.length} skipped` : ''));
   if (skipped.length) console.log('  skipped:', skipped.slice(0, 5).join(' | '));
-  if (!emails.size) { console.error('No email addresses in that file.'); process.exit(1); }
-
-  const byEmail = readMembers(dir);
-  console.log(`audience export: ${byEmail.size} members with an address and a LEID`);
+  if (!members.size) { console.error('No email addresses in that export.'); process.exit(1); }
 
   const leids = new Set();
-  let unknown = 0;
-  for (const e of emails) {
-    const leid = byEmail.get(e);
-    if (leid) leids.add(leid); else unknown++;
+  const needEmailLookup = [];
+  for (const [email, leid] of members) {
+    if (leid) leids.add(leid); else needEmailLookup.push(email);
   }
-  console.log(`matched to a member: ${leids.size}`);
-  if (unknown) {
-    console.log(`not in the export: ${unknown} — an address that joined the audience after the export was taken cannot be placed on a parcel; take a fresh audience export to pick them up.`);
+  console.log(`LEID on the row: ${leids.size}`);
+
+  // Only reach for the audience export if the segment did not carry LEIDs.
+  // A Mailchimp segment export does; a list someone pasted into a text file
+  // does not, and then the export is the only way to name the member.
+  if (needEmailLookup.length) {
+    if (!dir) {
+      console.error(`${needEmailLookup.length} addresses have no LEID, so the audience export is needed to identify them.`);
+      console.error('Pass it as the second argument, e.g. ~/Downloads/audience_export_b2ea23ca5d');
+      process.exit(1);
+    }
+    const byEmail = readMembers(dir);
+    console.log(`audience export: ${byEmail.size} members with an address and a LEID`);
+    let unknown = 0;
+    for (const e of needEmailLookup) {
+      const leid = byEmail.get(e);
+      if (leid) leids.add(leid); else unknown++;
+    }
+    if (unknown) {
+      console.log(`not in the export: ${unknown} — an address that joined the audience after the export was taken cannot be placed on a parcel; take a fresh audience export to pick them up.`);
+    }
   }
+  console.log(`members who opened: ${leids.size}`);
 
   // How many parcels this will actually light up, asked before writing so a
   // dry run answers the only question worth asking.
   const known = [...leids];
   const parcels = new Set();
+  const parcelMembers = new Set();
   for (let i = 0; i < known.length; i += 500) {
     const { data, error } = await sb
       .from('parcel_mailchimp_members')
-      .select('apn')
+      .select('apn,member_leid')
       .in('member_leid', known.slice(i, i + 500));
     if (error) { console.error('lookup failed:', error.message); process.exit(1); }
-    for (const r of data) parcels.add(r.apn);
+    for (const r of data) { parcels.add(r.apn); parcelMembers.add(r.member_leid); }
   }
+  console.log(`of those, matched to a parcel: ${known.length ? parcelMembers.size : 0}`);
   console.log(`parcels with an opener: ${parcels.size}`);
 
   if (dryRun) { console.log('--dry-run: nothing written'); return; }

@@ -278,6 +278,7 @@ const LEAD_OPTIONS = [
   { value: 'none', label: 'No lead at all' },
   { value: 'failed_listing', label: "Listing that didn't sell" },
   { value: 'value_interest', label: 'Home value interest' },
+  { value: 'mailchimp_open', label: 'Opened a Mailchimp email at least once' },
 ];
 
 // What each one means, where there is room to say it. The two signals need it
@@ -288,6 +289,7 @@ const LEAD_TITLES = {
   none: 'No RealScout contact and no Real Geeks lead. Mailchimp is not counted here — add "Not in Mailchimp" as well if you want homes on none of the three.',
   failed_listing: "Listed and did not sell since the owner bought it: expired, canceled or withdrawn after the last recorded purchase. A listing that failed under a previous owner doesn't count.",
   value_interest: 'Someone matched to this parcel asked what it is worth — a RealScout home report view, or a Real Geeks valuation request.',
+  mailchimp_open: 'Someone on this parcel has opened at least one Mailchimp email, from the "Opened at least once" segment of 21 December. Narrows rather than widens: an opener is always in the audience, so this is "In Mailchimp, and they read it". Counts people who have since unsubscribed — they still read one.',
 };
 
 // Which picks are a claim about what the owner DID rather than about which
@@ -295,7 +297,7 @@ const LEAD_TITLES = {
 // below: "no lead at all" and "listed and didn't sell" together is one of the
 // most useful searches on this page -- a home that failed to sell and that
 // nobody has contacted since.
-const LEAD_SIGNALS = ['failed_listing', 'value_interest'];
+const LEAD_SIGNALS = ['failed_listing', 'value_interest', 'mailchimp_open'];
 
 // Keep the picks from contradicting each other: a parcel cannot both have a
 // RealScout contact and not have one, and "No lead at all" already says
@@ -395,6 +397,9 @@ function ParcelFacts({ row }) {
         {row.has_realscout && <span className="f-pill on">RealScout contact</span>}
         {row.has_realgeeks && <span className="f-pill on">Real Geeks lead</span>}
         {row.has_mailchimp && <span className="f-pill on" title="Matched to someone in the Mailchimp audience">In Mailchimp</span>}
+        {row.has_mailchimp_open && (
+          <span className="f-pill on" title="Has opened at least one Mailchimp email">Opened an email</span>
+        )}
         {(row.email_kinds || []).map((k) => (
           <span key={k} className="f-pill" title={'Email address on file: ' + (EMAIL_LABELS[k] || k)}>
             {EMAIL_SHORT[k] || k}
@@ -940,7 +945,7 @@ function Table({ token }) {
       'beds', 'baths', 'living_sqft', 'lot_sqft', 'year_built', 'last_sale_date', 'last_sale_price',
       'last_status', 'last_off_market_date', 'last_list_price', 'total_listings', 'times_sold',
       'seller_score', 'scored_contacts', 'has_mailchimp', 'failed_to_sell', 'has_value_interest',
-      'email_kinds',
+      'email_kinds', 'has_mailchimp_open',
       'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual', 'lat', 'lng', 'source'];
     const esc = (v) => '"' + (v == null ? '' : String(v).replace(/"/g, '""')) + '"';
     // The ticked rows if any are ticked, otherwise the page you are looking at.

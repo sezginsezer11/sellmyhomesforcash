@@ -102,7 +102,7 @@ const SCORE_FIELDS = ',seller_score,scored_contacts';
 // add_mls_parcels_mapped_view.sql once add_parcel_mailchimp.sql has made the
 // table the first of them reads. Asked for in the same breath as the score,
 // because they arrive with it and go missing with it.
-const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest';
+const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest,has_mailchimp_open';
 
 // The styles of email address on a parcel, as a set: ['gmail','company'] for a
 // home where one owner uses Gmail and another writes from work. An array
@@ -536,6 +536,11 @@ export async function GET(request) {
   const SIGNAL_COLUMNS = {
     failed_listing: 'failed_to_sell',
     value_interest: 'has_value_interest',
+    // Opened at least one email. A signal and not a list, even though it comes
+    // from Mailchimp: it narrows "In Mailchimp" rather than standing beside
+    // it, and an opener is always a member, so ORing the two would just give
+    // back the membership.
+    mailchimp_open: 'has_mailchimp_open',
   };
   const signalFilter = [...new Set(
     url.searchParams.getAll('lead').filter((v) => SIGNAL_COLUMNS[v]),
@@ -716,7 +721,7 @@ export async function GET(request) {
       const signals = withScore ? signalFilter : [];
       if (!withScore && (sources.length !== leadSources.length
           || excluded.length !== leadExcluded.length || signalFilter.length)) {
-        const msg = 'In Mailchimp, "listing that didn\'t sell" and "home value interest" need add_parcel_mailchimp.sql and then add_mls_parcels_mapped_view.sql to be run — they add the columns that answer them. Until then those picks are ignored.';
+        const msg = 'In Mailchimp, "opened a Mailchimp email", "listing that didn\'t sell" and "home value interest" need add_parcel_mailchimp.sql, add_mailchimp_openers.sql and then add_mls_parcels_mapped_view.sql to be run — they add the columns that answer them. Until then those picks are ignored.';
         if (!warnings.includes(msg)) warnings.push(msg);
       }
       // Any of the chosen styles present on the parcel. overlaps() is
@@ -971,6 +976,7 @@ export async function GET(request) {
       has_mailchimp: m.has_mailchimp === true,
       failed_to_sell: m.failed_to_sell === true,
       has_value_interest: m.has_value_interest === true,
+      has_mailchimp_open: m.has_mailchimp_open === true,
       lat: m.best_lat ?? m.lat,
       lng: m.best_lng ?? m.lng,
       owner_names: mail.owner_names || null,
