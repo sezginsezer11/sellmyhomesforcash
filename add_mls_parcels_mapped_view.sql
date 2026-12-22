@@ -256,9 +256,9 @@ analyze public.mls_parcel_universe;
 
 -- ===== 2. the list itself =====
 --
--- Four joins now, not twelve. Run add_parcel_flags.sql before this one: the
--- flags it builds are read here, and a missing parcel_flags makes this view
--- fail to create.
+-- Six joins now, not twelve. Run add_parcel_flags.sql before this one, and
+-- add_do_not_add_blocks.sql too: both build things read here, and either one
+-- missing makes this view fail to create.
 
 create view public.mls_parcels_mapped
 with (security_invoker = true) as
@@ -324,17 +324,33 @@ select
   -- Three states, and the null is load-bearing: no owner on file is not the
   -- same answer as an owner who lives at the property. NOT coalesced, unlike
   -- every flag above it.
-  f.owner_lives_elsewhere
+  f.owner_lives_elsewhere,
+
+  -- The do-not-add blocks, read live rather than from parcel_flags on purpose
+  -- -- see add_do_not_add_blocks.sql. Archiving a contact in RealScout has to
+  -- bite on the next upload, not after the next flag rebuild: a block that
+  -- waits for a refresh is a block that is quietly off while the refresh is
+  -- late, and the whole point of it is a promise to someone who already said
+  -- no. coalesce for the same reason as every flag above: a null would drop
+  -- the parcel out of BOTH halves of its own yes/no filter.
+  coalesce(rb.rs_archived, false)     as rs_archived,
+  coalesce(mb.mc_unsubscribed, false) as mc_unsubscribed
 
 from public.mls_parcel_universe u
 left join public.mls_listings l on l.id = u.last_id
 left join public.parcel_communities pc on pc.apn = u.resolved_apn
 left join public.parcel_flags f on f.group_key = u.group_key
-left join public.parcel_seller_scores ss on ss.apn = u.resolved_apn;
+left join public.parcel_seller_scores ss on ss.apn = u.resolved_apn
+left join public.realscout_blocked_parcels rb on rb.apn = u.resolved_apn
+left join public.mailchimp_blocked_parcels mb on mb.apn = u.resolved_apn;
 
 -- "Automatically expose new tables" is off, so a new view arrives with no
 -- grants at all and the API answers 42501. Server only, as everywhere else.
 grant select on public.mls_parcels_mapped to service_role;
+-- security_invoker means the reader needs its own grant on each view read
+-- through this one, the two blocks included.
+grant select on public.realscout_blocked_parcels to service_role;
+grant select on public.mailchimp_blocked_parcels to service_role;
 grant select on public.mls_parcel_universe to service_role;
 -- The scores table is read through the view above, and security_invoker means
 -- the reader needs its own grant. Without this the API answers 42501, which

@@ -112,6 +112,14 @@ const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest,has_mail
 // public.email_domain_styles, not another column here and another migration.
 const EMAIL_FIELDS = ',email_kinds';
 
+// The two do-not-add blocks: a home where someone archived on RealScout or
+// unsubscribed in Mailchimp already lives. Added by add_do_not_add_blocks.sql
+// and then add_mls_parcels_mapped_view.sql, so like the signals above they
+// arrive together and go missing together -- asked for only when the rest of
+// that group is, rather than failing the whole search on a view that predates
+// them.
+const BLOCK_FIELDS = ',rs_archived,mc_unsubscribed';
+
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
 // dates are nearly always wanted largest or most recent first.
@@ -518,10 +526,17 @@ export async function GET(request) {
   // source by reading a Supabase table -- and Mailchimp has no table to
   // rebuild from. It is an export matched by tools/match_mailchimp.cjs.
   // Adding it there would promise a rebuild that cannot happen.
+  //
+  // The two blocks sit here rather than among the signals because they are the
+  // only picks in this dropdown whose "not" form is the one worth having: the
+  // question Sez asks is "who may I still add", not "who did I archive". They
+  // read live -- see add_do_not_add_blocks.sql.
   const PRESENCE_COLUMNS = {
     realscout: 'has_realscout',
     realgeeks: 'has_realgeeks',
     mailchimp: 'has_mailchimp',
+    rs_archived: 'rs_archived',
+    mc_unsubscribed: 'mc_unsubscribed',
   };
   const presenceNames = Object.keys(PRESENCE_COLUMNS);
   const leadSources = leadFilter.filter((v) => presenceNames.includes(v));
@@ -645,7 +660,7 @@ export async function GET(request) {
       .from(table)
       .select(
         fields || (withMap
-          ? MAPPED_FIELDS + (withScore ? SCORE_FIELDS + SIGNAL_FIELDS + EMAIL_FIELDS : '')
+          ? MAPPED_FIELDS + (withScore ? SCORE_FIELDS + SIGNAL_FIELDS + EMAIL_FIELDS + BLOCK_FIELDS : '')
           : PARCEL_FIELDS),
         { count: 'exact' },
       )
@@ -732,8 +747,9 @@ export async function GET(request) {
       // missing with it, so on a view that predates them they are dropped
       // rather than asked for -- a filter on a column that is not there fails
       // the whole search, which is a blank page instead of a wrong one.
-      const sources = withScore ? leadSources : leadSources.filter((v) => v !== 'mailchimp');
-      const excluded = withScore ? leadExcluded : leadExcluded.filter((v) => v !== 'mailchimp');
+      const LATE = ['mailchimp', 'rs_archived', 'mc_unsubscribed'];
+      const sources = withScore ? leadSources : leadSources.filter((v) => !LATE.includes(v));
+      const excluded = withScore ? leadExcluded : leadExcluded.filter((v) => !LATE.includes(v));
       const signals = withScore ? signalFilter : [];
       if (!withScore && (sources.length !== leadSources.length
           || excluded.length !== leadExcluded.length || signalFilter.length)) {
@@ -848,7 +864,9 @@ export async function GET(request) {
     // set can be wider than anything one query would return.
     const picked = (url.searchParams.get('apn_in') || '')
       .split(',').map((v) => v.trim()).filter(Boolean);
-    return mailingExport(build, warnings, picked.length ? picked : null);
+    // Ticked on by default; ?keep_blocked=1 is the deliberate override.
+    const keepBlocked = url.searchParams.get('keep_blocked') === '1';
+    return mailingExport(build, warnings, picked.length ? picked : null, keepBlocked);
   }
 
   // The headline counts don't depend on which page is being looked at, so they
@@ -994,6 +1012,11 @@ export async function GET(request) {
       last_sale_price: f?.last_sale_price ?? m.last_close_price,
       has_realscout: m.has_realscout === true,
       has_realgeeks: m.has_realgeeks === true,
+      // Shown as a badge on the row, so a home Sez must not add back is
+      // visible while he is reading the list rather than only after the
+      // export has quietly left it out.
+      rs_archived: m.rs_archived === true,
+      mc_unsubscribed: m.mc_unsubscribed === true,
       has_phone: m.has_phone === true,
       has_email: m.has_email === true,
       has_callable_phone: m.has_callable_phone === true,
@@ -1086,7 +1109,7 @@ export async function GET(request) {
 const MAIL_FIELDS = 'resolved_apn,apn_normalized,group_key';
 const MAIL_CAP = 50000;
 
-async function mailingExport(build, warnings, picked) {
+async function mailingExport(build, warnings, picked, keepBlocked = false) {
   const apns = [];
   const seen = new Set();
   let noApn = 0;
@@ -1145,6 +1168,51 @@ async function mailingExport(build, warnings, picked) {
     const parcels = (first.data || []).concat(...rest.map((r) => r.data || []));
 
     for (const p of parcels) takeApn(p.resolved_apn ?? p.apn_normalized);
+  }
+
+  // ---- the do-not-add blocks ----
+  //
+  // Held back here rather than as a filter on the search above, so it applies
+  // the same way on all three paths -- the rows ticked on screen included,
+  // which carry an APN and nothing else. Both lists are small enough to read
+  // whole (121 and 196 homes), so this is one request and no paging, and it
+  // cannot fail the export the way a column the view has not got would.
+  //
+  // Held back BY DEFAULT and counted out loud: the caller is told how many
+  // and why, and ?keep_blocked=1 puts them back. A promise to someone who
+  // already said no is not worth much if it depends on remembering to tick
+  // something, but a file that is quietly short of 300 homes is its own kind
+  // of wrong -- so it is both default and reported.
+  let heldArchived = 0;
+  let heldUnsubscribed = 0;
+  if (!keepBlocked && apns.length) {
+    try {
+      const [{ data: rsB, error: e1 }, { data: mcB, error: e2 }] = await Promise.all([
+        supabaseAdmin.from('realscout_blocked_parcels').select('apn'),
+        supabaseAdmin.from('mailchimp_blocked_parcels').select('apn'),
+      ]);
+      if (e1) throw new Error(e1.message);
+      if (e2) throw new Error(e2.message);
+      const rsSet = new Set((rsB || []).map((r) => apnKey(r.apn)).filter(Boolean));
+      const mcSet = new Set((mcB || []).map((r) => apnKey(r.apn)).filter(Boolean));
+      const kept = [];
+      for (const a of apns) {
+        const inRs = rsSet.has(a);
+        const inMc = mcSet.has(a);
+        if (inRs) heldArchived += 1;
+        if (inMc && !inRs) heldUnsubscribed += 1;   // counted once, on the first reason
+        if (!inRs && !inMc) kept.push(a);
+      }
+      apns.length = 0;
+      apns.push(...kept);
+    } catch (e) {
+      // Never silently ship the blocked homes because the lookup failed: say
+      // so, loudly, and let Sez decide rather than mailing someone who asked
+      // not to be mailed.
+      warnings.push('The archived and unsubscribed homes could NOT be held back: '
+        + (e.message || 'the check failed')
+        + '. This file may contain homes you meant to leave out.');
+    }
   }
 
   // ---- the owner behind each one ----
@@ -1234,8 +1302,10 @@ async function mailingExport(build, warnings, picked) {
     'X-Mailing-Unmailable': String(unmailable),
     'X-Mailing-No-Person': String(noPerson),
     'X-Mailing-Capped': matched > MAIL_CAP ? '1' : '0',
+    'X-Mailing-Held-Archived': String(heldArchived),
+    'X-Mailing-Held-Unsubscribed': String(heldUnsubscribed),
     'Access-Control-Expose-Headers':
-      'X-Mailing-Matched,X-Mailing-Rows,X-Mailing-No-Apn,X-Mailing-No-Owner,X-Mailing-Unmailable,X-Mailing-No-Person,X-Mailing-Capped',
+      'X-Mailing-Matched,X-Mailing-Rows,X-Mailing-No-Apn,X-Mailing-No-Owner,X-Mailing-Unmailable,X-Mailing-No-Person,X-Mailing-Capped,X-Mailing-Held-Archived,X-Mailing-Held-Unsubscribed',
   };
   if (warnings.length) headers['X-Mailing-Warning'] = warnings.join(' | ').slice(0, 500);
   return new NextResponse(csv, { headers });

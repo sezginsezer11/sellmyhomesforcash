@@ -333,6 +333,14 @@ const LEAD_OPTIONS = [
   { value: 'mailchimp_open', label: 'Opened a Mailchimp email at least once' },
   { value: 'mailchimp_subscribed', label: 'Still subscribed in Mailchimp' },
   { value: 'realgeeks_subscribed', label: 'Still subscribed to Real Geeks' },
+  // The two do-not-add blocks. The "not" form is the one worth having and so
+  // it comes first: the question is who may still be added, not who was
+  // archived. Both read live, so someone archived this morning is blocked
+  // this afternoon without a rebuild.
+  { value: '-rs_archived', label: 'Not archived on RealScout' },
+  { value: 'rs_archived', label: 'Archived on RealScout' },
+  { value: '-mc_unsubscribed', label: 'Not unsubscribed in Mailchimp' },
+  { value: 'mc_unsubscribed', label: 'Unsubscribed in Mailchimp' },
 ];
 
 // What each one means, where there is room to say it. The two signals need it
@@ -350,6 +358,10 @@ const LEAD_TITLES = {
   mailchimp_open: 'Someone on this parcel has opened at least one Mailchimp email, from the "Opened at least once" segment of 21 December. Narrows rather than widens: an opener is always in the audience, so this is "In Mailchimp, and they read it". Counts people who have since unsubscribed — they still read one.',
   mailchimp_subscribed: 'Someone on this parcel is still subscribed, as against unsubscribed or cleaned, in the 19 December audience export. Tick it with "Opened at least once" for the homes you may still write to that have shown they read. On a home with two members those can be two different people — 38 homes are like that.',
   realgeeks_subscribed: 'A Real Geeks lead on this parcel has not opted out of email, has an address on file, and that address has not been marked bad. Sales status is not counted: "Dead" means the deal died, not that they asked you to stop, and those are often the ones worth a second try.',
+  '-rs_archived': 'Safe to add to RealScout: nobody archived on RealScout lives here. 121 homes are blocked — 121 because an archived contact is matched to them, 36 because an owner on file uses an archived contact\u2019s email (all 36 are inside the 121). The mailing export already holds these back on its own.',
+  rs_archived: 'Someone archived on RealScout is matched to this home, or an owner here uses an archived contact\u2019s email. Blocking the home and not only the address is deliberate: a spouse or a work address at the same door is the same doorstep to the person who archived themselves. 374 contacts are archived; they cover 121 homes.',
+  '-mc_unsubscribed': 'Nobody here unsubscribed in Mailchimp. 196 homes are blocked. Bounced ("cleaned") members are NOT blocked — 759 homes carry one, and a bounce is a dead address rather than someone saying no.',
+  mc_unsubscribed: 'Someone on this home unsubscribed in Mailchimp — 260 member rows across 196 homes, 81 of them matched by their own email address and the rest by the home. Bounced ("cleaned") members are not counted here.',
 };
 
 // Which picks are a claim about what the owner DID rather than about which
@@ -458,6 +470,15 @@ function ParcelFacts({ row }) {
         </div>
       </dl>
       <div className="f-drawertags">
+        {/* The blocks come first and in the warning colour: everything else
+            here says what you may do with this home, and these two say what
+            you may not. Worth seeing before the phone number, not after. */}
+        {row.rs_archived && (
+          <span className="f-pill warn" title="Archived on RealScout — do not add this home back. Either an archived contact is matched to it, or an owner here uses an archived contact's email. The mailing export holds it back on its own.">Archived on RealScout</span>
+        )}
+        {row.mc_unsubscribed && (
+          <span className="f-pill warn" title="Someone on this home unsubscribed in Mailchimp. The mailing export holds it back on its own.">Unsubscribed in Mailchimp</span>
+        )}
         {row.never_listed && <span className="f-pill">Never listed</span>}
         {row.has_realscout && <span className="f-pill on">RealScout contact</span>}
         {row.has_realgeeks && <span className="f-pill on">Real Geeks lead</span>}
@@ -1098,10 +1119,18 @@ function Table({ token }) {
       // A record whose owner is "Living Trust" and nothing more names no one
       // to write to, so it is left out rather than printed as paperwork.
       if (h('X-Mailing-No-Person')) dropped.push(`${fmtNum(h('X-Mailing-No-Person'))} whose owner is only a trust name`);
+      // The two blocks are said in their own sentence rather than in the list
+      // of skips above. Everything in that list is a record the file could not
+      // use; these are homes it chose to leave out, which is a different fact
+      // and the one Sez asked for a guarantee about.
+      const held = [];
+      if (h('X-Mailing-Held-Archived')) held.push(`${fmtNum(h('X-Mailing-Held-Archived'))} archived on RealScout`);
+      if (h('X-Mailing-Held-Unsubscribed')) held.push(`${fmtNum(h('X-Mailing-Held-Unsubscribed'))} unsubscribed in Mailchimp`);
       setMailNote(
         `${fmtNum(kept)} address${kept === 1 ? '' : 'es'} of ${fmtNum(h('X-Mailing-Matched'))} `
         + (apns.length ? 'selected' : 'matching') + ' parcels'
-        + (dropped.length ? ' — skipped ' + dropped.join(', ') + '.' : '.'),
+        + (dropped.length ? ' — skipped ' + dropped.join(', ') + '.' : '.')
+        + (held.length ? ` Held back ${held.join(' and ')}.` : ''),
       );
     } catch (e) {
       setMailNote('Could not build the mailing list: ' + ((e && e.message) || 'the request failed'));
@@ -1720,6 +1749,12 @@ const css = `
   .cmp-body { flex: 1; display: flex; min-height: 0; }
   .cmp-side { width: 272px; border-right: 1px solid #eef2f4; display: flex; flex-direction: column; min-height: 0; }
   .cmp-search { margin: 11px; padding: 7px 10px; border: 1px solid #ccd6dd; border-radius: 7px; font-size: 13px; }
+  .cmp-bulk { display: flex; align-items: center; gap: 6px; padding: 0 11px 9px; }
+  .cmp-bulk button { border: 1px solid #d6dfe4; background: #fff; border-radius: 6px;
+    padding: 4px 9px; font-size: 12px; color: #2b3a44; cursor: pointer; }
+  .cmp-bulk button:hover:not(:disabled) { background: #f1f6f9; border-color: #b9c9d3; }
+  .cmp-bulk button:disabled { opacity: 0.45; cursor: default; }
+  .cmp-count { margin-left: auto; font-size: 11.5px; color: #6b7a85; white-space: nowrap; }
   .cmp-list { flex: 1; overflow: auto; padding: 0 7px 11px; }
   .cmp-item { display: flex; align-items: center; gap: 8px; width: 100%; border: none; background: none;
     padding: 6px 8px; border-radius: 6px; cursor: pointer; text-align: left; font-size: 13px; color: #2b3a44; }

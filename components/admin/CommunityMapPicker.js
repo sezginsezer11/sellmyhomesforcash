@@ -14,7 +14,10 @@
     - A click toggles the community into the filter instead of opening a facts
       card. The side list and the dropdown hold the same selection.
     - It opens at the areas and only draws the 161 communities once one is
-      chosen, because 161 shapes at once is a smear rather than a map.
+      chosen, because 161 shapes at once is a smear rather than a map. Several
+      areas can be shown together, and "Select all" takes everything the list
+      is currently showing -- which the areas and the search box both narrow,
+      so it is "all of these" rather than "all 161".
 
   The boundaries are Sez's Google My Maps export, already in Supabase. They
   cover Carmel Valley and nothing else, which the panel says out loud -- a map
@@ -115,7 +118,10 @@ export default function CommunityMapPicker({ open, onClose, selected, onChange, 
   const [data, setData] = useState(null);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const [area, setArea] = useState('');
+  // Areas, plural: Sez picks Pacific Highlands Ranch and Del Mar Mesa together
+  // and wants both areas' communities in the list and on the map at once.
+  // Empty means every area, which is what "All areas" goes back to.
+  const [areas, setAreas] = useState([]);
   const [q, setQ] = useState('');
   const [basemap, setBasemap] = useState('light');
   const basemapRef = useRef('light');
@@ -163,7 +169,7 @@ export default function CommunityMapPicker({ open, onClose, selected, onChange, 
   }, [breaks]);
 
   const visible = useMemo(
-    () => shapes.filter((s) => !area || s.area === area), [shapes, area]);
+    () => shapes.filter((s) => !areas.length || areas.includes(s.area)), [shapes, areas]);
   // One row per community, not per polygon: the 175 shapes are 161 names, and
   // a list that showed Sterling twice would look like a bug rather than like
   // a neighbourhood that a road cuts in half.
@@ -184,6 +190,24 @@ export default function CommunityMapPicker({ open, onClose, selected, onChange, 
     onChange([...next]);
   }, [selected, onChange]);
   pickRef.current = toggle;
+
+  // Select all / Clear, over exactly what the list is showing -- the areas
+  // chosen and the search box both narrow it, so "Select all" after typing
+  // "ridge" picks the ridges and not all 161. It ADDS to the selection rather
+  // than replacing it, so picking PHR's communities and then Del Mar Mesa's
+  // keeps both; Clear takes away only the ones on screen, for the same reason.
+  const listedNames = useMemo(() => listed.map((s) => s.name), [listed]);
+  const allListedPicked = listedNames.length > 0 && listedNames.every((n) => picked.has(n));
+  const pickAllListed = useCallback(() => {
+    const next = new Set(selected || []);
+    for (const n of listedNames) next.add(n);
+    onChange([...next]);
+  }, [selected, onChange, listedNames]);
+  const clearListed = useCallback(() => {
+    const next = new Set(selected || []);
+    for (const n of listedNames) next.delete(n);
+    onChange([...next]);
+  }, [selected, onChange, listedNames]);
 
   const styleFor = useCallback((s, hover) => {
     const on = picked.has(s.name);
@@ -323,15 +347,20 @@ export default function CommunityMapPicker({ open, onClose, selected, onChange, 
         </div>
 
         <div className="cmp-areas">
-          <button type="button" className={area === '' ? 'on' : ''} onClick={() => setArea('')}>
+          <button type="button" className={areas.length === 0 ? 'on' : ''}
+            onClick={() => setAreas([])}
+            title="Every area. Clears the area chips; it does not clear the communities you have picked.">
             All areas ({new Set(shapes.map((s) => s.name)).size})
           </button>
           {(data?.areas || []).map((a) => {
             const n = new Set(shapes.filter((s) => s.area === a.name).map((s) => s.name)).size;
             if (!n) return null;
+            const on = areas.includes(a.name);
             return (
-              <button key={a.name} type="button" className={area === a.name ? 'on' : ''}
-                onClick={() => setArea(area === a.name ? '' : a.name)}>
+              <button key={a.name} type="button" className={on ? 'on' : ''}
+                title={on ? `Showing ${a.name}. Click to stop showing it.`
+                          : `Add ${a.name} to what the list and the map show.`}
+                onClick={() => setAreas(on ? areas.filter((x) => x !== a.name) : [...areas, a.name])}>
                 {a.name} ({n})
               </button>
             );
@@ -342,6 +371,25 @@ export default function CommunityMapPicker({ open, onClose, selected, onChange, 
           <div className="cmp-side">
             <input className="cmp-search" placeholder="Search communities…" value={q}
               onChange={(e) => setQ(e.target.value)} />
+            <div className="cmp-bulk">
+              <button type="button" onClick={pickAllListed}
+                disabled={listedNames.length === 0 || allListedPicked}
+                title={areas.length || q.trim()
+                  ? `Pick all ${listedNames.length} communities shown here`
+                  : `Pick all ${listedNames.length} communities`}>
+                Select all{listedNames.length ? ` (${listedNames.length})` : ''}
+              </button>
+              <button type="button" onClick={clearListed}
+                disabled={!listedNames.some((n) => picked.has(n))}
+                title="Unpick the communities shown here, leaving any others you have picked">
+                Clear
+              </button>
+              {/* Said plainly, because the count that matters is the one being
+                  carried back to the filter bar, not the one on screen. */}
+              <span className="cmp-count">
+                {picked.size ? `${picked.size} picked` : 'none picked'}
+              </span>
+            </div>
             <div className="cmp-list">
               {listed.length === 0 && <div className="cmp-empty">Nothing matches.</div>}
               {listed.map((s) => (
