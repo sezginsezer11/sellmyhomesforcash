@@ -104,6 +104,13 @@ const SCORE_FIELDS = ',seller_score,scored_contacts';
 // because they arrive with it and go missing with it.
 const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest';
 
+// The styles of email address on a parcel, as a set: ['gmail','company'] for a
+// home where one owner uses Gmail and another writes from work. An array
+// rather than a column per provider, because the question is "any of these"
+// and the list of providers will keep growing -- a new one is a row in
+// public.email_domain_styles, not another column here and another migration.
+const EMAIL_FIELDS = ',email_kinds';
+
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
 // dates are nearly always wanted largest or most recent first.
@@ -549,6 +556,26 @@ export async function GET(request) {
   };
   const contactFilter = [...new Set(url.searchParams.getAll('contact').filter((v) => CONTACT_COLUMNS[v]))];
 
+  // "What sort of email address is on file": ?email=gmail&email=aol. ORed, not
+  // ANDed like the contact flags above -- these are alternatives, and nobody
+  // wants the parcels that have a Gmail AND an AOL address on the same home.
+  // Postgres answers it with array overlap in one operator.
+  //
+  // 'personal' is the whole consumer-provider set in one pick, so "a personal
+  // address of any kind" does not mean remembering to tick twelve boxes. It is
+  // expanded here rather than stored, so adding a provider to
+  // public.email_domain_styles widens it without touching this file.
+  const EMAIL_STYLES = [
+    'gmail', 'yahoo', 'hotmail', 'aol', 'microsoft', 'apple',
+    'comcast', 'att', 'spectrum', 'cox', 'verizon', 'other_personal',
+  ];
+  const emailAsked = [...new Set(url.searchParams.getAll('email').filter(Boolean))];
+  const emailFilter = [...new Set(emailAsked.flatMap((v) => (
+    v === 'personal' ? EMAIL_STYLES
+      : (EMAIL_STYLES.includes(v) || v === 'company' || v === 'edu') ? [v]
+      : []
+  )))];
+
   // The seller score: ?score_min= and ?score_max= are an inclusive band, and
   // ?score=none asks for the parcels nobody has scored. A band and "no score"
   // are different questions -- a score of 0 is a judgement, no score is the
@@ -596,7 +623,9 @@ export async function GET(request) {
     let sel = supabaseAdmin
       .from(table)
       .select(
-        fields || (withMap ? MAPPED_FIELDS + (withScore ? SCORE_FIELDS + SIGNAL_FIELDS : '') : PARCEL_FIELDS),
+        fields || (withMap
+          ? MAPPED_FIELDS + (withScore ? SCORE_FIELDS + SIGNAL_FIELDS + EMAIL_FIELDS : '')
+          : PARCEL_FIELDS),
         { count: 'exact' },
       )
       .or(zipFilter);
@@ -688,6 +717,15 @@ export async function GET(request) {
       if (!withScore && (sources.length !== leadSources.length
           || excluded.length !== leadExcluded.length || signalFilter.length)) {
         const msg = 'In Mailchimp, "listing that didn\'t sell" and "home value interest" need add_parcel_mailchimp.sql and then add_mls_parcels_mapped_view.sql to be run — they add the columns that answer them. Until then those picks are ignored.';
+        if (!warnings.includes(msg)) warnings.push(msg);
+      }
+      // Any of the chosen styles present on the parcel. overlaps() is
+      // PostgREST's array-overlap operator, so the OR happens in the database
+      // alongside the count and the paging, not over the fetched page.
+      if (withScore) {
+        if (emailFilter.length) sel = sel.overlaps('email_kinds', emailFilter);
+      } else if (emailFilter.length) {
+        const msg = 'The email address filter needs add_email_domain_styles.sql and then add_mls_parcels_mapped_view.sql to be run — they add the column that answers it. Until then it is ignored, and these results are NOT filtered by email.';
         if (!warnings.includes(msg)) warnings.push(msg);
       }
 
@@ -929,6 +967,7 @@ export async function GET(request) {
       // for it rather than putting it bottom of a ranking it was never in.
       seller_score: m.seller_score ?? null,
       scored_contacts: m.scored_contacts ?? null,
+      email_kinds: Array.isArray(m.email_kinds) ? m.email_kinds : null,
       has_mailchimp: m.has_mailchimp === true,
       failed_to_sell: m.failed_to_sell === true,
       has_value_interest: m.has_value_interest === true,

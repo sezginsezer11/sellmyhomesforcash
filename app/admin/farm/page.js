@@ -100,6 +100,9 @@ const EMPTY = {
   // ['realscout', 'realgeeks'], '-realscout' / '-realgeeks' for the ones that
   // must NOT, or ['none'] for the parcels no lead points at.
   leads: [],
+  // Which styles of email address count, ORed: provider keys like 'gmail',
+  // plus 'personal' for all of them at once, 'company' and 'edu'.
+  emails: [],
 };
 
 // What the page opens on, and what Reset goes back to. Sez asked for Sterling
@@ -143,6 +146,62 @@ const CONTACT_OPTIONS = [
   { value: 'no-email', label: 'No email address' },
   { value: 'no-owner', label: 'No owner on file' },
 ];
+
+// What sort of email address the owner uses. Ordered by how many parcels in
+// the four ZIPs actually have one, because a list ordered by anything else
+// makes you hunt for Gmail.
+//
+// These OR each other: Gmail + AOL is either, not both. A home can hold
+// several -- two owners, or one who writes from work as well -- so a parcel
+// shows up under each style it has.
+//
+// The groupings follow who runs the mailbox, not the spelling: Hotmail,
+// Outlook, MSN and Live are all Microsoft, but Hotmail is kept apart because
+// an address someone has kept since Hotmail was Hotmail says something that
+// a new outlook.com does not.
+const EMAIL_OPTIONS = [
+  { value: 'gmail', label: 'Gmail' },
+  { value: 'yahoo', label: 'Yahoo' },
+  { value: 'hotmail', label: 'Hotmail' },
+  { value: 'aol', label: 'AOL' },
+  { value: 'att', label: 'AT&T / SBC / Pacbell' },
+  { value: 'spectrum', label: 'Road Runner / Spectrum' },
+  { value: 'microsoft', label: 'Outlook / MSN / Live' },
+  { value: 'comcast', label: 'Comcast' },
+  { value: 'apple', label: 'iCloud / me.com' },
+  { value: 'verizon', label: 'Verizon / Frontier' },
+  { value: 'cox', label: 'Cox' },
+  { value: 'other_personal', label: 'Another personal provider' },
+  { value: 'personal', label: 'Any personal provider' },
+  { value: 'company', label: 'Company domain' },
+  { value: 'edu', label: '.edu address' },
+];
+
+const EMAIL_TITLES = {
+  aol: 'aol.com, and the rest of what AOL ran: CompuServe, Netscape, AIM.',
+  att: 'att.net, sbcglobal.net, pacbell.net, bellsouth.net, prodigy.net and the other Bell names.',
+  spectrum: 'san.rr.com and every other rr.com, plus roadrunner.com and charter.net.',
+  apple: 'icloud.com, me.com, mac.com.',
+  verizon: 'verizon.net, frontier, GTE, CenturyTel and the old US West names.',
+  other_personal: 'A consumer provider outside the big names — EarthLink, Juno, NetZero, Excite, a regional cable or DSL account, Proton, or a provider from outside the US.',
+  personal: 'Any of the consumer providers above, in one pick.',
+  company: 'A domain that is none of the consumer providers and not a .edu — in practice an employer or the owner\u2019s own business. Qualcomm, Scripps Health and a long tail of law and finance firms lead it here. A small provider nobody has listed yet would land here too: add it to public.email_domain_styles and it moves.',
+  edu: 'Any address ending .edu — UCSD leads it by a distance.',
+  gmail: 'gmail.com and googlemail.com.',
+};
+
+// The full label for a style, for tooltips: built from the options above so
+// there is one place to rename a provider.
+const EMAIL_LABELS = Object.fromEntries(EMAIL_OPTIONS.map((o) => [o.value, o.label]));
+
+// A parcel's styles, for the row drawer. Short labels: the drawer has no room
+// for "AT&T / SBC / Pacbell".
+const EMAIL_SHORT = {
+  gmail: 'Gmail', yahoo: 'Yahoo', hotmail: 'Hotmail', aol: 'AOL',
+  att: 'AT&T', spectrum: 'Spectrum', microsoft: 'Outlook', comcast: 'Comcast',
+  apple: 'iCloud', verizon: 'Verizon', cox: 'Cox',
+  other_personal: 'Other personal', company: 'Company', edu: '.edu',
+};
 
 // Keep a pick and its opposite from being asked for at once, the same way the
 // lead filter does.
@@ -336,6 +395,11 @@ function ParcelFacts({ row }) {
         {row.has_realscout && <span className="f-pill on">RealScout contact</span>}
         {row.has_realgeeks && <span className="f-pill on">Real Geeks lead</span>}
         {row.has_mailchimp && <span className="f-pill on" title="Matched to someone in the Mailchimp audience">In Mailchimp</span>}
+        {(row.email_kinds || []).map((k) => (
+          <span key={k} className="f-pill" title={'Email address on file: ' + (EMAIL_LABELS[k] || k)}>
+            {EMAIL_SHORT[k] || k}
+          </span>
+        ))}
         {row.failed_to_sell && (
           <span className="f-pill warn" title="Expired, canceled or withdrawn since the owner bought it">
             Didn&rsquo;t sell
@@ -770,6 +834,7 @@ function Table({ token }) {
     for (const t of a.tags) p.append('tag_in', t);
     for (const v of a.leads) p.append('lead', v);
     for (const v of a.contacts) p.append('contact', v);
+    for (const v of a.emails) p.append('email', v);
     // dir is null right after switching column: leave it off so the server
     // applies that column's own default rather than receiving "null".
     if (dir) p.set('dir', dir);
@@ -875,6 +940,7 @@ function Table({ token }) {
       'beds', 'baths', 'living_sqft', 'lot_sqft', 'year_built', 'last_sale_date', 'last_sale_price',
       'last_status', 'last_off_market_date', 'last_list_price', 'total_listings', 'times_sold',
       'seller_score', 'scored_contacts', 'has_mailchimp', 'failed_to_sell', 'has_value_interest',
+      'email_kinds',
       'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual', 'lat', 'lng', 'source'];
     const esc = (v) => '"' + (v == null ? '' : String(v).replace(/"/g, '""')) + '"';
     // The ticked rows if any are ticked, otherwise the page you are looking at.
@@ -1065,6 +1131,14 @@ function Table({ token }) {
           options={CONTACT_OPTIONS}
           selected={draft.contacts}
           onChange={(v) => set('contacts')(normalizeContacts(draft.contacts, v))} />
+        {/* The style of the owner's email address, by who runs the mailbox.
+            Next to the contact filter because it narrows the same thing: not
+            whether you have an address, but what kind you have. */}
+        <MultiSelect placeholder="Any email"
+          options={EMAIL_OPTIONS}
+          titles={EMAIL_TITLES}
+          selected={draft.emails}
+          onChange={set('emails')} />
         {/* How likely the owner is to sell, 0-100. Beside the lead and contact
             filters because it answers the same question they do: who is worth
             the call. */}

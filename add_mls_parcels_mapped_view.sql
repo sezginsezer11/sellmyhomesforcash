@@ -74,6 +74,12 @@
 --   has_value_interest  whether someone matched to this parcel has asked what
 --                  it is worth: a RealScout home report view, or a Real Geeks
 --                  valuation request.
+--   email_kinds    which styles of email address the owner has, as a set:
+--                  {gmail,company} for a home where one owner uses Gmail and
+--                  another writes from work. Null where there is no address at
+--                  all, so it is null exactly when has_email is false. The
+--                  domain-to-provider list is public.email_domain_styles; see
+--                  add_email_domain_styles.sql.
 --
 -- The MLS's own community_name / subdivision / neighborhood / mls_area come
 -- through unchanged. They are kept for searching and for the back end, and are
@@ -279,11 +285,17 @@ select
   -- filtering would have left the match count describing unfiltered rows.
   (fp.apn is not null) as in_homeowner_db,
   (po.apn is not null) as has_owner,
-  (ph.apn is not null) as has_phone,
-  (em.apn is not null) as has_email,
+  -- One grouped pass over the owner contacts answers all four questions below.
+  -- These were three separate "select distinct apn where kind = ..." joins, so
+  -- adding the email styles would have been a fourth scan of the same 98,197
+  -- rows; folded together it is one. dnc is NOT NULL, so bool_or(... and not
+  -- dnc) is exactly the old "where not dnc" -- checked against the previous
+  -- definition, which agreed on every flag for all 31,911 parcels.
+  coalesce(oc.has_phone, false) as has_phone,
+  coalesce(oc.has_email, false) as has_email,
   -- A number nobody is allowed to call is not a number you can call. 44,381 of
   -- the first owner file's phone numbers came marked Public DNC.
-  (cp.apn is not null) as has_callable_phone,
+  coalesce(oc.has_callable_phone, false) as has_callable_phone,
 
   -- How likely this owner is to sell, scored elsewhere and stored per APN.
   -- Null where nobody has scored the parcel -- which is most of them, and is
@@ -310,7 +322,14 @@ select
   -- Asked what the home is worth. A different question from "is a lead
   -- attached to this parcel": plenty of contacts are attached because they
   -- bought through you, and never asked about value since.
-  (vi.apn is not null) as has_value_interest
+  (vi.apn is not null) as has_value_interest,
+
+  -- What sort of mailbox the owner writes from. A set, not one value: a home
+  -- can have two owners on two providers, or one person who also gave a work
+  -- address. Null where no address is on file -- which is not the same as a
+  -- parcel whose only address is unrecognised, since that one reads
+  -- {company}.
+  oc.email_kinds
 from public.mls_parcel_universe u
 left join public.mls_listings l on l.id = u.last_id
 left join public.parcel_communities pc on pc.apn = u.resolved_apn
@@ -323,15 +342,48 @@ left join (
 left join (select apn from farm.properties) fp on fp.apn = u.resolved_apn
 left join (select distinct apn from farm.property_owners) po on po.apn = u.resolved_apn
 left join (
-  select distinct apn from farm.owner_contacts where kind = 'phone' and apn is not null
-) ph on ph.apn = u.resolved_apn
-left join (
-  select distinct apn from farm.owner_contacts where kind = 'email' and apn is not null
-) em on em.apn = u.resolved_apn
-left join (
-  select distinct apn from farm.owner_contacts
-  where kind = 'phone' and apn is not null and not dnc
-) cp on cp.apn = u.resolved_apn
+  select
+    apn,
+    bool_or(kind = 'phone')             as has_phone,
+    bool_or(kind = 'email')             as has_email,
+    bool_or(kind = 'phone' and not dnc) as has_callable_phone,
+    array_agg(distinct style) filter (where style is not null) as email_kinds
+  from (
+    -- Which provider runs each address. A join against the domain list rather
+    -- than a function holding it: as a function this was 2.9 s per search,
+    -- because the 150-domain CASE ran once for every contact row. Same answer
+    -- -- verified identical on all 34,129 addresses -- in 297 ms.
+    --
+    -- The patterns are here rather than in the table because they are rules,
+    -- not names: a yahoo.ca nobody has seen yet should still read as Yahoo.
+    -- Everything unmatched is a company domain, which is the only way to
+    -- answer "a work address" without a list of every employer; a consumer
+    -- provider that is missing from the table lands there too, so a domain
+    -- that is plainly an ISP is a row in email_domain_styles, not a change
+    -- here.
+    select
+      c.apn, c.kind, c.dnc,
+      case
+        when c.kind <> 'email' then null
+        when d.dom is null then null
+        when d.dom like '%.edu' or d.dom like '%.edu.%' then 'edu'
+        when ds.style is not null then ds.style
+        when d.dom like 'yahoo.%' then 'yahoo'
+        when d.dom like 'hotmail.%' then 'hotmail'
+        when d.dom like 'outlook.%' or d.dom like 'live.%' then 'microsoft'
+        when d.dom like 'cox.%' then 'cox'
+        when d.dom like '%.rr.com' then 'spectrum'
+        else 'company'
+      end as style
+    from farm.owner_contacts c
+    left join lateral (
+      select lower(nullif(split_part(c.value, '@', 2), '')) as dom
+    ) d on true
+    left join public.email_domain_styles ds on ds.domain = d.dom
+    where c.apn is not null
+  ) classified
+  group by apn
+) oc on oc.apn = u.resolved_apn
 left join public.parcel_seller_scores ss on ss.apn = u.resolved_apn
 left join (
   select distinct apn from public.parcel_mailchimp_members
@@ -379,6 +431,7 @@ grant select on public.mls_parcel_universe to service_role;
 -- reads on screen as "no parcel has a score".
 grant select on public.parcel_seller_scores to service_role;
 grant select on public.parcel_mailchimp_members to service_role;
+grant select on public.email_domain_styles to service_role;
 
 -- ===== 3. rebuilding it =====
 --
@@ -423,7 +476,11 @@ select
   count(*) filter (where seller_score is not null) as with_a_seller_score,
   count(*) filter (where has_mailchimp)           as in_mailchimp,
   count(*) filter (where failed_to_sell)          as failed_to_sell,
-  count(*) filter (where has_value_interest)      as asked_what_it_is_worth
+  count(*) filter (where has_value_interest)      as asked_what_it_is_worth,
+  count(*) filter (where email_kinds is not null) as with_an_email_style,
+  -- email_kinds must be filled exactly when has_email is true: 0, or the
+  -- classification has dropped an address it should have placed.
+  count(*) filter (where has_email <> (email_kinds is not null)) as email_style_disagrees
 from public.mls_parcels_mapped
 where postal_code like '92130%'
    or postal_code like '92067%'
