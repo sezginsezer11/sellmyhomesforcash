@@ -600,6 +600,18 @@ const VERDICTS = {
   disposable: ['bad',   'Disposable', 'A throwaway address from a temporary email service. Not worth mailing.'],
 };
 
+// Who an address looks like it belongs to. A likely match, never proof: it
+// says only that the part before the @ carries that person's name.
+function EmailPerson({ p }) {
+  if (!p) return <span className="f-whose none" title="Nothing in the part before the @ matches any name we hold for this home.">no name match</span>;
+  return (
+    <span className="f-whose" title={'Looks like ' + p.name + ': ' + p.why + '. A likely match from the name alone, not proof the address is theirs.'}>
+      looks like {p.name}
+      {p.labels && p.labels.length ? <span className="f-whosefrom"> ({p.labels.join(', ')})</span> : null}
+    </span>
+  );
+}
+
 function EmailVerdict({ v }) {
   if (!v || !v.result) {
     return <span className="f-pill vq none" title="This address has not been checked yet. Only Pacific Highlands Ranch has been run.">Not checked</span>;
@@ -627,6 +639,7 @@ function ParcelOwners({ data, err, loading }) {
   // a title owner has.
   const loosePhones = data?.contacts?.phones || [];
   const looseEmails = data?.contacts?.emails || [];
+  const roster = data?.roster || [];
   const anyLoose = loosePhones.length + looseEmails.length > 0;
   return (
     <>
@@ -682,6 +695,7 @@ function ParcelOwners({ data, err, loading }) {
                   <EmailVerdict v={c.verification} />
                   {c.label && <span className="f-contactlabel">{c.label}</span>}
                   {c.source === 'propstream' && <span className="f-pill ps">PropStream</span>}
+                  <EmailPerson p={c.person} />
                 </li>
               ))}
             </ul>
@@ -691,6 +705,29 @@ function ParcelOwners({ data, err, loading }) {
           )}
         </div>
       ))}
+
+      {!!roster.length && (
+        <div className="f-ownercard">
+          <div className="f-ownername">
+            Everyone named on this home
+            <span className="f-pill" title="Gathered from the deed, PropStream's owner and buyer fields, and the skip trace. Shown as recorded.">{roster.length}</span>
+          </div>
+          <div className="f-drawersub">
+            The buyer names are the dependable ones. They are recorded surname
+            first, and which word is the surname cannot be told reliably, so
+            they are shown in the order the record has them.
+          </div>
+          <ul className="f-roster">
+            {roster.map((r, i) => (
+              <li key={r.name + i} className={r.is_entity ? 'ent' : ''}>
+                <span className="f-rostername">{r.name}</span>
+                <span className="f-rosterfrom">{r.labels.join(', ')}</span>
+                {r.is_entity && <span className="f-pill" title="A trust or other entity rather than a person. PropStream cuts this field to 30 characters, so it can stop mid-word; it is shown exactly as recorded and never split into names.">not a person</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {anyLoose && (
         <div className="f-ownercard">
@@ -722,6 +759,7 @@ function ParcelOwners({ data, err, loading }) {
                   <a href={'mailto:' + c.value}>{c.value}</a>
                   <EmailVerdict v={c.verification} />
                   {c.source === 'propstream' && <span className="f-pill ps">PropStream</span>}
+                  <EmailPerson p={c.person} />
                 </li>
               ))}
             </ul>
@@ -2601,6 +2639,15 @@ const css = `
   .f-pill.vq.maybe { background: #fcefd9; color: #8a5a10; }
   .f-pill.vq.bad   { background: #fae7e4; color: #9d2f22; }
   .f-pill.vq.none  { background: #f1f3f4; color: #76838a; font-weight: 500; }
+  .f-roster { list-style: none; margin: 6px 0 0; padding: 0; }
+  .f-roster li { display: flex; align-items: baseline; gap: 8px; padding: 3px 0; flex-wrap: wrap; }
+  .f-roster li.ent .f-rostername { color: #67737a; font-style: italic; }
+  .f-rostername { font-weight: 600; }
+  .f-rosterfrom { font-size: 12px; color: #76838a; }
+  /* Said quietly: it is a guess from the name, not a fact about the address. */
+  .f-whose { font-size: 12px; color: #4a5b66; margin-left: 6px; }
+  .f-whose.none { color: #9aa6ad; font-style: italic; }
+  .f-whosefrom { color: #8a969d; }
   .f-ownercard { border: 1px solid #e6ecef; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
   .f-ownername { font-weight: 600; color: #1a2630; margin-bottom: 4px; }
   .f-contacts { list-style: none; margin: 8px 0 0; padding: 0; }
