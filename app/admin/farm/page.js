@@ -475,32 +475,12 @@ function ParcelFacts({ row }) {
               : String(row.seller_score)}</dd>
         </div>
       </dl>
+      {/* What this home IS. What has happened with it as a lead moved under
+          the contacts, where Sez asked for it -- it belongs next to the
+          people, not next to the lot size, and it was only ever showing the
+          facts that were true. */}
       <div className="f-drawertags">
-        {/* The blocks come first and in the warning colour: everything else
-            here says what you may do with this home, and these two say what
-            you may not. Worth seeing before the phone number, not after. */}
-        {row.rs_archived && (
-          <span className="f-pill warn" title="Archived on RealScout — do not add this home back. Either an archived contact is matched to it, or an owner here uses an archived contact's email. The mailing export holds it back on its own.">Archived on RealScout</span>
-        )}
-        {row.mc_unsubscribed && (
-          <span className="f-pill warn" title="Someone on this home unsubscribed in Mailchimp. The mailing export holds it back on its own.">Unsubscribed in Mailchimp</span>
-        )}
-        {row.mc_bounced && (
-          <span className="f-pill warn" title="A Mailchimp address on this home bounced and was cleaned from the audience. The mailing export holds it back on its own.">Mailchimp bounced</span>
-        )}
         {row.never_listed && <span className="f-pill">Never listed</span>}
-        {row.has_realscout && <span className="f-pill on">RealScout contact</span>}
-        {row.has_realgeeks && <span className="f-pill on">Real Geeks lead</span>}
-        {row.has_mailchimp && <span className="f-pill on" title="Matched to someone in the Mailchimp audience">In Mailchimp</span>}
-        {row.has_mailchimp_open && (
-          <span className="f-pill on" title="Has opened at least one Mailchimp email">Opened an email</span>
-        )}
-        {row.has_mailchimp_subscribed && (
-          <span className="f-pill on" title="Still subscribed in Mailchimp — not unsubscribed or cleaned">Still subscribed</span>
-        )}
-        {row.has_realgeeks_subscribed && (
-          <span className="f-pill on" title="A Real Geeks lead here has not opted out of email and has a working address">Real Geeks email OK</span>
-        )}
         {row.owner_lives_elsewhere === true && (
           <span className="f-pill" title="The owner on file mails somewhere else">Non owner occupied</span>
         )}
@@ -512,18 +492,66 @@ function ParcelFacts({ row }) {
             {EMAIL_SHORT[k] || k}
           </span>
         ))}
-        {row.failed_to_sell && (
-          <span className="f-pill warn" title="Expired, canceled or withdrawn since the owner bought it">
-            Didn&rsquo;t sell
-          </span>
-        )}
-        {row.has_value_interest && (
-          <span className="f-pill on" title="Viewed a RealScout home report, or asked Real Geeks what it is worth">
-            Asked what it&rsquo;s worth
-          </span>
-        )}
       </div>
     </>
+  );
+}
+
+// Where this home stands as a lead, under the contacts, as yes or no on every
+// line rather than a handful of pills for whatever happened to be true. "Not
+// in Mailchimp" is worth knowing before you pick up the phone, and a pill that
+// is simply absent never said it.
+//
+// Every line reads the same column its filter reads, so the panel and the
+// filter bar can never tell Sez different things about the same home. The
+// labels are the filters' own words for the same reason.
+const LEAD_STATUS_ROWS = [
+  ['has_realscout', 'Has a RealScout contact', 'Matched to a contact in RealScout.'],
+  ['has_realgeeks', 'Has a Real Geeks lead', 'Matched to a lead in Real Geeks.'],
+  ['has_mailchimp', 'In Mailchimp', 'Matched to someone in the Mailchimp audience.'],
+  ['failed_to_sell', 'Listing that didn\u2019t sell', 'Expired, canceled or withdrawn since the owner bought it.'],
+  ['has_value_interest', 'Home value interest', 'Viewed a RealScout home report, or asked Real Geeks what it is worth.'],
+  ['has_mailchimp_open', 'Opened a Mailchimp email', 'Has opened at least one Mailchimp email.'],
+  ['has_mailchimp_subscribed', 'Still subscribed in Mailchimp', 'Subscribed, and not unsubscribed or cleaned.'],
+  ['has_realgeeks_subscribed', 'Still subscribed to Real Geeks', 'A Real Geeks lead here has not opted out of email and has a working address.'],
+];
+
+// The three that say what you may NOT do. Red when true, and said plainly.
+const LEAD_BLOCK_ROWS = [
+  ['rs_archived', 'Archived on RealScout', 'Do not add this home back. Either an archived contact is matched to it, or an owner here uses an archived contact\u2019s email. The mailing export holds it back on its own.'],
+  ['mc_unsubscribed', 'Unsubscribed in Mailchimp', 'Someone on this home unsubscribed. The mailing export holds it back on its own.'],
+  ['mc_bounced', 'Mailchimp address bounced', 'An address here bounced and was cleaned from the audience. The mailing export holds it back on its own.'],
+];
+
+function ParcelLeadStatus({ row }) {
+  // The same rule the "No lead at all" filter uses: none of the three lists
+  // knows this home.
+  const noLead = !row.has_realscout && !row.has_realgeeks && !row.has_mailchimp;
+  const blocked = LEAD_BLOCK_ROWS.filter(([k]) => row[k]);
+  return (
+    <div className="f-leadstatus">
+      <div className="f-peoplehead">Where this home stands</div>
+      {noLead && (
+        <p className="f-leadnone" title="Not in RealScout, not in Real Geeks and not in Mailchimp.">
+          No lead at all \u2014 nobody here is in RealScout, Real Geeks or Mailchimp.
+        </p>
+      )}
+      {!!blocked.length && (
+        <ul className="f-leadblocks">
+          {blocked.map(([k, label, why]) => (
+            <li key={k} title={why}><span className="f-pill warn">{label}</span></li>
+          ))}
+        </ul>
+      )}
+      <dl className="f-leadgrid">
+        {LEAD_STATUS_ROWS.map(([k, label, why]) => (
+          <div key={k} className={row[k] ? 'yes' : undefined} title={why}>
+            <dt>{label}</dt>
+            <dd>{row[k] ? 'Yes' : 'No'}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
   );
 }
 
@@ -897,6 +925,7 @@ function ParcelDetailRow({ token, row, colSpan }) {
           <div className="f-detailcol f-detailwide">
             <h4>Owners {owners.length ? <span className="f-count">{owners.length}</span> : null}</h4>
             <ParcelOwners data={data} err={err} loading={loading} />
+            <ParcelLeadStatus row={row} />
           </div>
           {data?.propstream && (
             <div className="f-detailcol f-detailwide">
@@ -963,6 +992,7 @@ function ParcelDetail({ token, row, onClose }) {
             <div className="f-drawersection">
               <h4>Owners {owners.length ? <span className="f-count">{owners.length}</span> : null}</h4>
               <ParcelOwners data={data} err={err} loading={loading} />
+              <ParcelLeadStatus row={row} />
             </div>
           </div>
 
@@ -2353,6 +2383,19 @@ const css = `
   .f-psloans { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
   .f-psloan { padding-top: 8px; border-top: 1px solid #e4e9ee; }
   .f-pill.ps { background: #ede4fb; color: #4a2a7a; border-color: #d4c2f0; }
+  .f-leadstatus { margin: 12px 0 0; padding: 10px 12px; background: #f6f8fa; border-radius: 8px; }
+  .f-leadnone { margin: 0 0 8px; font-size: 12px; color: #7a3b14; background: #fdf1e6;
+    border: 1px solid #f3d9bf; border-radius: 6px; padding: 6px 8px; }
+  .f-leadblocks { list-style: none; margin: 0 0 8px; padding: 0; display: flex;
+    gap: 6px; flex-wrap: wrap; }
+  .f-leadgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 4px 14px; margin: 0; }
+  .f-leadgrid > div { display: flex; align-items: baseline; justify-content: space-between;
+    gap: 10px; padding: 3px 0; border-bottom: 1px dotted #e1e7ec; min-width: 0; }
+  .f-leadgrid dt { font-size: 12px; color: #5a6672; overflow-wrap: anywhere; }
+  .f-leadgrid dd { margin: 0; font-size: 12px; font-weight: 600; color: #98a4ae; flex: 0 0 auto; }
+  .f-leadgrid > div.yes dt { color: #1a2630; }
+  .f-leadgrid > div.yes dd { color: #1c5b34; }
   .f-people { margin: 12px 0 0; padding: 10px 12px; background: #f6f8fa; border-radius: 8px; }
   .f-peoplehead { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: #5a6672; margin-bottom: 6px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .f-people .f-contacts { margin: 0; }

@@ -1196,7 +1196,15 @@ export async function GET(request) {
       mail_city: mail.mail_city || null,
       mail_state: mail.mail_state || null,
       mail_zip: mail.mail_zip || null,
-      owner_lives_elsewhere: mail.owner_lives_elsewhere || false,
+      // owner_lives_elsewhere is NOT set again here. It is assigned above from
+      // the view, in its three states, and a second assignment in the same
+      // object silently won -- turning "nobody knows" into "owner occupied"
+      // for every home with no mailing row. That was 15,843 of the farm's
+      // 30,907 keyed homes reading a green "Owner occupied" pill the data
+      // never supported, while the Occupancy filter correctly called the same
+      // homes unknown. Where both sources know the answer they never disagree,
+      // so the view's value loses nothing and keeps the panel and the filter
+      // telling Sez the same thing.
       last_status: m.last_status,
       last_off_market_date: m.last_off_market_date,
       last_list_price: m.last_list_price ?? m.last_current_price,
