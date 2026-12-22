@@ -134,9 +134,32 @@ function openingFilters() {
 // phone number" + "Has an email address" is the list you can both call and
 // write to, not either.
 //
-// "not on DNC" is its own option because it has to be: 44,381 of the first
-// owner file's 79,000 phone numbers came marked Public DNC, so "has a phone
-// number" and "has a number you may call" are very different lists.
+// "not on DNC" is its own option because it has to be: the owner files mark
+// numbers Public DNC, and "has a phone number" and "has a number you may call"
+// should be very different lists.
+//
+// THEY ARE NOT, IN THE DATA LOADED TODAY. All 64,068 stored phone numbers carry
+// dnc = false, so this option currently returns exactly what "Has a phone
+// number" returns -- 14,879 parcels either way. The reason is history, not
+// logic: both owner files were imported on 4 December at 01:17 and 07:30 UTC,
+// and the commit that taught the importer to read the "Phone n DNC" column
+// landed at 08:01 UTC that morning, 31 minutes after the second one. The
+// importer is correct now (it reads "Public DNC" as dnc = true, and the raw
+// rows still in farm.import_rows show 21,278 of them on Phone 1 alone); the
+// stored contacts simply predate it and have never been re-imported.
+//
+// Said out loud in the tooltip below, because a filter that looks like it
+// protects you and does not is worse than no filter at all.
+const CONTACT_TITLES = {
+  owner: 'A name is on file for this parcel from the title data.',
+  phone: 'At least one phone number is on file.',
+  callable: 'NOT FILTERING ANYTHING RIGHT NOW. Every stored number is marked "not on DNC", because the owner files were imported 31 minutes before the importer learned to read the DNC column. This returns the same 14,879 parcels as "Has a phone number". Re-import both owner files to make it mean what it says.',
+  email: 'At least one email address is on file.',
+  'no-owner': 'No name on file for this parcel.',
+  'no-phone': 'No phone number on file.',
+  'no-email': 'No email address on file.',
+};
+
 const CONTACT_OPTIONS = [
   { value: 'owner', label: 'Has an owner on file' },
   { value: 'phone', label: 'Has a phone number' },
@@ -1006,7 +1029,7 @@ function Table({ token }) {
       'last_status', 'last_off_market_date', 'last_list_price', 'total_listings', 'times_sold',
       'seller_score', 'scored_contacts', 'has_mailchimp', 'failed_to_sell', 'has_value_interest',
       'email_kinds', 'has_mailchimp_open', 'has_mailchimp_subscribed',
-      'has_realgeeks_subscribed', 'owner_lives_elsewhere',
+      'has_realgeeks_subscribed',
       'hoa_fee', 'hoa_fee_frequency', 'mello_roos_annual', 'lat', 'lng', 'source'];
     const esc = (v) => '"' + (v == null ? '' : String(v).replace(/"/g, '""')) + '"';
     // The ticked rows if any are ticked, otherwise the page you are looking at.
@@ -1203,6 +1226,7 @@ function Table({ token }) {
 
         <MultiSelect placeholder="Any contact info"
           options={CONTACT_OPTIONS}
+          titles={CONTACT_TITLES}
           note="Every box you tick must be true — two ticks means both."
           selected={draft.contacts}
           onChange={(v) => set('contacts')(normalizeContacts(draft.contacts, v))} />
