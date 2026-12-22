@@ -138,24 +138,31 @@ function openingFilters() {
 // numbers Public DNC, and "has a phone number" and "has a number you may call"
 // should be very different lists.
 //
-// THEY ARE NOT, IN THE DATA LOADED TODAY. 6 of the 64,070 stored phone numbers
-// carry dnc = true -- all 6 from the PropStream test of 22 December, across 3
-// homes -- and no home has every one of its numbers flagged, so this option
-// still returns exactly what "Has a phone number" returns: 14,789 parcels
-// either way. The bulk of the data is the problem, and the reason is history,
-// not logic: both owner files were imported on 4 December at 01:17 and 07:30 UTC,
-// and the commit that taught the importer to read the "Phone n DNC" column
-// landed at 08:01 UTC that morning, 31 minutes after the second one. The
-// importer is correct now (it reads "Public DNC" as dnc = true, and the raw
-// rows still in farm.import_rows show 21,278 of them on Phone 1 alone); the
-// stored contacts simply predate it and have never been re-imported.
+// IT NOW FILTERS, BUT ONLY OVER PART OF THE DATA. The PropStream import of
+// 22 December brought DNC flags with it: 5,065 of its 9,280 numbers (54.6%) are
+// marked Public DNC. Across everything stored that is 5,071 of 73,348 numbers,
+// and 133 homes now have a phone number but no number anyone may call, so
+// "Has a phone not on DNC" returns 15,584 parcels where "Has a phone number"
+// returns 15,717. Before that import the two were identical.
 //
-// Said out loud in the tooltip below, because a filter that looks like it
-// protects you and does not is worse than no filter at all.
+// THE TITLE HALF STILL CARRIES NO FLAGS: 6 of 64,068 numbers, which is 0.0%.
+// That is history, not logic -- both owner files were imported on 4 December at
+// 01:17 and 07:30 UTC, and the commit that taught the importer to read the
+// "Phone n DNC" column landed at 08:01 that morning, 31 minutes after the
+// second. The raw rows still in farm.import_rows show 21,278 flags on Phone 1
+// alone, so the information is held, just not where the filter reads it.
+//
+// So the filter now excludes real DNC numbers, but it cannot see the 87% of
+// stored numbers that came from title. A home whose numbers all came from
+// those files still passes this filter whatever the truth is. Re-importing the
+// two owner files is what would close the gap.
+//
+// Said out loud in the tooltip below, because a filter that protects you only
+// over part of the data, without saying so, is worse than no filter at all.
 const CONTACT_TITLES = {
   owner: 'A name is on file for this parcel from the title data.',
   phone: 'At least one phone number is on file.',
-  callable: 'NOT FILTERING ANYTHING RIGHT NOW. Only 6 of 64,070 stored numbers are marked on DNC (the PropStream test of 22 December, across 3 homes), and no home has every number flagged, so this returns the same 14,789 parcels as "Has a phone number". The owner files were imported 31 minutes before the importer learned to read the DNC column; re-import both to make this mean what it says.',
+  callable: 'Filters, but only over part of the data. 5,071 of the 73,348 stored numbers are marked on DNC, nearly all from the PropStream import (5,065 of its 9,280, or 54.6%). 133 homes have a phone but no callable one, so this returns 15,584 parcels against 15,717 for "Has a phone number". The catch: the title files carry flags on 6 of 64,068 numbers, so a home whose numbers all came from those files passes this filter whatever the truth is. Re-import both owner files to close that gap.',
   email: 'At least one email address is on file.',
   'no-owner': 'No name on file for this parcel.',
   'no-phone': 'No phone number on file.',
@@ -568,12 +575,18 @@ function ParcelLinks({ row }) {
 function ParcelOwners({ data, err, loading }) {
   const owners = data?.owners || [];
   const people = data?.people || [];
+  // Numbers and addresses filed against the parcel rather than against a name
+  // on the deed. A skip trace is keyed by APN, so these are all a home without
+  // a title owner has.
+  const loosePhones = data?.contacts?.phones || [];
+  const looseEmails = data?.contacts?.emails || [];
+  const anyLoose = loosePhones.length + looseEmails.length > 0;
   return (
     <>
       {loading && <p className="f-drawernote">Loading…</p>}
       {err && <p className="f-drawererr">{err}</p>}
       {(data?.warnings || []).map((w) => <p className="f-drawererr" key={w}>{w}</p>)}
-      {!loading && !err && !owners.length && !people.length && (
+      {!loading && !err && !owners.length && !people.length && !anyLoose && (
         <p className="f-drawernote">
           No owner on file for this parcel. Owners come from the files on the Upload tab;
           a home the county knows but no owner file has covered shows nothing here.
@@ -630,6 +643,42 @@ function ParcelOwners({ data, err, loading }) {
           )}
         </div>
       ))}
+
+      {anyLoose && (
+        <div className="f-ownercard">
+          <div className="f-ownername">
+            On this home
+            <span className="f-pill" title="Filed against the parcel, not against a name on the deed.">by APN</span>
+          </div>
+          <div className="f-drawersub">
+            {owners.length
+              ? 'Also on file for this parcel, over and above the owner above.'
+              : 'No name on title for this parcel, so these are filed against the parcel itself.'}
+          </div>
+          {!!loosePhones.length && (
+            <ul className="f-contacts">
+              {loosePhones.map((c) => (
+                <li key={c.value}>
+                  <a href={'tel:' + c.value.replace(/[^0-9+]/g, '')}>{c.value}</a>
+                  {c.label && <span className="f-contactlabel">{c.label}</span>}
+                  {c.dnc && <span className="f-pill warn" title="On the Do Not Call list. Do not cold-call this number.">DNC</span>}
+                  {c.source === 'propstream' && <span className="f-pill ps">PropStream</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+          {!!looseEmails.length && (
+            <ul className="f-contacts">
+              {looseEmails.map((c) => (
+                <li key={c.value}>
+                  <a href={'mailto:' + c.value}>{c.value}</a>
+                  {c.source === 'propstream' && <span className="f-pill ps">PropStream</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {!!people.length && (
         <div className="f-people">

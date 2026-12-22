@@ -411,7 +411,7 @@ export async function GET(request) {
   const detailApn = apnKey(url.searchParams.get('detail') || '');
   if (detailApn) {
     const db = farmDb();
-    const out = { apn: detailApn, property: null, owners: [], people: [], propstream: null, warnings: [] };
+    const out = { apn: detailApn, property: null, owners: [], people: [], contacts: { phones: [], emails: [] }, propstream: null, warnings: [] };
     try {
       const [{ data: prop }, { data: links }] = await Promise.all([
         db.from('properties').select('*').eq('apn', detailApn).maybeSingle(),
@@ -450,6 +450,29 @@ export async function GET(request) {
           };
         });
       }
+      // ---- contacts filed against the home itself ----
+      //
+      // A skip trace is keyed by the parcel, not by the name on the deed, so a
+      // home with no owner row has nothing to hang its numbers on. Reading only
+      // by owner_id showed nothing at all for those homes, which looked like
+      // "no contact details" rather than "filed under the APN".
+      const { data: apnContacts, error: apnCErr } = await db
+        .from('owner_contacts').select('owner_id,kind,value,label,dnc,rank,source').eq('apn', detailApn);
+      if (apnCErr && apnCErr.code !== '42P01' && apnCErr.code !== 'PGRST205') {
+        out.warnings.push('Could not read the contacts filed on this home: ' + apnCErr.message);
+      }
+      // Whatever an owner already shows is not repeated here.
+      const shownAlready = new Set();
+      for (const o of out.owners) {
+        for (const c of [...(o.phones || []), ...(o.emails || [])]) shownAlready.add(c.kind + '|' + c.value);
+      }
+      const byRank = (a, b) => (a.rank == null ? 99 : a.rank) - (b.rank == null ? 99 : b.rank);
+      const loose = (apnContacts || []).filter((c) => !shownAlready.has(c.kind + '|' + c.value));
+      out.contacts = {
+        phones: loose.filter((c) => c.kind === 'phone').sort(byRank),
+        emails: loose.filter((c) => c.kind === 'email').sort(byRank),
+      };
+
       // ---- the people, as against the name on title ----
       //
       // farm.owners is whoever the deed says; farm.contacts is a person, with
