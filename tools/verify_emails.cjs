@@ -38,19 +38,34 @@ const farm = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.SUPA
 // never put in an error message.
 async function nb(endpoint, body, method = 'POST') {
   const url = 'https://api.neverbounce.com/v4/' + endpoint;
-  let res;
-  if (method === 'GET') {
-    const q = new URLSearchParams({ key: KEY, ...body }).toString();
-    res = await fetch(url + '?' + q);
-  } else {
-    res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key: KEY, ...body }) });
+  // A dropped connection on a long job is ordinary, so retry the transport a
+  // few times. Only the transport: an answer from NeverBounce that says no is
+  // returned as it is, never retried, because repeating a call they already
+  // took could spend credits twice.
+  let lastErr;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      let res;
+      if (method === 'GET') {
+        const q = new URLSearchParams({ key: KEY, ...body }).toString();
+        res = await fetch(url + '?' + q);
+      } else {
+        res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: KEY, ...body }) });
+      }
+      const j = await res.json().catch(() => ({}));
+      if (j.status && j.status !== 'success') {
+        throw new Error('NeverBounce ' + endpoint + ': ' + (j.message || j.status));
+      }
+      return j;
+    } catch (e) {
+      // Their refusal is final; a network fault is worth another go.
+      if (/^NeverBounce /.test(e.message)) throw e;
+      lastErr = e;
+      if (attempt < 4) await new Promise((r) => setTimeout(r, attempt * 3000));
+    }
   }
-  const j = await res.json().catch(() => ({}));
-  if (j.status && j.status !== 'success') {
-    throw new Error('NeverBounce ' + endpoint + ': ' + (j.message || j.status));
-  }
-  return j;
+  throw new Error(endpoint + ' failed after 4 tries: ' + (lastErr && lastErr.message));
 }
 const RESULTS = ['valid', 'invalid', 'disposable', 'catchall', 'unknown'];
 const chunk = (a, n) => { const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
@@ -116,9 +131,21 @@ async function cmdEstimate(area) {
 }
 
 async function cmdStart(jobId) {
+  // Starting a job twice is the one mistake here that costs money, so check
+  // first. A run that died halfway is resumed by polling, not by starting again.
+  const pre = await nb('jobs/status', { job_id: jobId }, 'GET');
+  if (pre.started_at) {
+    console.log('already started at', pre.started_at, '- status', pre.job_status);
+    console.log('not starting it again; polling instead.');
+    if (pre.job_status === 'complete') {
+      console.log('totals:', JSON.stringify(pre.total));
+      console.log('now: node tools/verify_emails.cjs fetch ' + jobId);
+      return;
+    }
+  }
   const before = await nb('account/info', {}, 'GET');
   console.log('credits before:', before.credits_info.paid_credits_remaining);
-  await nb('jobs/start', { job_id: jobId });
+  if (!pre.started_at) await nb('jobs/start', { job_id: jobId });
   console.log('started', jobId, '- polling');
   for (let i = 0; i < 240; i++) {
     await new Promise((r) => setTimeout(r, 5000));

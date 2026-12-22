@@ -118,7 +118,8 @@ const EMAIL_FIELDS = ',email_kinds';
 // arrive together and go missing together -- asked for only when the rest of
 // that group is, rather than failing the whole search on a view that predates
 // them.
-const BLOCK_FIELDS = ',rs_archived,mc_unsubscribed,mc_bounced';
+const BLOCK_FIELDS = ',rs_archived,mc_unsubscribed,mc_bounced'
+  + ',has_verified_email,has_invalid_email,has_doubtful_email';
 
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
@@ -755,6 +756,13 @@ export async function GET(request) {
     'no-owner': 'has_owner',
     'no-phone': 'has_phone',
     'no-email': 'has_email',
+    // What NeverBounce said about the addresses on this home. Three separate
+    // facts rather than one state, because two owners can hold one good
+    // address and one dead one -- see email_verified_parcels.
+    'verified-email': 'has_verified_email',
+    'invalid-email': 'has_invalid_email',
+    'doubtful-email': 'has_doubtful_email',
+    'no-verified-email': 'has_verified_email',
   };
   const contactFilter = [...new Set(url.searchParams.getAll('contact').filter((v) => CONTACT_COLUMNS[v]))];
 
@@ -1195,6 +1203,9 @@ export async function GET(request) {
       rs_archived: m.rs_archived === true,
       mc_unsubscribed: m.mc_unsubscribed === true,
       mc_bounced: m.mc_bounced === true,
+      has_verified_email: m.has_verified_email === true,
+      has_invalid_email: m.has_invalid_email === true,
+      has_doubtful_email: m.has_doubtful_email === true,
       has_phone: m.has_phone === true,
       has_email: m.has_email === true,
       has_callable_phone: m.has_callable_phone === true,

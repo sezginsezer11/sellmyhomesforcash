@@ -169,6 +169,12 @@ const CONTACT_TITLES = {
   'no-owner': 'No name on file for this parcel.',
   'no-phone': 'No phone number on file.',
   'no-email': 'No email address on file.',
+  // Pacific Highlands Ranch only, verified 22 December. Every other community
+  // is unchecked, so "no verified email" mostly means "not looked at yet".
+  'verified-email': 'NeverBounce accepted at least one address here. Checked for Pacific Highlands Ranch on 22 December: 6,171 addresses, of which 3,368 came back good, covering 2,250 homes on this tab. No other community has been checked, so this is a PHR filter in practice.',
+  'no-verified-email': 'No address here has been accepted. Read it as "not yet checked" rather than "bad": only Pacific Highlands Ranch has been run, so every home elsewhere lands here whatever the state of its email.',
+  'doubtful-email': 'NeverBounce could not settle an address here \u2014 a catch-all domain that accepts anything, or a server that would not answer. 2,189 of the 6,171 PHR addresses came back unknown and 261 catch-all, which is 1,744 homes. Not evidence of a bad address, and not evidence of a good one.',
+  'invalid-email': 'NeverBounce rejected an address here: the mailbox does not exist. 349 of the 6,171 PHR addresses, across 354 homes, 86 of which have no good address left. The address is kept, as you asked \u2014 it is marked, never deleted.',
 };
 
 const CONTACT_OPTIONS = [
@@ -179,6 +185,10 @@ const CONTACT_OPTIONS = [
   { value: 'no-phone', label: 'No phone number' },
   { value: 'no-email', label: 'No email address' },
   { value: 'no-owner', label: 'No owner on file' },
+  { value: 'verified-email', label: 'Has a verified email' },
+  { value: 'no-verified-email', label: 'No verified email' },
+  { value: 'doubtful-email', label: 'Email could not be settled' },
+  { value: 'invalid-email', label: 'Has an email that is dead' },
 ];
 
 // What sort of email address the owner uses. Ordered by how many parcels in
@@ -530,6 +540,7 @@ const LEAD_BLOCK_ROWS = [
   ['rs_archived', 'Archived on RealScout', 'Do not add this home back. Either an archived contact is matched to it, or an owner here uses an archived contact\u2019s email. The mailing export holds it back on its own.'],
   ['mc_unsubscribed', 'Unsubscribed in Mailchimp', 'Someone on this home unsubscribed. The mailing export holds it back on its own.'],
   ['mc_bounced', 'Mailchimp address bounced', 'An address here bounced and was cleaned from the audience. The mailing export holds it back on its own.'],
+  ['has_invalid_email', 'Email address is dead', 'NeverBounce says the mailbox does not exist. The address is still on file \u2014 marked, not deleted. This does NOT hold the home out of the mailing export, because that export posts letters and a dead mailbox says nothing about whether a letter arrives.'],
 ];
 
 function ParcelLeadStatus({ row }) {
