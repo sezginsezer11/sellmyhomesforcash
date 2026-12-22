@@ -472,16 +472,50 @@ function useParcelDetail(token, apn) {
   return { data, err, loading };
 }
 
-function ParcelFacts({ row }) {
+// A figure the MLS does not have, taken from the county record instead.
+//
+// Sez's rule: the MLS always wins where it has a value. A home that was never
+// listed has no MLS value at all, which is why 10437 Abalone Landing Ter sat
+// blank on every line while the county had all of it. The county figure is
+// labelled, never silently mixed in with the MLS ones.
+function Fact({ label, mls, county, fmt = (v) => v }) {
+  const hasMls = mls !== null && mls !== undefined && mls !== '';
+  const hasCounty = !hasMls && county !== null && county !== undefined && county !== '';
+  return (
+    <div>
+      <dt>{label}</dt>
+      <dd>
+        {hasMls ? fmt(mls) : hasCounty ? fmt(county) : '—'}
+        {hasCounty && (
+          <span className="f-fromcounty" title="The MLS has no figure for this home, so this is the county record as PropStream reports it. It is not from a listing.">county</span>
+        )}
+      </dd>
+    </div>
+  );
+}
+
+// A lot size the county cannot be right about. Six homes in the farm carry a
+// figure that is impossible for the parcel, so a blank is better than a number
+// that would be quoted back to a seller.
+const LOT_FLOOR = 300, LOT_CEILING = 10000000;
+const saneLot = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= LOT_FLOOR && n <= LOT_CEILING ? n : null;
+};
+
+function ParcelFacts({ row, county }) {
+  const c = county || {};
+  const cv = (k) => { const v = c[k]; return v === '' || v == null ? null : v; };
+  const cnum = (k) => { const v = Number(cv(k)); return Number.isFinite(v) ? v : null; };
   return (
     <>
       <dl className="f-facts">
-        <div><dt>Beds</dt><dd>{row.beds ?? '—'}</dd></div>
-        <div><dt>Baths</dt><dd>{row.baths ?? '—'}</dd></div>
-        <div><dt>Living area</dt><dd>{fmtNum(row.living_sqft)}</dd></div>
-        <div><dt>Lot</dt><dd>{fmtNum(row.lot_sqft)}</dd></div>
-        <div><dt>Built</dt><dd>{row.year_built ?? '—'}</dd></div>
-        <div><dt>Type</dt><dd>{row.property_type || '—'}</dd></div>
+        <Fact label="Beds" mls={row.beds} county={cnum('Bedrooms')} />
+        <Fact label="Baths" mls={row.baths} county={cnum('Total Bathrooms')} />
+        <Fact label="Living area" mls={row.living_sqft} county={cnum('Building Sqft')} fmt={fmtNum} />
+        <Fact label="Lot" mls={row.lot_sqft} county={saneLot(cv('Lot Size Sqft'))} fmt={fmtNum} />
+        <Fact label="Built" mls={row.year_built} county={cnum('Year Built')} />
+        <Fact label="Type" mls={row.property_type} county={cv('Property Type')} />
         <div><dt>Last sale</dt><dd>{fmtDate(row.last_sale_date)}</dd></div>
         <div><dt>Sale price</dt><dd>{fmtMoney(row.last_sale_price)}</dd></div>
         <div><dt>MLS status</dt><dd>{STATUS_LABEL[row.last_status] || (row.last_status || 'Never listed')}</dd></div>
@@ -1062,7 +1096,7 @@ function ParcelDetailRow({ token, row, colSpan }) {
         <div className="f-detail">
           <div className="f-detailcol">
             <h4>The home</h4>
-            <ParcelFacts row={row} />
+            <ParcelFacts row={row} county={data?.propstream?.fields} />
             <ParcelLinks row={row} />
           </div>
           <div className="f-detailcol f-detailwide">
@@ -1081,15 +1115,28 @@ function ParcelDetailRow({ token, row, colSpan }) {
   );
 }
 
-function ParcelDetail({ token, row, onClose }) {
+function ParcelDetail({ token, row, onClose, onStep, position }) {
   const { data, err, loading } = useParcelDetail(token, row.apn);
   const owners = data?.owners || [];
+  const canPrev = !!onStep && position && position.index > 0;
+  const canNext = !!onStep && position && position.index < position.total - 1;
 
+  // Escape closes; the arrow keys walk the results. They are ignored while a
+  // field has focus, so typing in a box inside the panel still moves the
+  // cursor rather than jumping to another home.
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    const onKey = (e) => {
+      const t = e.target;
+      const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT'
+        || t.isContentEditable);
+      if (e.key === 'Escape') { onClose(); return; }
+      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'ArrowLeft' && canPrev) { e.preventDefault(); onStep(-1); }
+      if (e.key === 'ArrowRight' && canNext) { e.preventDefault(); onStep(1); }
+    };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [onClose, onStep, canPrev, canNext]);
 
   // The page behind does not scroll while this is open: with the profile
   // scrolling inside its own box, a wheel that ran out of panel and started
@@ -1118,7 +1165,22 @@ function ParcelDetail({ token, row, onClose }) {
               {row.area ? ' · ' + row.area : ''}
             </div>
           </div>
-          <button type="button" className="f-drawerclose" onClick={onClose} aria-label="Close">✕</button>
+          <div className="f-modalnav">
+            {onStep && (
+              <>
+                <button type="button" className="f-stepbtn" disabled={!canPrev}
+                  onClick={() => onStep(-1)} aria-label="Previous home"
+                  title="Previous home in these results (left arrow)">‹</button>
+                <span className="f-stepcount">
+                  {position ? fmtNum(position.index + 1) + ' of ' + fmtNum(position.total) : ''}
+                </span>
+                <button type="button" className="f-stepbtn" disabled={!canNext}
+                  onClick={() => onStep(1)} aria-label="Next home"
+                  title="Next home in these results (right arrow)">›</button>
+              </>
+            )}
+            <button type="button" className="f-drawerclose" onClick={onClose} aria-label="Close">✕</button>
+          </div>
         </div>
 
         <div className="f-modalbody">
@@ -1129,13 +1191,14 @@ function ParcelDetail({ token, row, onClose }) {
           <div className="f-modalcols">
             <div className="f-drawersection">
               <h4>The home</h4>
-              <ParcelFacts row={row} />
+              <ParcelFacts row={row} county={data?.propstream?.fields} />
+              {/* Moved here from beside the owners, where Sez asked for it. */}
+              <ParcelLeadStatus row={row} />
             </div>
 
             <div className="f-drawersection">
               <h4>Owners {owners.length ? <span className="f-count">{owners.length}</span> : null}</h4>
               <ParcelOwners data={data} err={err} loading={loading} />
-              <ParcelLeadStatus row={row} />
             </div>
           </div>
 
@@ -2091,7 +2154,21 @@ function Table({ token }) {
             </label>
           </div>
 
-          {detail && <ParcelDetail token={token} row={detail} onClose={() => setDetail(null)} />}
+          {detail && (() => {
+            // Where this home sits in the results Sez is looking at, so Prev
+            // and Next walk them in the order on screen and keep his filters.
+            // A home opened from the address box is not in this page's rows,
+            // and then there is nothing to step through.
+            const idx = rows.findIndex((r) => r.apn === detail.apn);
+            return (
+              <ParcelDetail token={token} row={detail} onClose={() => setDetail(null)}
+                position={idx >= 0 ? { index: idx, total: rows.length } : null}
+                onStep={idx >= 0 ? (d) => {
+                  const next = rows[idx + d];
+                  if (next) setDetail(next);
+                } : null} />
+            );
+          })()}
         </>
       )}
     </>
@@ -2655,6 +2732,15 @@ const css = `
   .f-whose { font-size: 12px; color: #4a5b66; margin-left: 6px; }
   .f-whose.none { color: #9aa6ad; font-style: italic; }
   .f-whose.guess { color: #9aa6ad; font-style: italic; }
+  .f-modalnav { display: flex; align-items: center; gap: 6px; }
+  .f-stepbtn { width: 30px; height: 30px; border: 1px solid #d8dee2; background: #fff; border-radius: 7px;
+    font-size: 18px; line-height: 1; color: #33424c; cursor: pointer; }
+  .f-stepbtn:hover:not(:disabled) { background: #f1f4f6; }
+  .f-stepbtn:disabled { opacity: .35; cursor: default; }
+  .f-stepcount { font-size: 12px; color: #76838a; min-width: 74px; text-align: center; }
+  /* Said quietly, and only where it applies: this line is not from a listing. */
+  .f-fromcounty { font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
+    color: #8a969d; margin-left: 5px; }
   .f-whosefrom { color: #8a969d; }
   .f-ownercard { border: 1px solid #e6ecef; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
   .f-ownername { font-weight: 600; color: #1a2630; margin-bottom: 4px; }
