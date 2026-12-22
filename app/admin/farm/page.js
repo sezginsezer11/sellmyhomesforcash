@@ -635,81 +635,245 @@ function ParcelOwners({ data, err, loading }) {
   );
 }
 
-// What PropStream says about a home, kept apart from what the MLS and the
-// county say and labelled on every line. These are a vendor's estimates: the
-// value, the equity and the loan balances are modelled rather than recorded,
-// and the sale is the deed rather than the listing, so an MLS sale beats it.
-function ParcelPropstream({ data }) {
-  const ps = data?.propstream;
-  if (!ps) return null;
-  // The export stores everything as text -- "2439000", "1788830.0", "26.657" --
-  // so it is formatted here rather than shown as it was typed.
-  const money = (v) => (v == null || v === '' || Number.isNaN(Number(v)) ? null : fmtMoney(Math.round(Number(v))));
-  const pct = (v) => (v == null || v === '' || Number.isNaN(Number(v)) ? null : Number(v).toFixed(1) + '%');
-  const rows = [
-    ['Est. value', money(ps.est_value)],
-    ['Est. equity', money(ps.est_equity)],
-    ['Est. loan-to-value', pct(ps.est_ltv)],
-    ['Open loan balance', money(ps.open_loan_balance)],
-    ['Open loans', ps.total_open_loans],
-    ['Owner occupied', ps.owner_occupied],
-    ['Vacant', ps.vacant],
-    ['Est. monthly rent', money(ps.monthly_rent)],
-  ].filter(([, v]) => v != null && v !== '');
-  const saleParts = [ps.last_sale_date, money(ps.last_sale_amount)].filter(Boolean).join(' \u00b7 ');
-  const loans = ps.loans || [];
-  const buyers = ps.last_sale_buyers || [];
+// The PropStream profile, laid out the way their export groups a property:
+// a strip of the headline numbers, then cards of label-above-value fields.
+// Sez asked for it to feel like their property profile; it is built from the
+// export's own columns and nothing else, in his site's styling, with no
+// PropStream mark on it beyond the source badge.
+//
+// Only what the export actually carries. Their web profile also shows stories,
+// pool, liens, pre-foreclosure, bankruptcy, divorce and condition scores -- this
+// export has no such columns, so there are no sections for them. A section with
+// nothing in it does not render, and nor does a field with no value.
+const psMoney = (v) => {
+  const n = Number(v);
+  return v == null || v === '' || Number.isNaN(n) ? null : fmtMoney(Math.round(n));
+};
+const psPct = (v) => {
+  const n = Number(v);
+  return v == null || v === '' || Number.isNaN(n) ? null : n.toFixed(1) + '%';
+};
+const psNum = (v) => {
+  const n = Number(v);
+  return v == null || v === '' || Number.isNaN(n) ? null : n.toLocaleString();
+};
+
+// A card of fields. Drops the ones with no value, and renders nothing at all
+// when that leaves it empty.
+function PsCard({ title, note, rows, children }) {
+  const kept = (rows || []).filter(([, v]) => v != null && v !== '');
+  if (!kept.length && !children) return null;
   return (
-    <div className="f-ps">
-      <h4>PropStream data <span className="f-pill ps">PropStream</span></h4>
-      <p className="f-drawernote">
-        <strong>Estimates only.</strong> The value, equity and loan figures are PropStream&rsquo;s
-        own models, not recorded amounts, and the sale below is the recorded deed rather than the
-        listing. Where the MLS has a sale for this home, the MLS figure is the one shown under
-        The home, and it overrides this.
-      </p>
-      {!!rows.length && (
-        <dl className="f-facts">
-          {rows.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}
+    <section className="f-pscard">
+      <h5>{title}</h5>
+      {note && <p className="f-psnote">{note}</p>}
+      {!!kept.length && (
+        <dl className="f-psgrid">
+          {kept.map(([k, v]) => (
+            <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
+          ))}
         </dl>
       )}
-      {!!loans.length && (
-        <ul className="f-contacts">
-          {loans.map((l) => (
-            <li key={l.n}>
-              <strong>Loan {l.n}</strong>
-              {money(l.balance) ? <> &middot; balance {money(l.balance)}</>
-                : (money(l.amount) ? <> &middot; {money(l.amount)}</> : null)}
-              {l.lender ? <> &middot; {l.lender}</> : null}
-              {pct(l.rate) ? <> &middot; {pct(l.rate)}</> : null}
-              {l.type ? <span className="f-contactlabel">{l.type}</span> : null}
-              {l.date ? <span className="f-contactlabel">{l.date}</span> : null}
-            </li>
-          ))}
-        </ul>
-      )}
-      {(saleParts || buyers.length > 0) && (
-        <div className="f-pssale">
-          <div className="f-peoplehead">County record (PropStream)</div>
-          {saleParts && <div className="f-drawersub">Recorded sale: {saleParts}</div>}
-          {!!buyers.length && (
-            <div className="f-drawersub">
-              {buyers.length > 1 ? 'Buyers on that sale' : 'Buyer on that sale'}: {buyers.join(' and ')}
-            </div>
-          )}
-          {ps.last_cash_buyer && <div className="f-drawersub">Cash buyer: {ps.last_cash_buyer}</div>}
-        </div>
-      )}
-      {ps.do_not_mail && /^(y|t|1|true|yes)/i.test(ps.do_not_mail) && (
-        <p className="f-drawererr">
-          PropStream marks this home <strong>Do Not Mail</strong>. That is not one of the three
-          mailing blocks, so the export does not hold it back on its own &mdash; leave it out by hand.
-        </p>
-      )}
-    </div>
+      {children}
+    </section>
   );
 }
 
+function ParcelPropstream({ data, row }) {
+  const ps = data?.propstream;
+  if (!ps) return null;
+  const f = ps.fields || {};
+  const g = (k) => {
+    const x = f[k];
+    if (x === undefined || x === null) return null;
+    const t = String(x).trim();
+    return t === '' ? null : t;
+  };
+  const loans = (ps.loans || []).filter((l) => l.amount || l.balance || l.lender);
+  const buyers = ps.last_sale_buyers || [];
+  const yesNo = (k) => {
+    const t = g(k);
+    return t ? t : null;
+  };
+
+  // The headline figures, as their profile leads with them.
+  const strip = [
+    ['Est. value', psMoney(g('Est. Value'))],
+    ['Est. equity', psMoney(g('Est. Equity'))],
+    ['Loan-to-value', psPct(g('Est. Loan-to-Value'))],
+    ['Open loan balance', psMoney(g('Est. Remaining balance of Open Loans'))],
+  ].filter(([, v]) => v != null);
+
+  const ownerNames = [
+    [g('Owner 1 First Name'), g('Owner 1 Last Name')].filter(Boolean).join(' '),
+    [g('Owner 2 First Name'), g('Owner 2 Last Name')].filter(Boolean).join(' '),
+  ].filter(Boolean);
+
+  const mailing = [
+    g('Mailing Address'),
+    [g('Mailing City'), g('Mailing State'), [g('Mailing Zip'), g('Mailing Zip+4')].filter(Boolean).join('-')]
+      .filter(Boolean).join(' '),
+  ].filter(Boolean).join(', ');
+
+  const dnm = g('Do Not Mail');
+  const flagged = dnm && /^(y|t|1|true|yes)/i.test(dnm);
+
+  return (
+    <div className="f-ps">
+      <h4>Property profile <span className="f-pill ps">PropStream</span></h4>
+
+      {!!strip.length && (
+        <div className="f-psstrip">
+          {strip.map(([k, v]) => (
+            <div key={k}><span className="f-psstripval">{v}</span><span className="f-psstripkey">{k}</span></div>
+          ))}
+        </div>
+      )}
+      <p className="f-psnote">
+        <strong>Estimates only.</strong> The value, equity, loan balances and rent above and below are
+        PropStream&rsquo;s own models, not recorded amounts. Anything headed <em>county record</em> is
+        the recorded deed rather than a listing, so where the MLS has a sale for this home the MLS
+        figure under <em>The home</em> is the better one and overrides it.
+      </p>
+
+      {flagged && (
+        <p className="f-drawererr">
+          Marked <strong>Do Not Mail</strong> in the export. That is not one of the three mailing
+          blocks, so the export will not hold this home back on its own &mdash; leave it out by hand.
+        </p>
+      )}
+
+      <PsCard title="Property &amp; owner" rows={[
+        ['Address', g('Address')],
+        ['City', [g('City'), g('State'), [g('Zip'), g('Zip+4')].filter(Boolean).join('-')].filter(Boolean).join(' ')],
+        ['County', g('County')],
+        ['APN', g('APN')],
+        ['Owner', ownerNames.join(' · ') || null],
+        ['Owner occupied', yesNo('Owner Occupied')],
+        ['Vacant', yesNo('Vacant')],
+        ['Mailing address', mailing || null],
+        ['Do Not Mail', dnm],
+        ['Litigator', yesNo('Litigator')],
+      ]} />
+
+      <PsCard title="Property characteristics" rows={[
+        ['Type', g('Property Type')],
+        ['Class', g('Property Class')],
+        ['Beds', psNum(g('Bedrooms'))],
+        ['Baths', psNum(g('Total Bathrooms'))],
+        ['Building sqft', psNum(g('Building Sqft'))],
+        ['Lot sqft', psNum(g('Lot Size Sqft'))],
+        ['Year built', g('Year Built')],
+        ['Effective year built', g('Effective Year Built')],
+        ['HOA present', yesNo('HOA Present')],
+      ]} />
+
+      <PsCard title="Tax assessment" rows={[
+        ['Total assessed', psMoney(g('Total Assessed Value'))],
+        ['Land', psMoney(g('Assessed Land Value'))],
+        ['Improvements', psMoney(g('Assessed Improvement Value'))],
+      ]} />
+
+      <PsCard
+        title="Sale history"
+        note="The MLS sale is this site's own and is shown first. The county record below is the recorded deed."
+        rows={[
+          ['MLS sale', row?.last_sale_date ? fmtDate(row.last_sale_date) : null],
+          ['MLS sale price', row?.last_sale_price != null ? fmtMoney(row.last_sale_price) : null],
+        ]}
+      >
+        {(g('Last Sale Date') || buyers.length > 0) && (
+          <div className="f-pssale">
+            <div className="f-peoplehead">County record (PropStream)</div>
+            <dl className="f-psgrid">
+              {[
+                ['Sale date', g('Last Sale Date')],
+                ['Sale amount', psMoney(g('Last Sale Amount'))],
+                ['Recorded', g('Last Sale Recording Date')],
+                [buyers.length > 1 ? 'Buyers' : 'Buyer', buyers.join(' and ') || null],
+                ['Cash buyer', yesNo('Last Cash Buyer')],
+              ].filter(([, v]) => v != null && v !== '').map(([k, v]) => (
+                <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
+              ))}
+            </dl>
+          </div>
+        )}
+      </PsCard>
+
+      <PsCard title="Mortgage" rows={[
+        ['Open loans', psNum(g('Total Open Loans'))],
+        ['Remaining balance', psMoney(g('Est. Remaining balance of Open Loans'))],
+      ]}>
+        {!!loans.length && (
+          <div className="f-psloans">
+            {loans.map((l) => (
+              <div className="f-psloan" key={l.n}>
+                <div className="f-peoplehead">Loan {l.n}{l.type ? ' · ' + l.type : ''}</div>
+                <dl className="f-psgrid">
+                  {[
+                    ['Lender', l.lender],
+                    ['Amount', psMoney(l.amount)],
+                    ['Balance', psMoney(l.balance)],
+                    ['Rate', psPct(l.rate)],
+                    ['Date', l.date],
+                  ].filter(([, v]) => v != null && v !== '').map(([k, v]) => (
+                    <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
+                  ))}
+                </dl>
+              </div>
+            ))}
+          </div>
+        )}
+      </PsCard>
+
+      <PsCard title="Calculations" note="PropStream's own models, not recorded figures." rows={[
+        ['Est. value', psMoney(g('Est. Value'))],
+        ['Est. equity', psMoney(g('Est. Equity'))],
+        ['Loan-to-value', psPct(g('Est. Loan-to-Value'))],
+        ['Est. monthly rent', psMoney(g('Monthly Rent'))],
+      ]} />
+
+      <PsCard title="Contacts in the export" note="The same people as above, as the export numbered them.">
+        {!!ps.phones?.length && (
+          <ul className="f-contacts">
+            {ps.phones.map((p) => (
+              <li key={p.n}>
+                <a href={'tel:' + p.value.replace(/[^0-9+]/g, '')}>{p.value}</a>
+                {p.type && <span className="f-contactlabel">{p.type}</span>}
+                {p.dnc && <span className="f-pill warn" title="On the Do Not Call list. Do not cold-call this number.">DNC</span>}
+                <span className="f-pill ps">PropStream</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {!!ps.emails?.length && (
+          <ul className="f-contacts">
+            {ps.emails.map((e) => (
+              <li key={e.n}>
+                <a href={'mailto:' + e.value}>{e.value}</a>
+                <span className="f-pill ps">PropStream</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {!ps.phones?.length && !ps.emails?.length && (
+          <p className="f-drawernote">No phone number or email in the export for this home.</p>
+        )}
+      </PsCard>
+
+      <PsCard title="List activity" note="What PropStream records about this home in your own lists." rows={[
+        ['Added to list', g('Date Added to List')],
+        ['How', g('Method of Add')],
+        ['Marketing lists', g('Marketing Lists')],
+        ['Campaigns', g('Marketing Campaigns')],
+        ['Postcards', g('Postcards')],
+        ['Skip traces', g('Skip Traces')],
+        ['Emails', g('E-Mails')],
+        ['Voicemail drops', g('Voicemail Drops')],
+      ]} />
+    </div>
+  );
+}
 // The same facts, opened in place under the row rather than over the page.
 // Sez works down a list ticking homes; a drawer that covers the list every
 // time is the wrong shape for that.
@@ -731,7 +895,7 @@ function ParcelDetailRow({ token, row, colSpan }) {
           </div>
           {data?.propstream && (
             <div className="f-detailcol f-detailwide">
-              <ParcelPropstream data={data} />
+              <ParcelPropstream data={data} row={row} />
             </div>
           )}
         </div>
@@ -782,7 +946,7 @@ function ParcelDetail({ token, row, onClose }) {
 
         {data?.propstream && (
           <div className="f-drawersection">
-            <ParcelPropstream data={data} />
+            <ParcelPropstream data={data} row={row} />
           </div>
         )}
       </aside>
@@ -2147,6 +2311,24 @@ const css = `
   .f-suggestmeta { font-size: 11px; color: #5a6672; }
   .f-suggestnone { color: #5a6672; font-size: 12px; cursor: default; }
   .f-suggestnone:hover { background: none; }
+  .f-psstrip { display: flex; gap: 10px; flex-wrap: wrap; margin: 10px 0 2px; }
+  .f-psstrip > div { flex: 1 1 120px; min-width: 110px; padding: 10px 12px;
+    background: #f3f7f4; border: 1px solid #e0e9e3; border-radius: 10px;
+    display: flex; flex-direction: column; gap: 2px; }
+  .f-psstripval { font-size: 17px; font-weight: 700; color: #16321f; line-height: 1.15; }
+  .f-psstripkey { font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: #5a6672; }
+  .f-pscard { margin: 12px 0 0; padding: 10px 12px; background: #f9fafb;
+    border: 1px solid #e4e9ee; border-radius: 10px; }
+  .f-pscard h5 { margin: 0 0 6px; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .05em; color: #1c5b34; font-weight: 700; }
+  .f-psnote { margin: 4px 0 8px; font-size: 11px; color: #5a6672; line-height: 1.45; }
+  .f-psgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    gap: 8px 14px; margin: 0; }
+  .f-psgrid > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .f-psgrid dt { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; color: #6b7883; }
+  .f-psgrid dd { margin: 0; font-size: 13px; color: #16321f; overflow-wrap: anywhere; }
+  .f-psloans { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+  .f-psloan { padding-top: 8px; border-top: 1px solid #e4e9ee; }
   .f-pill.ps { background: #ede4fb; color: #4a2a7a; border-color: #d4c2f0; }
   .f-people { margin: 12px 0 0; padding: 10px 12px; background: #f6f8fa; border-radius: 8px; }
   .f-peoplehead { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: #5a6672; margin-bottom: 6px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

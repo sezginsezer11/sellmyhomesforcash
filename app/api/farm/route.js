@@ -498,7 +498,7 @@ export async function GET(request) {
             const t = String(x).trim();
             return t === '' ? null : t;
           };
-          const loans = [1, 2, 3].map((n) => ({
+          const loans = [1, 2, 3, 4, 5].map((n) => ({
             n,
             amount: v(`Loan ${n} Amount`),
             balance: v(`Loan ${n} Balance`),
@@ -507,9 +507,27 @@ export async function GET(request) {
             rate: v(`Loan ${n} Rate`),
             type: v(`Loan ${n} Type`),
           })).filter((l) => l.amount || l.balance || l.lender);
+          // Phones and emails as the export numbered them, with the type and
+          // the DNC flag that came with each. These overlap farm.owner_contacts
+          // -- the same numbers, filed against the owner -- but PropStream's own
+          // profile lists them per home, and showing them here is the point of
+          // the exercise.
+          const psPhones = [1, 2, 3, 4, 5].map((n) => ({
+            n,
+            value: v(`Phone ${n}`),
+            type: v(`Phone ${n} Type`),
+            dnc: /^(y|t|1|true|yes|public)/i.test(v(`Phone ${n} DNC`) || ''),
+          })).filter((x) => x.value);
+          const psEmails = [1, 2, 3].map((n) => ({ n, value: v(`Email ${n}`) })).filter((x) => x.value);
           out.propstream = {
             imported_at: psBatch.imported_at,
             batch_notes: psBatch.notes || null,
+            // The whole row, so the panel can lay the profile out from the
+            // export's own fields instead of a hand-picked few. Already behind
+            // the admin gate, like everything else on this route.
+            fields: d,
+            phones: psPhones,
+            emails: psEmails,
             est_value: v('Est. Value'),
             est_equity: v('Est. Equity'),
             est_ltv: v('Est. Loan-to-Value'),
