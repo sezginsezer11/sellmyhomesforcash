@@ -9,6 +9,7 @@ node_modules
 mailer-*.csv
 mailing-list-*.csv
 owners-*.csv
+realscout-upload-*.csv
 
 # The PropStream importer's stage marker: points at one machine's batch.
 .propstream-import-state.json

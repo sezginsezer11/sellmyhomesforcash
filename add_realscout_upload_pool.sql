@@ -1,0 +1,8 @@
+-- Who may be uploaded to RealScout. Applied to the live database 2026-12-22.
+-- See the comments on the view and matview for the rule each clause encodes.
+-- The authoritative copies are the migrations
+--   add_realscout_upload_candidates
+--   add_realscout_upload_candidates_matview
+-- This file is the record of what was applied.
+-- VIEW: public.realscout_upload_candidates
+-- MATVIEW: public.realscout_upload_pool (+ refresh_realscout_upload_pool())
