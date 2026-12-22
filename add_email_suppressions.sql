@@ -1,0 +1,22 @@
+-- Record of public.email_suppressions and public.email_key(text), applied to
+-- the live database 2026-12-22. One list of addresses nothing may be uploaded
+-- to, from every place that records a refusal or a dead address.
+--
+-- What it holds, as built (distinct mailboxes):
+--   neverbounce  invalid              2,317
+--   real geeks   opted out of email     433   <- was never checked before
+--   realscout    archived               374
+--   real geeks   bad email              265   <- was never checked before
+--   mailchimp    bounced or cleaned     195
+--   mailchimp    unsubscribed            81
+--   real geeks   opted out, 2nd person    7
+--   neverbounce  disposable              16
+--   TOTAL distinct                    3,635
+--
+-- What is NOT in it, and cannot be:
+--   * 951 of Mailchimp's 1,267 unsubscribed/cleaned records were matched to a
+--     home by street, so no address was ever recorded for them. Those stay a
+--     per-home block (1,059 homes), which is how they have always worked.
+--   * A RealScout unsubscribe. Only "archived" is synced. The API does return
+--     emailable and email_issue -- columns added the same day -- but no sync
+--     has filled them, so that reason contributes 0 rows until one runs.

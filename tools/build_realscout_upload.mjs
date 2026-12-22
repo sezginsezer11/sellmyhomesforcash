@@ -149,6 +149,32 @@ const main = async () => {
   // live contact whose home value alert covers that same address, is already
   // getting mail about it. RealScout stores one email per contact and no
   // additional contacts, so no email test could have caught it.
+  // The one list of addresses nothing may be sent to: everyone who
+  // unsubscribed or bounced at Mailchimp, opted out or was marked a bad email
+  // at Real Geeks, is archived on RealScout, or came back invalid or
+  // disposable from NeverBounce. Checked by folded key, so a Gmail address
+  // written with dots or a +tag cannot slip past the same person's refusal.
+  console.log('Reading the do-not-upload list...');
+  const suppressed = new Map();
+  for (const r of await page(pub, 'email_suppressions', 'email_key,source,reason', 'email_key')) {
+    if (r.email_key && !suppressed.has(r.email_key)) suppressed.set(r.email_key, r.source + ': ' + r.reason);
+  }
+  console.log('  ' + suppressed.size + ' mailboxes must never be uploaded');
+
+  // Fold an address the same way the view does.
+  const foldEmail = (e) => {
+    const v = String(e || '').trim().toLowerCase();
+    const at = v.indexOf('@');
+    if (at < 1) return null;
+    const domain = v.slice(at + 1);
+    let local = v.slice(0, at);
+    if (domain === 'gmail.com' || domain === 'googlemail.com') {
+      local = local.split('+')[0].replace(/\./g, '');
+      return local + '@gmail.com';
+    }
+    return local + '@' + domain;
+  };
+
   console.log('Reading which homes RealScout already reaches...');
   const rsCovered = new Set(
     (await page(pub, 'realscout_covered_parcels', 'apn', 'apn')).map((r) => r.apn));
@@ -200,6 +226,7 @@ const main = async () => {
   let nameOrderUnknown = 0;
   let alreadyGone = 0;
   let alreadyOnRealscout = 0;
+  let onDoNotUpload = 0;
   const bySource = {};
 
   for (const c of cands) {
@@ -243,6 +270,14 @@ const main = async () => {
       mailchimp_opener: c.is_opener ? 'yes' : '', seller_score: c.seller_score ?? '',
       home_on_do_not_mail: c.apn && blocked.has(c.apn) ? 'yes' : '',
     };
+    const supp = suppressed.get(foldEmail(c.email));
+    if (supp) {
+      onDoNotUpload += 1;
+      unnamed.push({ ...row, name_source: (source || 'no dependable name')
+        + ' — on the do-not-upload list (' + supp + ')' });
+      continue;
+    }
+
     if (c.apn && rsCovered.has(c.apn)) {
       alreadyOnRealscout += 1;
       unnamed.push({ ...row, name_source: (source || 'no dependable name')
@@ -352,7 +387,8 @@ const main = async () => {
     return [...m.entries()].sort((a, b) => b[1] - a[1]);
   };
 
-  console.log('\nHome already reached by RealScout, held back: ' + alreadyOnRealscout);
+  console.log('\nOn the do-not-upload list, held back: ' + onDoNotUpload);
+  console.log('Home already reached by RealScout, held back: ' + alreadyOnRealscout);
   console.log('Same person as one who already said no, held back: ' + alreadyGone);
   console.log('One person on their home twice, second address held back: ' + dropped.length);
   console.log('\nREADY TO UPLOAD, with a name: ' + named.length);
