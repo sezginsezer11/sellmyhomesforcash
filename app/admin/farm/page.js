@@ -163,35 +163,36 @@ function normalizeContacts(prev, next) {
   return out;
 }
 
-// Ten-point bands, as asked for, with the top one running 90-100 so that a
-// perfect score has somewhere to land. Today's scores run 6 to 82, so the
-// highest band matches nothing yet -- it is offered anyway, because the band
-// that is empty this month is the one a rescore fills.
+// Minimums, not closed bands: "40+" is every parcel worth at least a 40,
+// which is the question being asked of this list -- who is worth the call.
+// A closed 40-49 answers a different one, and made you pick several bands to
+// ask the only question you wanted.
+//
+// So each option sets a floor and no ceiling. The value is the floor itself;
+// the label wears the plus.
 //
 // 'none' is its own answer and not the bottom of the scale: 28,528 of the
-// 31,492 parcels in the four ZIPs have never been scored, and sweeping them
-// into "0-9" would turn the lowest band into "almost everything".
+// 31,492 parcels in the four ZIPs have never been scored, and letting a floor
+// sweep them in would make every option mean "almost everything". A floor
+// matches scored parcels only.
 const SCORE_BANDS = [
   ['', 'Any score'],
-  ...Array.from({ length: 10 }, (_, i) => {
-    const lo = i * 10;
-    const hi = lo === 90 ? 100 : lo + 9;
-    return [`${lo}-${hi}`, `${lo}-${hi}`];
+  ...Array.from({ length: 9 }, (_, i) => {
+    const min = (i + 1) * 10;
+    return [String(min), `${min}+`];
   }),
   ['custom', 'Custom…'],
   ['none', 'No score'],
 ];
 
-// What a chosen band asks the server for. The two boxes are only read for
-// 'custom'; a band carries its own numbers, so the one cannot contradict the
-// other.
+// What a chosen option asks the server for. The two boxes are only read for
+// 'custom'; a minimum carries its own number, so the one cannot contradict
+// the other. A minimum sends no ceiling at all -- "80+" has to keep matching
+// a 93 the day a rescore produces one.
 function scoreQuery(f) {
   if (f.scoreBand === 'none') return { none: true };
   if (f.scoreBand === 'custom') return { min: f.scoreMin, max: f.scoreMax };
-  if (f.scoreBand) {
-    const [lo, hi] = f.scoreBand.split('-');
-    return { min: lo, max: hi };
-  }
+  if (f.scoreBand) return { min: f.scoreBand };
   return {};
 }
 
