@@ -255,19 +255,23 @@ function scoreQuery(f) {
   return {};
 }
 
-// Three lists a person can already be on, and two things they have done.
+// Three lists a person can already be on, and the things they have done.
 //
-// The lists widen each other, as they always have: asking for a RealScout
-// contact and a Mailchimp member gives you either. The two signals narrow --
-// picked with anything else they are an extra condition, not an alternative --
-// because "didn't sell, or asked what it's worth" is not a list anyone wants,
-// while "didn't sell AND is on the email list" very much is.
+// EVERY TICK IS AN "AND". RealScout contact + In Mailchimp gives the homes
+// that are both, not either. Sez asked for this on 21 December, replacing the
+// old reading where the three lists widened each other -- and it is the right
+// way round: "on either list" has 5,379 answers and tells you nothing, while
+// "on the list AND reads it AND neither CRM has them" is a morning's calls.
 //
-// "No lead at all" still means no RealScout contact and no Real Geeks lead,
-// exactly as before. Mailchimp is not folded into it: that filter is used to
-// find homes nobody has been contacted about, and quietly widening it would
-// change the answer for searches already in use. "Not in Mailchimp" sits
-// right there to add by hand.
+// Which means the only picks that cannot sit together are the ones that
+// contradict outright: a thing and its "not", and "No lead at all" against
+// either CRM. normalizeLeads below resolves exactly those and leaves every
+// other combination alone.
+//
+// "No lead at all" still means no RealScout contact and no Real Geeks lead --
+// Mailchimp is not folded into it. Under AND it is simply the two exclusions
+// at once, and it now combines with the rest, so "In Mailchimp" + "No lead at
+// all" reads as "on the email list, and neither CRM has them".
 const LEAD_OPTIONS = [
   { value: 'realscout', label: 'Has a RealScout contact' },
   { value: 'realgeeks', label: 'Has a Real Geeks lead' },
@@ -284,37 +288,45 @@ const LEAD_OPTIONS = [
 // What each one means, where there is room to say it. The two signals need it
 // most: both are a claim about this owner rather than about the house.
 const LEAD_TITLES = {
+  realscout: 'A RealScout contact is matched to this parcel. Combines with every other tick as AND.',
+  realgeeks: 'A Real Geeks lead is matched to this parcel. Combines with every other tick as AND.',
   mailchimp: 'Someone in the Mailchimp audience matched this parcel — by an owner email on file, or by their own address. Subscribed, unsubscribed and cleaned all count as being in the audience.',
   '-mailchimp': 'Nobody in the Mailchimp audience matched this parcel.',
-  none: 'No RealScout contact and no Real Geeks lead. Mailchimp is not counted here — add "Not in Mailchimp" as well if you want homes on none of the three.',
+  '-realscout': 'No RealScout contact is matched to this parcel.',
+  '-realgeeks': 'No Real Geeks lead is matched to this parcel.',
+  none: 'No RealScout contact and no Real Geeks lead — the same as ticking both "Not in" boxes. Mailchimp is not counted here, so add "Not in Mailchimp" as well if you want homes on none of the three.',
   failed_listing: "Listed and did not sell since the owner bought it: expired, canceled or withdrawn after the last recorded purchase. A listing that failed under a previous owner doesn't count.",
   value_interest: 'Someone matched to this parcel asked what it is worth — a RealScout home report view, or a Real Geeks valuation request.',
   mailchimp_open: 'Someone on this parcel has opened at least one Mailchimp email, from the "Opened at least once" segment of 21 December. Narrows rather than widens: an opener is always in the audience, so this is "In Mailchimp, and they read it". Counts people who have since unsubscribed — they still read one.',
 };
 
 // Which picks are a claim about what the owner DID rather than about which
-// list they are on. These contradict nothing, so they survive every rule
-// below: "no lead at all" and "listed and didn't sell" together is one of the
-// most useful searches on this page -- a home that failed to sell and that
-// nobody has contacted since.
+// list they are on. Kept apart only because a signal has no "not" form, so
+// nothing can contradict it.
 const LEAD_SIGNALS = ['failed_listing', 'value_interest', 'mailchimp_open'];
 
-// Keep the picks from contradicting each other: a parcel cannot both have a
-// RealScout contact and not have one, and "No lead at all" already says
-// everything the other list-membership picks could. Resolved in favour of what
-// was just clicked, so clicking never does nothing.
+// Under AND the only impossible combinations are the self-contradictory ones,
+// and there are just two kinds: a pick against its own "not", and "No lead at
+// all" against a CRM it says you do not have. Everything else is a legitimate
+// narrowing and is left exactly as ticked -- this used to drop picks that are
+// now the whole point of the dropdown.
+//
+// Resolved in favour of what was just clicked, so a click never does nothing.
 function normalizeLeads(prev, next) {
   const added = next.filter((v) => !prev.includes(v));
-  const signals = next.filter((v) => LEAD_SIGNALS.includes(v));
-  // Clicking "No lead at all" clears the other lists, but not the signals.
-  if (added.includes('none')) return ['none', ...signals];
-  let out = added.some((a) => !LEAD_SIGNALS.includes(a))
-    ? next.filter((v) => v !== 'none')
-    : next;
+  let out = next;
   for (const a of added) {
-    if (LEAD_SIGNALS.includes(a)) continue;
-    const opposite = a.startsWith('-') ? a.slice(1) : '-' + a;
-    out = out.filter((v) => v !== opposite);
+    if (a === 'none') {
+      // "No lead at all" says both CRMs are absent, so it cannot sit beside
+      // either one being present. It leaves Mailchimp and the signals alone.
+      out = out.filter((v) => v !== 'realscout' && v !== 'realgeeks');
+    } else if (a === 'realscout' || a === 'realgeeks') {
+      out = out.filter((v) => v !== 'none');
+    }
+    if (!LEAD_SIGNALS.includes(a)) {
+      const opposite = a.startsWith('-') ? a.slice(1) : '-' + a;
+      out = out.filter((v) => v !== opposite);
+    }
   }
   return out;
 }
@@ -596,7 +608,7 @@ function TypedDateInput({ value, onChange, title }) {
 
 // Checkbox list in a popover — several communities, schools or statuses at
 // once, which a <select> can't do without becoming a multi-line box.
-function MultiSelect({ placeholder, options, selected, onChange, pending, error, titles }) {
+function MultiSelect({ placeholder, options, selected, onChange, pending, error, titles, note }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const ref = useRef(null);
@@ -633,6 +645,11 @@ function MultiSelect({ placeholder, options, selected, onChange, pending, error,
       </button>
       {open && (
         <div className="f-multiselectpanel">
+          {/* How several ticks combine. Worth a line rather than only a
+              tooltip: a filter that quietly means "either" when you read it as
+              "both" gives you a plausible wrong list, and nothing on screen
+              would tell you. */}
+          {note && <div className="f-multiselectnote">{note}</div>}
           {options.length === 0 && (
             <div className="f-multiselectempty">
               {pending ? 'Loading…' : error ? error : 'No options.'}
@@ -1128,12 +1145,14 @@ function Table({ token }) {
         <MultiSelect placeholder="Any lead"
           options={LEAD_OPTIONS}
           titles={LEAD_TITLES}
+          note="Every box you tick must be true — two ticks means both."
           selected={draft.leads}
           onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
         {/* What you hold for the owner: a name, a number, an address to write
             to. Filled by the owner imports on the Upload tab. */}
         <MultiSelect placeholder="Any contact info"
           options={CONTACT_OPTIONS}
+          note="Every box you tick must be true — two ticks means both."
           selected={draft.contacts}
           onChange={(v) => set('contacts')(normalizeContacts(draft.contacts, v))} />
         {/* The style of the owner's email address, by who runs the mailbox.
@@ -1142,6 +1161,7 @@ function Table({ token }) {
         <MultiSelect placeholder="Any email"
           options={EMAIL_OPTIONS}
           titles={EMAIL_TITLES}
+          note="Any box you tick counts — Gmail plus AOL means either."
           selected={draft.emails}
           onChange={set('emails')} />
         {/* How likely the owner is to sell, 0-100. Beside the lead and contact
@@ -1675,7 +1695,11 @@ const css = `
   .f-dateclear:hover { color: #8a2020; }
 
   /* Seller score: a band dropdown, and two boxes only when Custom is picked. */
-  .f-scorefield { display: inline-flex; align-items: center; gap: 6px; }
+  .f-multiselectnote {
+  padding: 7px 10px 8px; margin: -4px -4px 4px; border-bottom: 1px solid #e3e9ec;
+  background: #f7fafb; color: #5a6a72; font-size: 12px; line-height: 1.35;
+}
+.f-scorefield { display: inline-flex; align-items: center; gap: 6px; }
   .f-scoreband.on { border-color: #296190; color: #1a2630; font-weight: 600; }
   .f-scorerange { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #6a7a82; }
   .f-filters .f-scorenum[type=number] { width: 76px; }

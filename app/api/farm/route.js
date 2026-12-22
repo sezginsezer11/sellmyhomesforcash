@@ -512,12 +512,11 @@ export async function GET(request) {
   const leadFilter = url.searchParams.getAll('lead').filter(Boolean);
   const wantNoLead = leadFilter.includes('none');
 
-  // Mailchimp stands beside the two CRMs here: it is another list a person can
-  // already be on. It is NOT in LEAD_SOURCES, because that list drives
-  // lib/leadmatch.js, which rebuilds a source by reading a Supabase table --
-  // and Mailchimp has no table to rebuild from. It is a CSV export matched by
-  // tools/match_mailchimp.cjs. Adding it there would promise a rebuild that
-  // cannot happen.
+  // The three lists a person can already be on. Mailchimp is NOT in
+  // LEAD_SOURCES, because that list drives lib/leadmatch.js, which rebuilds a
+  // source by reading a Supabase table -- and Mailchimp has no table to
+  // rebuild from. It is an export matched by tools/match_mailchimp.cjs.
+  // Adding it there would promise a rebuild that cannot happen.
   const PRESENCE_COLUMNS = {
     realscout: 'has_realscout',
     realgeeks: 'has_realgeeks',
@@ -529,10 +528,10 @@ export async function GET(request) {
     .filter((v) => v.startsWith('-') && presenceNames.includes(v.slice(1)))
     .map((v) => v.slice(1));
 
-  // The two derived signals. Unlike the sources these do not widen each other:
-  // each one narrows, because "listed and didn't sell" OR "asked what it is
-  // worth" is not a question anyone asks -- you want the homes where both
-  // things are true, or one of them, picked deliberately.
+  // The derived signals. Nothing in this dropdown widens anything any more --
+  // see the AND note where the filters are applied -- so these are no
+  // different from the lists above; they are only kept apart because a signal
+  // has no "not" form to contradict.
   const SIGNAL_COLUMNS = {
     failed_listing: 'failed_to_sell',
     value_interest: 'has_value_interest',
@@ -734,16 +733,19 @@ export async function GET(request) {
         if (!warnings.includes(msg)) warnings.push(msg);
       }
 
+      // Every pick is its own AND. Tick a RealScout contact and In Mailchimp
+      // and you get the homes that are both, not either -- Sez asked for this
+      // on 21 December, and it is the reading that makes the dropdown worth
+      // combining at all: "either" is a question with 5,379 answers, "both" is
+      // a list you can work.
+      //
+      // "No lead at all" is now just shorthand for the two exclusions
+      // together, and combines with the rest like anything else: with In
+      // Mailchimp it is "on the list, and neither CRM has them".
       if (wantNoLead) sel = sel.eq('has_realscout', false).eq('has_realgeeks', false);
-      else if (sources.length === 1) sel = sel.eq(PRESENCE_COLUMNS[sources[0]], true);
-      else if (sources.length > 1) {
-        sel = sel.or(sources.map((v) => PRESENCE_COLUMNS[v] + '.eq.true').join(','));
-      }
-      // Each exclusion is its own AND: asked for both, a parcel must be in
-      // neither, which is what "no lead at all" says in the long way round.
-      for (const s2 of new Set(excluded)) sel = sel.eq(PRESENCE_COLUMNS[s2], false);
+      for (const v of sources) sel = sel.eq(PRESENCE_COLUMNS[v], true);
+      for (const v of new Set(excluded)) sel = sel.eq(PRESENCE_COLUMNS[v], false);
       for (const c of contactFilter) sel = sel.eq(CONTACT_COLUMNS[c], !c.startsWith('no-'));
-      // ANDed, as above: two signals asked for together means both are true.
       for (const g of signals) sel = sel.eq(SIGNAL_COLUMNS[g], true);
     } else if (leadSources.length || leadExcluded.length || wantNoLead || contactFilter.length
                || signalFilter.length) {
