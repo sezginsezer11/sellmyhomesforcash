@@ -68,10 +68,36 @@ async function nb(endpoint, body, method = 'POST') {
   throw new Error(endpoint + ' failed after 4 tries: ' + (lastErr && lastErr.message));
 }
 const RESULTS = ['valid', 'invalid', 'disposable', 'catchall', 'unknown'];
+
+// Gmail ignores dots in the local part and anything after a +, and treats
+// googlemail.com as gmail.com, so john.smith@, johnsmith@ and john.smith+farm@
+// are one inbox and worth one credit, not three.
+//
+// ONLY for Gmail. Everywhere else a dot is part of the address and folding it
+// would merge two different people, so every other domain is left exactly as
+// it is. Nothing here is written back: the stored addresses keep their dots,
+// and the fold is used solely to decide which one to send and which verdicts
+// to copy onto which rows.
+function foldKey(raw) {
+  const e = (raw || '').trim().toLowerCase();
+  const at = e.lastIndexOf('@');
+  if (at < 1) return e;
+  const domain = e.slice(at + 1);
+  if (domain !== 'gmail.com' && domain !== 'googlemail.com') return e;
+  const local = e.slice(0, at).split('+')[0].replace(/\./g, '');
+  return local ? local + '@gmail.com' : e;
+}
 const chunk = (a, n) => { const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
-async function page(client, table, cols, filter) {
+// Paging a table needs a stable sort. Without ORDER BY, Postgres may return
+// rows in a different order for each range, so the windows overlap and rows
+// fall between them -- silently, with no error: an earlier version of this
+// read 14,125 of the 18,794 parcels in 92130 and reported the short number as
+// fact. orderBy must therefore be unique, or at least unique enough that no
+// two rows can swap places between requests.
+async function page(client, table, cols, filter, orderBy) {
+  if (!orderBy) throw new Error('page(' + table + ') needs an orderBy: an unordered range read loses rows');
   const out = []; for (let i = 0; ; i += 1000) {
-    let q = client.from(table).select(cols).range(i, i + 999);
+    let q = client.from(table).select(cols).order(orderBy, { ascending: true }).range(i, i + 999);
     if (filter) q = filter(q);
     const { data, error } = await q;
     if (error) throw new Error(table + ': ' + error.message);
@@ -80,28 +106,58 @@ async function page(client, table, cols, filter) {
 }
 
 async function emailsFor(area) {
-  const apns = new Set((await page(pub, 'parcel_communities', 'apn,area',
-    (q) => q.eq('area', area))).map((r) => r.apn));
-  if (!apns.size) throw new Error('no parcels in area "' + area + '"');
-  const rows = await page(farm, 'owner_contacts', 'apn,value,kind', (q) => q.eq('kind', 'email'));
+  // "zip:92130" scopes by postcode instead of by community, for the question
+  // "everything left in this zip" rather than "this community".
+  let apns;
+  if (/^zip:/i.test(area)) {
+    const zip = area.slice(4).trim();
+    apns = new Set((await page(pub, 'mls_parcels_mapped', 'resolved_apn,postal_code',
+      (q) => q.like('postal_code', zip + '%').not('resolved_apn', 'is', null), 'resolved_apn'))
+      .map((r) => r.resolved_apn));
+  } else {
+    apns = new Set((await page(pub, 'parcel_communities', 'apn,area',
+      (q) => q.eq('area', area), 'apn')).map((r) => r.apn));
+  }
+  if (!apns.size) throw new Error('no parcels in "' + area + '"');
+  const rows = await page(farm, 'owner_contacts', 'id,apn,value,kind', (q) => q.eq('kind', 'email'), 'id');
   const mine = new Set();
   for (const r of rows) {
     if (!r.apn || !apns.has(r.apn)) continue;
     const e = (r.value || '').trim().toLowerCase();
     if (e.includes('@')) mine.add(e);
   }
-  // Already checked: skip, so a re-run costs nothing.
-  const done = new Set((await page(pub, 'email_verifications', 'email')).map((r) => r.email));
-  const todo = [...mine].filter((e) => !done.has(e)).sort();
-  return { inArea: apns.size, found: mine.size, alreadyChecked: mine.size - todo.length, todo };
+  // One inbox, one credit: group the addresses by what Gmail actually
+  // delivers to, and send a single representative of each group.
+  const groups = new Map();
+  for (const e of mine) {
+    const k = foldKey(e);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(e);
+  }
+  // Already checked, by inbox rather than by spelling: if any variant of an
+  // inbox has a verdict, its twins need no credit either.
+  const done = await page(pub, 'email_verifications', 'email', null, 'email');
+  const doneFolds = new Set(done.map((r) => foldKey(r.email)));
+  const todo = [];
+  let foldedAway = 0;
+  for (const [k, variants] of groups) {
+    foldedAway += variants.length - 1;
+    if (doneFolds.has(k)) continue;
+    // Send the shortest spelling, which for Gmail is the dotless one.
+    todo.push([...variants].sort((a, b) => a.length - b.length || a.localeCompare(b))[0]);
+  }
+  todo.sort();
+  return { inArea: apns.size, found: mine.size, inboxes: groups.size,
+    foldedAway, alreadyChecked: groups.size - todo.length, todo };
 }
 
 async function cmdEstimate(area) {
-  const { inArea, found, alreadyChecked, todo } = await emailsFor(area);
+  const { inArea, found, inboxes, foldedAway, alreadyChecked, todo } = await emailsFor(area);
   console.log('area                :', area);
   console.log('parcels             :', inArea);
   console.log('distinct addresses  :', found);
-  console.log('already checked     :', alreadyChecked);
+  console.log('separate inboxes    :', inboxes, '(' + foldedAway + ' Gmail spellings folded in)');
+  console.log('inboxes done already:', alreadyChecked);
   console.log('to check            :', todo.length);
   if (!todo.length) return console.log('\nnothing to do.');
   const before = await nb('account/info', {}, 'GET');
@@ -173,23 +229,55 @@ async function cmdFetch(jobId) {
     page1++;
   }
   console.log('records returned:', items.length);
+
+  // One address was sent per inbox, so the verdict has to be copied back onto
+  // every spelling of that inbox we hold. The grouping is recomputed from the
+  // stored addresses rather than carried in a file: foldKey is deterministic,
+  // so the same inbox groups the same way now as it did at estimate time, and
+  // there is no state to go stale or be lost between the two commands.
+  const allStored = await page(farm, 'owner_contacts', 'value,kind', (q) => q.eq('kind', 'email'));
+  const variantsOf = new Map();
+  for (const r of allStored) {
+    const e = (r.value || '').trim().toLowerCase();
+    if (!e.includes('@')) continue;
+    const k = foldKey(e);
+    if (!variantsOf.has(k)) variantsOf.set(k, new Set());
+    variantsOf.get(k).add(e);
+  }
+
   const verdicts = [], history = [];
   const counts = {};
+  let copiedOn = 0;
+  const now = new Date().toISOString();
   for (const it of items) {
-    const email = ((it.data && (it.data.email || it.data.Email)) || '').trim().toLowerCase();
-    if (!email) continue;
+    const sentAs = ((it.data && (it.data.email || it.data.Email)) || '').trim().toLowerCase();
+    if (!sentAs) continue;
     const v = it.verification || {};
     let result = (v.result || '').toLowerCase();
     if (!RESULTS.includes(result)) result = 'unknown';
     counts[result] = (counts[result] || 0) + 1;
-    verdicts.push({ email, result,
-      result_code: typeof v.result_integer === 'number' ? v.result_integer : null,
-      flags: Array.isArray(v.flags) ? v.flags : null,
-      suggested_correction: v.suggested_correction || null,
-      job_id: jobId, checked_at: new Date().toISOString() });
-    // the whole record, exactly as they sent it
-    history.push({ email, job_id: jobId, result, raw: it, checked_at: new Date().toISOString() });
+
+    // Every spelling of this inbox, the one that was sent included.
+    const fold = foldKey(sentAs);
+    const targets = new Set(variantsOf.get(fold) || []);
+    targets.add(sentAs);
+    copiedOn += targets.size - 1;
+
+    for (const email of targets) {
+      verdicts.push({ email, result,
+        result_code: typeof v.result_integer === 'number' ? v.result_integer : null,
+        flags: Array.isArray(v.flags) ? v.flags : null,
+        suggested_correction: v.suggested_correction || null,
+        job_id: jobId, checked_at: now });
+      // The copy that outlives their retention records WHICH spelling was
+      // actually sent, so a verdict on a folded twin can always be traced
+      // back to the address the answer was really about.
+      history.push({ email, job_id: jobId, result,
+        raw: { ...it, _sent_as: sentAs, _folded_from: fold !== email ? fold : null },
+        checked_at: now });
+    }
   }
+  if (copiedOn) console.log('verdicts copied onto folded twins:', copiedOn);
   // History first: the copy that outlives their retention is written before
   // anything that could be overwritten later.
   for (const part of chunk(history, 500)) {
@@ -204,6 +292,20 @@ async function cmdFetch(jobId) {
   console.log('by result:', JSON.stringify(counts));
 }
 
+// What a run would cover and cost, without creating anything at NeverBounce.
+// Free, and it leaves no job parked at their end waiting to be started.
+async function cmdCount(area) {
+  const { inArea, found, inboxes, foldedAway, alreadyChecked, todo } = await emailsFor(area);
+  console.log(String(area).padEnd(30),
+    'parcels', String(inArea).padStart(6),
+    '| addresses', String(found).padStart(6),
+    '| inboxes', String(inboxes).padStart(6),
+    '| folded', String(foldedAway).padStart(5),
+    '| done', String(alreadyChecked).padStart(6),
+    '| TO CHECK', String(todo.length).padStart(6));
+  return todo.length;
+}
+
 async function cmdStatus(jobId) {
   const acct = await nb('account/info', {}, 'GET');
   console.log('credits remaining:', acct.credits_info.paid_credits_remaining);
@@ -212,9 +314,10 @@ async function cmdStatus(jobId) {
 
 (async () => {
   const [cmd, arg] = process.argv.slice(2);
-  if (cmd === 'estimate' && arg) await cmdEstimate(arg);
+  if (cmd === 'count' && arg) await cmdCount(arg);
+  else if (cmd === 'estimate' && arg) await cmdEstimate(arg);
   else if (cmd === 'start' && arg) await cmdStart(arg);
   else if (cmd === 'fetch' && arg) await cmdFetch(arg);
   else if (cmd === 'status') await cmdStatus(arg);
-  else console.log('usage: estimate "<area>" | start <job_id> | fetch <job_id> | status [job_id]');
+  else console.log('usage: count "<area|zip:92130>" | estimate "<area>" | start <job_id> | fetch <job_id> | status [job_id]');
 })().catch((e) => { console.error('FAILED:', e.message); process.exit(1); });
