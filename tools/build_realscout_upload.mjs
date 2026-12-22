@@ -144,6 +144,16 @@ const main = async () => {
   // contacting somebody who has already dropped off. The blocks are recorded
   // per home, so the only way to tell a departed person from their neighbour
   // is that the name in the address is the same.
+  // Homes RealScout already reaches, whoever it reaches there. Matching on
+  // email alone missed Murat Balci at 5621 Shasta Daisy Trl: Derya Dursun, a
+  // live contact whose home value alert covers that same address, is already
+  // getting mail about it. RealScout stores one email per contact and no
+  // additional contacts, so no email test could have caught it.
+  console.log('Reading which homes RealScout already reaches...');
+  const rsCovered = new Set(
+    (await page(pub, 'realscout_covered_parcels', 'apn', 'apn')).map((r) => r.apn));
+  console.log('  ' + rsCovered.size + ' homes already have a RealScout contact or alert');
+
   console.log('Reading who already said no...');
   const goneByApn = new Map();
   const addGone = (apn, email) => {
@@ -189,6 +199,7 @@ const main = async () => {
   const unnamed = [];
   let nameOrderUnknown = 0;
   let alreadyGone = 0;
+  let alreadyOnRealscout = 0;
   const bySource = {};
 
   for (const c of cands) {
@@ -232,6 +243,13 @@ const main = async () => {
       mailchimp_opener: c.is_opener ? 'yes' : '', seller_score: c.seller_score ?? '',
       home_on_do_not_mail: c.apn && blocked.has(c.apn) ? 'yes' : '',
     };
+    if (c.apn && rsCovered.has(c.apn)) {
+      alreadyOnRealscout += 1;
+      unnamed.push({ ...row, name_source: (source || 'no dependable name')
+        + ' — this home already has a RealScout contact or home value alert' });
+      continue;
+    }
+
     const gone = [...(goneByApn.get(c.apn) || [])].find((g) => g !== c.email && sameHand(g, c.email));
     if (gone) {
       alreadyGone += 1;
@@ -334,7 +352,8 @@ const main = async () => {
     return [...m.entries()].sort((a, b) => b[1] - a[1]);
   };
 
-  console.log('\nSame person as one who already said no, held back: ' + alreadyGone);
+  console.log('\nHome already reached by RealScout, held back: ' + alreadyOnRealscout);
+  console.log('Same person as one who already said no, held back: ' + alreadyGone);
   console.log('One person on their home twice, second address held back: ' + dropped.length);
   console.log('\nREADY TO UPLOAD, with a name: ' + named.length);
   console.log('  ' + f1);

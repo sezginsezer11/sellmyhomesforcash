@@ -75,6 +75,9 @@ const SYNCED_FIELDS = [
   'street', 'city', 'state', 'zipcode', 'contact_type', 'status',
   'lead_source', 'tags', 'scout_score', 'last_active_at',
   'created_at', 'updated_at', 'archived_at', 'realscout_url',
+  'additional_first_name', 'additional_last_name', 'additional_emails',
+  'additional_mobile_phone', 'additional_home_phone', 'additional_work_phone',
+  'emailable', 'email_issue',
 ];
 
 // Which values are safe to show. A count is a count; a name, an email or an
@@ -586,6 +589,21 @@ export async function POST(request) {
       rs_updated_at: c.updated_at,
       archived_at: c.archived_at,
       realscout_url: c.realscout_url,
+      // The second person on the contact, and their addresses. RealScout sends
+      // these on this same call and the sync used to drop them, which is how
+      // somebody already covered here could look absent: only the primary
+      // address was ever compared.
+      additional_first_name: c.additional_first_name ?? null,
+      additional_last_name: c.additional_last_name ?? null,
+      additional_emails: Array.isArray(c.additional_emails)
+        ? c.additional_emails.filter((e) => typeof e === 'string' && e.trim()).map((e) => e.trim())
+        : [],
+      additional_mobile_phone: c.additional_mobile_phone ?? null,
+      additional_home_phone: c.additional_home_phone ?? null,
+      additional_work_phone: c.additional_work_phone ?? null,
+      // RealScout's own word on whether this address still delivers.
+      emailable: typeof c.emailable === 'boolean' ? c.emailable : null,
+      email_issue: c.email_issue ?? null,
       ...(() => {
         // Three things land in metrics and none may clear another: the score
         // changes that ride on every contact, the counts for this window, and

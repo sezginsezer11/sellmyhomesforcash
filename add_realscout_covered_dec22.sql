@@ -1,0 +1,22 @@
+-- Record of what was applied to the live database on 2026-12-22, after the
+-- Parcels search started failing and after a person already on RealScout as an
+-- additional contact got onto the upload list.
+--
+-- 1. materialize_owner_person_parcels
+-- 2. materialize_email_verified_parcels
+--    Both aggregate views were joined into mls_parcels_mapped and re-ran on
+--    every parcel search: owner_person_parcels reads 14,302 PropStream import
+--    rows for four JSONB fields (3.6s alone), and email_verified_parcels went
+--    from an inner join to a LEFT join when has_unchecked_email was added,
+--    which made it read all 39,505 contact rows against 35,449 verifications.
+--    Together they pushed the search past the statement timeout. Both are now
+--    snapshots with a unique index on apn and a refresh function.
+--    The Sterling + 92130 search went 3,440ms -> 257ms.
+--    This also adds the grant I left off owner_person_parcels, which failed
+--    every search outright from 23:07 to 23:15 UTC.
+-- 3. add_realscout_covered_parcels
+-- 4. store_realscout_additional_contacts
+--
+-- Refresh after an import or a NeverBounce run:
+--   select public.refresh_owner_person_parcels();
+--   select public.refresh_email_verified_parcels();
