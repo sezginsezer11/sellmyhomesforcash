@@ -334,7 +334,8 @@ select
   -- no. coalesce for the same reason as every flag above: a null would drop
   -- the parcel out of BOTH halves of its own yes/no filter.
   coalesce(rb.rs_archived, false)     as rs_archived,
-  coalesce(mb.mc_unsubscribed, false) as mc_unsubscribed
+  coalesce(mb.mc_unsubscribed, false) as mc_unsubscribed,
+  coalesce(bb.mc_bounced, false)      as mc_bounced
 
 from public.mls_parcel_universe u
 left join public.mls_listings l on l.id = u.last_id
@@ -342,15 +343,34 @@ left join public.parcel_communities pc on pc.apn = u.resolved_apn
 left join public.parcel_flags f on f.group_key = u.group_key
 left join public.parcel_seller_scores ss on ss.apn = u.resolved_apn
 left join public.realscout_blocked_parcels rb on rb.apn = u.resolved_apn
-left join public.mailchimp_blocked_parcels mb on mb.apn = u.resolved_apn;
+left join public.mailchimp_blocked_parcels mb on mb.apn = u.resolved_apn
+left join public.mailchimp_bounced_parcels bb on bb.apn = u.resolved_apn;
 
 -- "Automatically expose new tables" is off, so a new view arrives with no
 -- grants at all and the API answers 42501. Server only, as everywhere else.
-grant select on public.mls_parcels_mapped to service_role;
--- security_invoker means the reader needs its own grant on each view read
--- through this one, the two blocks included.
+-- EVERY object this view reads, every time, and in the same transaction as the
+-- rebuild above. Dropping a materialized view drops its grants with it, and
+-- this view is security_invoker, so the reader needs a grant on each thing
+-- underneath. Re-granting only the view itself is why the live page showed
+-- "0 parcels match -- the server cannot read mls_parcels" for a few minutes on
+-- 22 December: the universe had been recreated and nothing had given it back.
+-- Postgres DDL is transactional, so wrapping a rebuild in begin/commit with the
+-- grants inside means a reader sees the old view or the new one and never the
+-- ungranted gap. The schema cache still has to be told afterwards.
+grant select on public.mls_parcels_mapped        to service_role;
+grant select on public.mls_parcel_universe       to service_role;
+grant select on public.parcel_flags              to service_role;
+grant select on public.mls_parcels               to service_role;
+grant select on public.mls_listings_keyed        to service_role;
 grant select on public.realscout_blocked_parcels to service_role;
 grant select on public.mailchimp_blocked_parcels to service_role;
+grant select on public.mailchimp_bounced_parcels to service_role;
+
+-- PostgREST caches the schema, so a column added above is invisible to the API
+-- -- and a query asking for it fails the whole search -- until it is told.
+-- Outside a transaction: a NOTIFY inside one is not delivered until commit,
+-- which is fine, but this file is also run piecemeal from the SQL editor.
+notify pgrst, 'reload schema';
 grant select on public.mls_parcel_universe to service_role;
 -- The scores table is read through the view above, and security_invoker means
 -- the reader needs its own grant. Without this the API answers 42501, which

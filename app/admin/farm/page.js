@@ -341,6 +341,8 @@ const LEAD_OPTIONS = [
   { value: 'rs_archived', label: 'Archived on RealScout' },
   { value: '-mc_unsubscribed', label: 'Not unsubscribed in Mailchimp' },
   { value: 'mc_unsubscribed', label: 'Unsubscribed in Mailchimp' },
+  { value: '-mc_bounced', label: 'Mailchimp address has not bounced' },
+  { value: 'mc_bounced', label: 'Mailchimp address bounced' },
 ];
 
 // What each one means, where there is room to say it. The two signals need it
@@ -360,8 +362,10 @@ const LEAD_TITLES = {
   realgeeks_subscribed: 'A Real Geeks lead on this parcel has not opted out of email, has an address on file, and that address has not been marked bad. Sales status is not counted: "Dead" means the deal died, not that they asked you to stop, and those are often the ones worth a second try.',
   '-rs_archived': 'Safe to add to RealScout: nobody archived on RealScout lives here. 121 homes are blocked — 121 because an archived contact is matched to them, 36 because an owner on file uses an archived contact\u2019s email (all 36 are inside the 121). The mailing export already holds these back on its own.',
   rs_archived: 'Someone archived on RealScout is matched to this home, or an owner here uses an archived contact\u2019s email. Blocking the home and not only the address is deliberate: a spouse or a work address at the same door is the same doorstep to the person who archived themselves. 374 contacts are archived; they cover 121 homes.',
-  '-mc_unsubscribed': 'Nobody here unsubscribed in Mailchimp. 196 homes are blocked. Bounced ("cleaned") members are NOT blocked — 759 homes carry one, and a bounce is a dead address rather than someone saying no.',
-  mc_unsubscribed: 'Someone on this home unsubscribed in Mailchimp — 260 member rows across 196 homes, 81 of them matched by their own email address and the rest by the home. Bounced ("cleaned") members are not counted here.',
+  '-mc_unsubscribed': 'Nobody here unsubscribed in Mailchimp. 196 homes are blocked. Bounced addresses are a separate pick, because the reason is different.',
+  mc_unsubscribed: 'Someone on this home unsubscribed in Mailchimp — 260 member rows across 196 homes, 81 of them matched by their own email address and the rest by the home. Bounced ("cleaned") members are counted under the bounced pick instead, so this label stays true.',
+  '-mc_bounced': 'No Mailchimp address here has bounced. 759 homes are blocked, which is the largest of the three blocks by some way.',
+  mc_bounced: 'A Mailchimp address on this home bounced — "cleaned" in the audience, 1,007 member rows across 759 homes, 195 distinct addresses matched by email. Nobody refused anything here: the address is simply dead. Blocked on your instruction of 22 December, and kept apart from "unsubscribed" because the two are not the same fact.',
 };
 
 // Which picks are a claim about what the owner DID rather than about which
@@ -478,6 +482,9 @@ function ParcelFacts({ row }) {
         )}
         {row.mc_unsubscribed && (
           <span className="f-pill warn" title="Someone on this home unsubscribed in Mailchimp. The mailing export holds it back on its own.">Unsubscribed in Mailchimp</span>
+        )}
+        {row.mc_bounced && (
+          <span className="f-pill warn" title="A Mailchimp address on this home bounced and was cleaned from the audience. The mailing export holds it back on its own.">Mailchimp bounced</span>
         )}
         {row.never_listed && <span className="f-pill">Never listed</span>}
         {row.has_realscout && <span className="f-pill on">RealScout contact</span>}
@@ -1127,11 +1134,16 @@ function Table({ token }) {
       const held = [];
       if (h('X-Mailing-Held-Archived')) held.push(`${fmtNum(h('X-Mailing-Held-Archived'))} archived on RealScout`);
       if (h('X-Mailing-Held-Unsubscribed')) held.push(`${fmtNum(h('X-Mailing-Held-Unsubscribed'))} unsubscribed in Mailchimp`);
+      if (h('X-Mailing-Held-Bounced')) held.push(`${fmtNum(h('X-Mailing-Held-Bounced'))} whose Mailchimp address bounced`);
       setMailNote(
         `${fmtNum(kept)} address${kept === 1 ? '' : 'es'} of ${fmtNum(h('X-Mailing-Matched'))} `
         + (apns.length ? 'selected' : 'matching') + ' parcels'
         + (dropped.length ? ' — skipped ' + dropped.join(', ') + '.' : '.')
-        + (held.length ? ` Held back ${held.join(' and ')}.` : ''),
+        + (held.length
+          ? ` Held back ${held.length > 1
+              ? held.slice(0, -1).join(', ') + ' and ' + held[held.length - 1]
+              : held[0]}.`
+          : ''),
       );
     } catch (e) {
       setMailNote('Could not build the mailing list: ' + ((e && e.message) || 'the request failed'));

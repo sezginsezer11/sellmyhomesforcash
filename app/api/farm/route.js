@@ -118,7 +118,7 @@ const EMAIL_FIELDS = ',email_kinds';
 // arrive together and go missing together -- asked for only when the rest of
 // that group is, rather than failing the whole search on a view that predates
 // them.
-const BLOCK_FIELDS = ',rs_archived,mc_unsubscribed';
+const BLOCK_FIELDS = ',rs_archived,mc_unsubscribed,mc_bounced';
 
 // Which column each sortable header maps onto, and which way it should go when
 // first clicked: names and places read naturally A–Z, while sizes, prices and
@@ -543,6 +543,7 @@ export async function GET(request) {
     mailchimp: 'has_mailchimp',
     rs_archived: 'rs_archived',
     mc_unsubscribed: 'mc_unsubscribed',
+    mc_bounced: 'mc_bounced',
   };
   const presenceNames = Object.keys(PRESENCE_COLUMNS);
   const leadSources = leadFilter.filter((v) => presenceNames.includes(v));
@@ -757,7 +758,7 @@ export async function GET(request) {
       // missing with it, so on a view that predates them they are dropped
       // rather than asked for -- a filter on a column that is not there fails
       // the whole search, which is a blank page instead of a wrong one.
-      const LATE = ['mailchimp', 'rs_archived', 'mc_unsubscribed'];
+      const LATE = ['mailchimp', 'rs_archived', 'mc_unsubscribed', 'mc_bounced'];
       const sources = withScore ? leadSources : leadSources.filter((v) => !LATE.includes(v));
       const excluded = withScore ? leadExcluded : leadExcluded.filter((v) => !LATE.includes(v));
       const signals = withScore ? signalFilter : [];
@@ -1027,6 +1028,7 @@ export async function GET(request) {
       // export has quietly left it out.
       rs_archived: m.rs_archived === true,
       mc_unsubscribed: m.mc_unsubscribed === true,
+      mc_bounced: m.mc_bounced === true,
       has_phone: m.has_phone === true,
       has_email: m.has_email === true,
       has_callable_phone: m.has_callable_phone === true,
@@ -1195,23 +1197,32 @@ async function mailingExport(build, warnings, picked, keepBlocked = false) {
   // of wrong -- so it is both default and reported.
   let heldArchived = 0;
   let heldUnsubscribed = 0;
+  let heldBounced = 0;
   if (!keepBlocked && apns.length) {
     try {
-      const [{ data: rsB, error: e1 }, { data: mcB, error: e2 }] = await Promise.all([
+      const [{ data: rsB, error: e1 }, { data: mcB, error: e2 }, { data: bcB, error: e3 }] = await Promise.all([
         supabaseAdmin.from('realscout_blocked_parcels').select('apn'),
         supabaseAdmin.from('mailchimp_blocked_parcels').select('apn'),
+        supabaseAdmin.from('mailchimp_bounced_parcels').select('apn'),
       ]);
       if (e1) throw new Error(e1.message);
       if (e2) throw new Error(e2.message);
+      if (e3) throw new Error(e3.message);
       const rsSet = new Set((rsB || []).map((r) => apnKey(r.apn)).filter(Boolean));
       const mcSet = new Set((mcB || []).map((r) => apnKey(r.apn)).filter(Boolean));
+      const bcSet = new Set((bcB || []).map((r) => apnKey(r.apn)).filter(Boolean));
       const kept = [];
       for (const a of apns) {
         const inRs = rsSet.has(a);
         const inMc = mcSet.has(a);
+        const inBc = bcSet.has(a);
+        // Counted once each, on the first reason that applies, so the three
+        // numbers add up to the homes held back rather than over-counting the
+        // 22 that carry more than one.
         if (inRs) heldArchived += 1;
-        if (inMc && !inRs) heldUnsubscribed += 1;   // counted once, on the first reason
-        if (!inRs && !inMc) kept.push(a);
+        else if (inMc) heldUnsubscribed += 1;
+        else if (inBc) heldBounced += 1;
+        if (!inRs && !inMc && !inBc) kept.push(a);
       }
       apns.length = 0;
       apns.push(...kept);
@@ -1219,7 +1230,7 @@ async function mailingExport(build, warnings, picked, keepBlocked = false) {
       // Never silently ship the blocked homes because the lookup failed: say
       // so, loudly, and let Sez decide rather than mailing someone who asked
       // not to be mailed.
-      warnings.push('The archived and unsubscribed homes could NOT be held back: '
+      warnings.push('The archived, unsubscribed and bounced homes could NOT be held back: '
         + (e.message || 'the check failed')
         + '. This file may contain homes you meant to leave out.');
     }
@@ -1314,8 +1325,9 @@ async function mailingExport(build, warnings, picked, keepBlocked = false) {
     'X-Mailing-Capped': matched > MAIL_CAP ? '1' : '0',
     'X-Mailing-Held-Archived': String(heldArchived),
     'X-Mailing-Held-Unsubscribed': String(heldUnsubscribed),
+    'X-Mailing-Held-Bounced': String(heldBounced),
     'Access-Control-Expose-Headers':
-      'X-Mailing-Matched,X-Mailing-Rows,X-Mailing-No-Apn,X-Mailing-No-Owner,X-Mailing-Unmailable,X-Mailing-No-Person,X-Mailing-Capped,X-Mailing-Held-Archived,X-Mailing-Held-Unsubscribed',
+      'X-Mailing-Matched,X-Mailing-Rows,X-Mailing-No-Apn,X-Mailing-No-Owner,X-Mailing-Unmailable,X-Mailing-No-Person,X-Mailing-Capped,X-Mailing-Held-Archived,X-Mailing-Held-Unsubscribed,X-Mailing-Held-Bounced',
   };
   if (warnings.length) headers['X-Mailing-Warning'] = warnings.join(' | ').slice(0, 500);
   return new NextResponse(csv, { headers });

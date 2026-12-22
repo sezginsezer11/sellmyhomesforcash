@@ -12,17 +12,19 @@
 -- same intrusion from the person's point of view. So each archived contact's
 -- matched parcel is blocked too, and any other email at that parcel with it.
 --
--- Read LIVE, as views rather than as columns on parcel_flags. Archiving
--- someone in RealScout has to take effect on the next upload, not after the
--- next flag rebuild -- a block that needs a refresh to work is a block that is
--- silently off for however long the refresh is late. The two tables behind
--- them are small (374 archived contacts, 260 unsubscribed members), so the
--- joins cost far less than being wrong.
+-- Archiving someone in RealScout has to take effect on the next upload, not
+-- after the next flag rebuild -- a block that needs a refresh to work is a
+-- block that is silently off for however long the refresh is late. The tables
+-- behind them are small (374 archived contacts, 260 unsubscribed and 1,007
+-- bounced members), so the joins cost far less than being wrong.
 --
--- NOT blocked: Mailchimp "cleaned" (bounced) members. A bounce is a dead
--- address, not a person saying no, and 759 homes carry one. They are worth
--- a look as bad data, but suppressing them is Sez's call, not a promise he
--- has made.
+-- Bounced ("cleaned") members are blocked too, as of Sez's "block bounced too"
+-- on 22 December. Asked whether he wanted them, he did. It is a different kind
+-- of reason from the other two -- nobody refused anything; the address is
+-- simply dead -- so it is its own flag rather than being folded into
+-- "unsubscribed", which would make that label untrue. 759 homes.
+--
+-- All three are read LIVE, as views rather than as columns on parcel_flags.
 --
 -- Run this AFTER add_mls_parcels_mapped_view.sql has created the universe,
 -- and then run that file's section 2 again so the view picks up the columns.
@@ -73,19 +75,37 @@ where status = 'unsubscribed'
   and nullif(regexp_replace(apn, '[^0-9]', '', 'g'), '') is not null;
 
 comment on view public.mailchimp_blocked_parcels is
-  'Homes with someone who unsubscribed in Mailchimp. Bounced ("cleaned") members are deliberately NOT here: a bounce is a dead address, not a refusal.';
+  'Homes with someone who unsubscribed in Mailchimp. Bounced ("cleaned") members are in mailchimp_bounced_parcels instead, so the two reasons stay apart.';
+
+-- ===== Mailchimp: bounced =====
+create or replace view public.mailchimp_bounced_parcels
+with (security_invoker = true) as
+select distinct
+  nullif(regexp_replace(apn, '[^0-9]', '', 'g'), '') as apn,
+  true as mc_bounced
+from public.parcel_mailchimp_members
+where status = 'cleaned'
+  and apn is not null
+  and nullif(regexp_replace(apn, '[^0-9]', '', 'g'), '') is not null;
+
+comment on view public.mailchimp_bounced_parcels is
+  'Homes whose Mailchimp address bounced ("cleaned"). Blocked on Sez''s instruction of 22 December, alongside unsubscribed. Kept as its own view because the reason differs: nobody refused anything, the address is dead.';
 
 grant select on public.realscout_blocked_parcels to service_role;
 grant select on public.mailchimp_blocked_parcels to service_role;
+grant select on public.mailchimp_bounced_parcels to service_role;
 
 -- ===== checks =====
 -- Expected when written, 22 December: 121 homes blocked on RealScout (121 by
--- lead match, 36 by owner email, every one of the 36 inside the 121), and 196
--- on Mailchimp from 260 unsubscribed member rows. These move with the data;
+-- lead match, 36 by owner email, every one of the 36 inside the 121), 196 on
+-- Mailchimp from 260 unsubscribed member rows, and 759 bounced. 1,054 homes
+-- carry at least one of the three. These move with the data;
 -- what must stay true is that neither view holds a null or punctuated APN,
 -- because the whole page joins on the digits.
 select
-  (select count(*) from public.realscout_blocked_parcels)                       as rs_blocked,
-  (select count(*) from public.mailchimp_blocked_parcels)                       as mc_blocked,
+  (select count(*) from public.realscout_blocked_parcels)                        as rs_blocked,
+  (select count(*) from public.mailchimp_blocked_parcels)                        as mc_blocked,
+  (select count(*) from public.mailchimp_bounced_parcels)                        as mc_bounced,
   (select count(*) from public.realscout_blocked_parcels where apn !~ '^[0-9]+$') as rs_bad_apn,
-  (select count(*) from public.mailchimp_blocked_parcels where apn !~ '^[0-9]+$') as mc_bad_apn;
+  (select count(*) from public.mailchimp_blocked_parcels where apn !~ '^[0-9]+$') as mc_bad_apn,
+  (select count(*) from public.mailchimp_bounced_parcels where apn !~ '^[0-9]+$') as bounced_bad_apn;
