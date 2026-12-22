@@ -1,0 +1,193 @@
+// Verify email addresses with NeverBounce, one community at a time.
+//
+//   node tools/verify_emails.cjs estimate "Pacific Highlands Ranch"
+//   node tools/verify_emails.cjs start <job_id>
+//   node tools/verify_emails.cjs fetch <job_id>
+//   node tools/verify_emails.cjs status [job_id]
+//
+// SEZ'S RULES:
+//   1. Mark each email with exactly what NeverBounce says, and never delete or
+//      change an email. This writes to public.email_verifications and
+//      public.email_verification_history ONLY. farm.owner_contacts is never
+//      touched, so no address can be lost by running this.
+//   2. Keep our own copy: NeverBounce deletes job results after 45-90 days, so
+//      every field of every record goes into the history table, append-only.
+//
+// Credits are spent by `start`, not by `estimate`. A job can be created and
+// parsed for free, which is the only honest way to learn what it will cost, so
+// estimate first and read the number before starting anything.
+//
+// Verifying is keyed on the address: the same address sits on several homes,
+// and checking it once is one credit rather than several.
+const fs = require('fs');
+const path = require('path');
+const root = path.resolve(__dirname, '..');
+const { createClient } = require(path.join(root, 'node_modules/@supabase/supabase-js/dist/index.cjs'));
+for (const line of fs.readFileSync(path.join(root, '.env.local'), 'utf8').split('\n')) {
+  const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+  if (m && !process.env[m[1]]) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+}
+const KEY = (process.env.NEVERBOUNCE_API_KEY || '').trim();
+if (!KEY) { console.error('NEVERBOUNCE_API_KEY is not set in .env.local'); process.exit(1); }
+const pub = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY,
+  { auth: { persistSession: false } });
+const farm = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY,
+  { auth: { persistSession: false }, db: { schema: 'farm' } });
+
+// The key goes in the body or query of the call and nowhere else: never logged,
+// never put in an error message.
+async function nb(endpoint, body, method = 'POST') {
+  const url = 'https://api.neverbounce.com/v4/' + endpoint;
+  let res;
+  if (method === 'GET') {
+    const q = new URLSearchParams({ key: KEY, ...body }).toString();
+    res = await fetch(url + '?' + q);
+  } else {
+    res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: KEY, ...body }) });
+  }
+  const j = await res.json().catch(() => ({}));
+  if (j.status && j.status !== 'success') {
+    throw new Error('NeverBounce ' + endpoint + ': ' + (j.message || j.status));
+  }
+  return j;
+}
+const RESULTS = ['valid', 'invalid', 'disposable', 'catchall', 'unknown'];
+const chunk = (a, n) => { const o = []; for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n)); return o; };
+async function page(client, table, cols, filter) {
+  const out = []; for (let i = 0; ; i += 1000) {
+    let q = client.from(table).select(cols).range(i, i + 999);
+    if (filter) q = filter(q);
+    const { data, error } = await q;
+    if (error) throw new Error(table + ': ' + error.message);
+    out.push(...data); if (data.length < 1000) break;
+  } return out;
+}
+
+async function emailsFor(area) {
+  const apns = new Set((await page(pub, 'parcel_communities', 'apn,area',
+    (q) => q.eq('area', area))).map((r) => r.apn));
+  if (!apns.size) throw new Error('no parcels in area "' + area + '"');
+  const rows = await page(farm, 'owner_contacts', 'apn,value,kind', (q) => q.eq('kind', 'email'));
+  const mine = new Set();
+  for (const r of rows) {
+    if (!r.apn || !apns.has(r.apn)) continue;
+    const e = (r.value || '').trim().toLowerCase();
+    if (e.includes('@')) mine.add(e);
+  }
+  // Already checked: skip, so a re-run costs nothing.
+  const done = new Set((await page(pub, 'email_verifications', 'email')).map((r) => r.email));
+  const todo = [...mine].filter((e) => !done.has(e)).sort();
+  return { inArea: apns.size, found: mine.size, alreadyChecked: mine.size - todo.length, todo };
+}
+
+async function cmdEstimate(area) {
+  const { inArea, found, alreadyChecked, todo } = await emailsFor(area);
+  console.log('area                :', area);
+  console.log('parcels             :', inArea);
+  console.log('distinct addresses  :', found);
+  console.log('already checked     :', alreadyChecked);
+  console.log('to check            :', todo.length);
+  if (!todo.length) return console.log('\nnothing to do.');
+  const before = await nb('account/info', {}, 'GET');
+  console.log('credits before      :', before.credits_info.paid_credits_remaining);
+  // auto_start false: created and parsed, but NOT run. Costs nothing.
+  const job = await nb('jobs/create', {
+    input: todo.map((email) => ({ email })),
+    input_location: 'supplied',
+    filename: 'farm-' + area.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + new Date().toISOString().slice(0, 10) + '.csv',
+    auto_parse: true,
+    auto_start: false,
+  });
+  console.log('\njob created (NOT started):', job.job_id);
+  const st = await nb('jobs/status', { job_id: job.job_id }, 'GET');
+  // The counts sit under total.*, and billable is the one that costs money:
+  // NeverBounce does not bill duplicates or bad syntax.
+  const records = (st.total && st.total.records) ?? null;
+  const billable = (st.total && st.total.billable) ?? records;
+  console.log('records parsed      :', records);
+  console.log('duplicates          :', st.total && st.total.duplicates);
+  console.log('bad syntax          :', st.total && st.total.bad_syntax);
+  console.log('credits it will use :', billable, '(billable records)');
+  console.log('credits left after  :', before.credits_info.paid_credits_remaining - billable);
+  console.log('job status          :', st.job_status, '(waiting = parsed but not running)');
+  console.log('\nNothing has been spent. To run it:');
+  console.log('  node tools/verify_emails.cjs start ' + job.job_id);
+}
+
+async function cmdStart(jobId) {
+  const before = await nb('account/info', {}, 'GET');
+  console.log('credits before:', before.credits_info.paid_credits_remaining);
+  await nb('jobs/start', { job_id: jobId });
+  console.log('started', jobId, '- polling');
+  for (let i = 0; i < 240; i++) {
+    await new Promise((r) => setTimeout(r, 5000));
+    const st = await nb('jobs/status', { job_id: jobId }, 'GET');
+    process.stdout.write('\r  ' + st.job_status + ' ' + (st.percent_complete || 0) + '%   ');
+    if (st.job_status === 'complete') {
+      console.log('\ndone. totals:', JSON.stringify(st.total));
+      const after = await nb('account/info', {}, 'GET');
+      console.log('credits after :', after.credits_info.paid_credits_remaining);
+      console.log('credits used  :', before.credits_info.paid_credits_remaining - after.credits_info.paid_credits_remaining);
+      console.log('\nnow: node tools/verify_emails.cjs fetch ' + jobId);
+      return;
+    }
+    if (st.job_status === 'failed') { console.log('\njob failed'); return; }
+  }
+  console.log('\nstill running; run `fetch` later.');
+}
+
+async function cmdFetch(jobId) {
+  let items = [], page1 = 1;
+  for (;;) {
+    const r = await nb('jobs/results', { job_id: jobId, page: page1, items_per_page: 1000 }, 'GET');
+    items = items.concat(r.results || []);
+    if (!r.results || !r.results.length || page1 >= (r.total_pages || 1)) break;
+    page1++;
+  }
+  console.log('records returned:', items.length);
+  const verdicts = [], history = [];
+  const counts = {};
+  for (const it of items) {
+    const email = ((it.data && (it.data.email || it.data.Email)) || '').trim().toLowerCase();
+    if (!email) continue;
+    const v = it.verification || {};
+    let result = (v.result || '').toLowerCase();
+    if (!RESULTS.includes(result)) result = 'unknown';
+    counts[result] = (counts[result] || 0) + 1;
+    verdicts.push({ email, result,
+      result_code: typeof v.result_integer === 'number' ? v.result_integer : null,
+      flags: Array.isArray(v.flags) ? v.flags : null,
+      suggested_correction: v.suggested_correction || null,
+      job_id: jobId, checked_at: new Date().toISOString() });
+    // the whole record, exactly as they sent it
+    history.push({ email, job_id: jobId, result, raw: it, checked_at: new Date().toISOString() });
+  }
+  // History first: the copy that outlives their retention is written before
+  // anything that could be overwritten later.
+  for (const part of chunk(history, 500)) {
+    const { error } = await pub.from('email_verification_history').insert(part);
+    if (error) throw new Error('history: ' + error.message);
+  }
+  for (const part of chunk(verdicts, 500)) {
+    const { error } = await pub.from('email_verifications').upsert(part, { onConflict: 'email' });
+    if (error) throw new Error('verifications: ' + error.message);
+  }
+  console.log('stored:', verdicts.length, 'verdicts and', history.length, 'history rows');
+  console.log('by result:', JSON.stringify(counts));
+}
+
+async function cmdStatus(jobId) {
+  const acct = await nb('account/info', {}, 'GET');
+  console.log('credits remaining:', acct.credits_info.paid_credits_remaining);
+  if (jobId) console.log(JSON.stringify(await nb('jobs/status', { job_id: jobId }, 'GET'), null, 1));
+}
+
+(async () => {
+  const [cmd, arg] = process.argv.slice(2);
+  if (cmd === 'estimate' && arg) await cmdEstimate(arg);
+  else if (cmd === 'start' && arg) await cmdStart(arg);
+  else if (cmd === 'fetch' && arg) await cmdFetch(arg);
+  else if (cmd === 'status') await cmdStatus(arg);
+  else console.log('usage: estimate "<area>" | start <job_id> | fetch <job_id> | status [job_id]');
+})().catch((e) => { console.error('FAILED:', e.message); process.exit(1); });
