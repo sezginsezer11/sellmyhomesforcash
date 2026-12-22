@@ -99,12 +99,23 @@ const main = async () => {
   const apns = [...new Set(cands.map((c) => c.apn).filter(Boolean))];
   console.log('Reading the homes behind them (' + apns.length + ' parcels)...');
 
+  // The address as farm.properties holds it, which is the clean one: street
+  // types abbreviated, builder-sale suffixes already gone ("13701 Morning
+  // Light Trails VSF Homesite 34" is "13701 Morning Light Trl" there), and a
+  // condo's unit kept as "#321". The MLS address carries all of that raw, and
+  // the trailing number on an attached home is the UNIT -- stripping it would
+  // send mail to the wrong door, so nothing is stripped here at all.
+  const addrByApn = new Map();
   const rowsByApn = new Map();
   for (let i = 0; i < apns.length; i += 200) {
     const slice = apns.slice(i, i + 200);
     const { data: irs, error: e1 } = await farm.from('import_rows').select('data').in('data->>_apn10', slice);
     if (e1) throw new Error('import_rows: ' + e1.message);
     for (const r of irs || []) if (!rowsByApn.has(r.data['_apn10'])) rowsByApn.set(r.data['_apn10'], r.data);
+    const { data: props, error: e3 } = await farm.from('properties')
+      .select('apn,address_line').in('apn', slice);
+    if (e3) throw new Error('properties: ' + e3.message);
+    for (const pr of props || []) if (pr.address_line) addrByApn.set(pr.apn, pr.address_line);
     process.stdout.write('\r  ' + Math.min(i + 200, apns.length) + '/' + apns.length);
   }
   console.log('');
@@ -169,7 +180,7 @@ const main = async () => {
 
     const row = {
       first_name: first, last_name: last, email: c.email,
-      home_address: c.address || '', apn: c.apn || '',
+      home_address: addrByApn.get(c.apn) || c.address || '', apn: c.apn || '',
       community: c.map_community || c.community_name || '', area: c.map_area || '',
       name_source: source || '', neverbounce: c.nb_result || 'not checked',
       mailchimp_opener: c.is_opener ? 'yes' : '', seller_score: c.seller_score ?? '',
