@@ -474,6 +474,40 @@ export async function GET(request) {
         emails: loose.filter((c) => c.kind === 'email').sort(byRank),
       };
 
+      // ---- what NeverBounce said about each address ----
+      //
+      // Display only. The verdict is attached to the address as it is sent to
+      // the screen and is never written back onto the contact: the address on
+      // file stays exactly as it was imported.
+      //
+      // Matched the same way the verifier stored it -- lower-cased and trimmed
+      // -- so an address that differs only in case still finds its verdict.
+      // Only the addresses on THIS home are asked for, not the whole table.
+      const everyEmail = [];
+      for (const o of out.owners) for (const c of (o.emails || [])) everyEmail.push(c);
+      for (const c of out.contacts.emails) everyEmail.push(c);
+      if (everyEmail.length) {
+        const wanted = [...new Set(everyEmail
+          .map((c) => (c.value || '').trim().toLowerCase()).filter(Boolean))];
+        const { data: verdicts, error: vErr } = await supabaseAdmin
+          .from('email_verifications')
+          .select('email,result,flags,suggested_correction,checked_at')
+          .in('email', wanted);
+        // A missing table is not worth a warning on a page that otherwise
+        // works: the labels simply do not appear until a run has happened.
+        if (vErr && vErr.code !== '42P01' && vErr.code !== 'PGRST205') {
+          out.warnings.push('Could not read the email check results: ' + vErr.message);
+        }
+        const byEmail = new Map((verdicts || []).map((v) => [v.email, v]));
+        for (const c of everyEmail) {
+          const v = byEmail.get((c.value || '').trim().toLowerCase());
+          c.verification = v
+            ? { result: v.result, checked_at: v.checked_at,
+                flags: v.flags || null, suggested_correction: v.suggested_correction || null }
+            : null;
+        }
+      }
+
       // ---- the people, as against the name on title ----
       //
       // farm.owners is whoever the deed says; farm.contacts is a person, with

@@ -585,6 +585,40 @@ function ParcelLinks({ row }) {
   );
 }
 
+// What NeverBounce said about one address, as a small label beside it.
+// Display only: the address itself is never changed, whatever the verdict.
+//
+// Valid and invalid are facts. Catch-all and unknown are NOT bad addresses --
+// one is a domain that accepts any name, the other a server that would not
+// answer -- so they share an amber that says "unproven", not "wrong". Anything
+// never checked stays grey and silent rather than looking like a pass.
+const VERDICTS = {
+  valid:      ['ok',    'Valid',      'The mailbox exists and accepts mail.'],
+  invalid:    ['bad',   'Dead',       'The mailbox does not exist. Mail to it will bounce. The address is kept on file, not deleted.'],
+  catchall:   ['maybe', 'Catch-all',  'The domain accepts mail for any name, so this particular mailbox cannot be confirmed either way.'],
+  unknown:    ['maybe', 'Unproven',   'The mail server did not answer the check. The address may be perfectly good; it simply is not proven.'],
+  disposable: ['bad',   'Disposable', 'A throwaway address from a temporary email service. Not worth mailing.'],
+};
+
+function EmailVerdict({ v }) {
+  if (!v || !v.result) {
+    return <span className="f-pill vq none" title="This address has not been checked yet. Only Pacific Highlands Ranch has been run.">Not checked</span>;
+  }
+  const spec = VERDICTS[v.result];
+  if (!spec) return null;
+  const [tone, label, why] = spec;
+  const when = v.checked_at
+    ? new Date(v.checked_at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+    : null;
+  const fix = v.suggested_correction ? ` NeverBounce suggests ${v.suggested_correction}.` : '';
+  return (
+    <span className={'f-pill vq ' + tone}
+      title={why + (when ? ` Checked ${when}.` : '') + fix}>
+      {label}
+    </span>
+  );
+}
+
 function ParcelOwners({ data, err, loading }) {
   const owners = data?.owners || [];
   const people = data?.people || [];
@@ -645,6 +679,7 @@ function ParcelOwners({ data, err, loading }) {
               {o.emails.map((c) => (
                 <li key={c.value}>
                   <a href={'mailto:' + c.value}>{c.value}</a>
+                  <EmailVerdict v={c.verification} />
                   {c.label && <span className="f-contactlabel">{c.label}</span>}
                   {c.source === 'propstream' && <span className="f-pill ps">PropStream</span>}
                 </li>
@@ -685,6 +720,7 @@ function ParcelOwners({ data, err, loading }) {
               {looseEmails.map((c) => (
                 <li key={c.value}>
                   <a href={'mailto:' + c.value}>{c.value}</a>
+                  <EmailVerdict v={c.verification} />
                   {c.source === 'propstream' && <span className="f-pill ps">PropStream</span>}
                 </li>
               ))}
@@ -2558,6 +2594,13 @@ const css = `
   .f-pill { display: inline-block; background: #eef2f4; color: #4a5b66; border-radius: 10px; padding: 2px 8px; font-size: 12px; margin-left: 6px; }
   .f-pill.on { background: #e4f0e6; color: #2f6b3a; }
   .f-pill.warn { background: #fae7e4; color: #9d2f22; font-weight: 600; }
+  /* The email verdicts. Amber for unproven sits deliberately between the
+     green and the red: a catch-all domain is not a bad address. */
+  .f-pill.vq { font-weight: 600; font-size: 11.5px; }
+  .f-pill.vq.ok    { background: #e4f0e6; color: #2f6b3a; }
+  .f-pill.vq.maybe { background: #fcefd9; color: #8a5a10; }
+  .f-pill.vq.bad   { background: #fae7e4; color: #9d2f22; }
+  .f-pill.vq.none  { background: #f1f3f4; color: #76838a; font-weight: 500; }
   .f-ownercard { border: 1px solid #e6ecef; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
   .f-ownername { font-weight: 600; color: #1a2630; margin-bottom: 4px; }
   .f-contacts { list-style: none; margin: 8px 0 0; padding: 0; }
