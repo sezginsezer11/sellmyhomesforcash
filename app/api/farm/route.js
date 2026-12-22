@@ -367,6 +367,47 @@ export async function GET(request) {
   // opening that line asks for. Phone numbers and email addresses are
   // deliberately NOT part of the list query -- there are 79,000 of them, and
   // fetching them for a hundred rows to show none of them would be waste.
+  // ---- the address box's dropdown ----
+  //
+  // Typing a house number should offer the homes it could be, not make Sez
+  // guess the rest of the street. Matches the address text and, when the
+  // typing is digits, the APN too, so "305261" finds the parcel as readily as
+  // "13491 Tierra" finds the house.
+  //
+  // One entry per home: the view is already one row per home, so there is
+  // nothing to collapse -- but the limit is small and the answer is ordered,
+  // because this runs on every keystroke the debounce lets through.
+  const suggest = (url.searchParams.get('suggest') || '').trim();
+  if (suggest) {
+    if (suggest.length < 3) return NextResponse.json({ matches: [] });
+    const digits = suggest.replace(/\D/g, '');
+    const terms = [`address.ilike.%${escLike(suggest)}%`];
+    // 4 digits is where an APN fragment stops matching every house number in
+    // the county; below that the address match alone is the useful one.
+    if (digits.length >= 4) terms.push(`resolved_apn.like.${digits}*`);
+    const { data, error } = await supabaseAdmin
+      .from('mls_parcels_mapped')
+      .select('group_key,resolved_apn,address,postal_code,map_community,map_area,last_status')
+      .or(zipFilter)
+      .or(terms.join(','))
+      .order('address', { ascending: true })
+      .limit(12);
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({
+      matches: (data || []).map((m) => ({
+        // Built exactly as the list builds a row's key, so picking a
+        // suggestion can be matched to the row the table would have shown.
+        key: m.resolved_apn || m.group_key,
+        apn: m.resolved_apn,
+        address: m.address,
+        zip: (m.postal_code || '').slice(0, 5),
+        community: m.map_community || null,
+        area: m.map_area || null,
+        status: m.last_status || null,
+      })),
+    });
+  }
+
   const detailApn = apnKey(url.searchParams.get('detail') || '');
   if (detailApn) {
     const db = farmDb();

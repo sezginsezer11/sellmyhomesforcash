@@ -790,6 +790,94 @@ function ParcelDetail({ token, row, onClose }) {
   );
 }
 
+// The address box's dropdown. Sez types a house number and wants the homes it
+// could be, not a guess at the rest of the street.
+//
+// It offers homes, and picking one opens that home. It does NOT change the
+// filter: the search box still searches when he presses Enter, because a
+// dropdown that hijacked Enter would break the way he already works. Escape
+// closes the list and leaves what he typed alone.
+function AddressSuggest({ token, value, onChange, onPick }) {
+  const [matches, setMatches] = useState([]);
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(-1);
+  const [busy, setBusy] = useState(false);
+  const boxRef = useRef(null);
+  // What the user typed last, so a slow answer for an older string cannot
+  // overwrite the list for the string they are looking at now.
+  const askedFor = useRef('');
+
+  useEffect(() => {
+    const text = (value || '').trim();
+    askedFor.current = text;
+    if (text.length < 3) { setMatches([]); setBusy(false); return; }
+    // A quarter of a second: long enough that typing an address is one query
+    // and not fifteen, short enough that it still feels like it is keeping up.
+    const t = setTimeout(async () => {
+      setBusy(true);
+      try {
+        const res = await fetch('/api/farm?suggest=' + encodeURIComponent(text), {
+          headers: { Authorization: 'Bearer ' + token },
+        });
+        const j = await res.json();
+        if (askedFor.current !== text) return;
+        setMatches(res.ok ? (j.matches || []) : []);
+        setOpen(true);
+        setActive(-1);
+      } catch { if (askedFor.current === text) setMatches([]); }
+      if (askedFor.current === text) setBusy(false);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [value, token]);
+
+  // Clicking anywhere else puts the list away.
+  useEffect(() => {
+    const away = (e) => { if (boxRef.current && !boxRef.current.contains(e.target)) setOpen(false); };
+    document.addEventListener('mousedown', away);
+    return () => document.removeEventListener('mousedown', away);
+  }, []);
+
+  const choose = (m) => { setOpen(false); setActive(-1); onPick(m); };
+
+  const onKeyDown = (e) => {
+    if (!open || !matches.length) return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); setActive((i) => (i + 1) % matches.length); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); setActive((i) => (i <= 0 ? matches.length - 1 : i - 1)); }
+    else if (e.key === 'Escape') { setOpen(false); setActive(-1); }
+    else if (e.key === 'Enter' && active >= 0) { e.preventDefault(); choose(matches[active]); }
+  };
+
+  return (
+    <span className="f-suggestwrap" ref={boxRef}>
+      <input className="f-search" placeholder="Address or APN…" value={value}
+        autoComplete="off"
+        onChange={(e) => onChange(e.target.value)}
+        onFocus={() => { if (matches.length) setOpen(true); }}
+        onKeyDown={onKeyDown} />
+      {busy && <span className="f-suggestbusy" aria-hidden="true">…</span>}
+      {open && !!matches.length && (
+        <ul className="f-suggest" role="listbox">
+          {matches.map((m, i) => (
+            <li key={m.key} role="option" aria-selected={i === active}
+              className={i === active ? 'on' : undefined}
+              onMouseEnter={() => setActive(i)}
+              onMouseDown={(e) => { e.preventDefault(); choose(m); }}>
+              <span className="f-suggestaddr">{m.address || '—'}</span>
+              <span className="f-suggestmeta">
+                {[m.community, m.zip].filter(Boolean).join(' · ')}
+                {m.apn ? <span className="f-mono"> · {fmtApn(m.apn)}</span> : null}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {open && !matches.length && !busy && (value || '').trim().length >= 3 && (
+        <ul className="f-suggest"><li className="f-suggestnone">No home in the farm matches that.</li></ul>
+      )}
+    </span>
+  );
+}
+
 // Typed date entry, three boxes, as on the Off Market search. A date picker
 // is slower than typing when the date is already known.
 function TypedDateInput({ value, onChange, title }) {
@@ -1086,6 +1174,30 @@ function Table({ token }) {
     return p;
   }, [applied, sort, dir]);
 
+  // Picking an address from the dropdown opens that home. The suggestion
+  // carries only enough to list it, so the full row is fetched the same way the
+  // table fetches one -- the panel then shows exactly what it would show if he
+  // had searched for it and clicked the row, rather than a thinner copy.
+  const openSuggested = useCallback(async (m) => {
+    setErr('');
+    try {
+      const res = await fetch('/api/farm?q=' + encodeURIComponent(m.apn || m.address || '') + '&limit=25', {
+        headers: { Authorization: 'Bearer ' + token },
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not open that home.');
+      // Matched on the key, not taken off the top. A home with no APN is looked
+      // up by its address, and "6670 Kenmar" is a prefix of other addresses on
+      // the same street -- taking the first row would open the wrong house.
+      const rows = json.rows || [];
+      const row = rows.find((r) => r.key === m.key) || (m.apn ? rows.find((r) => r.apn === m.apn) : null);
+      if (row) setDetail(row);
+      else setErr('That home is in the farm but the search could not fetch it. Try searching for it.');
+    } catch (e) {
+      setErr(e.message || 'Could not open that home.');
+    }
+  }, [token]);
+
   const load = useCallback(async () => {
     setLoading(true); setErr('');
     try {
@@ -1301,8 +1413,7 @@ function Table({ token }) {
 
       <form className="f-filters" onSubmit={submit}
         onFocusCapture={ensureOptions} onMouseDownCapture={ensureOptions}>
-        <input className="f-search" placeholder="Address or APN…" value={draft.q}
-          onChange={(e) => set('q')(e.target.value)} />
+        <AddressSuggest token={token} value={draft.q} onChange={set('q')} onPick={openSuggested} />
         <input placeholder="Community (MLS text search)…" value={draft.community}
           title="Searches the MLS's own subdivision / neighborhood text, kept on the back end. The Community column itself comes from your Google My Maps boundaries."
           onChange={(e) => set('community')(e.target.value)} />
@@ -2022,6 +2133,20 @@ const css = `
   .f-table tr.f-open td, .f-table tr.f-open td.f-check, .f-table tr.f-open td.f-expand, .f-table tr.f-open td.f-addr { background: #f4f8f6; }
 
   /* The facts and the owners, opened in place under the row. */
+  .f-suggestwrap { position: relative; display: inline-flex; align-items: center; }
+  .f-suggestbusy { position: absolute; right: 8px; color: #8a97a3; pointer-events: none; }
+  .f-suggest { position: absolute; top: calc(100% + 2px); left: 0; z-index: 40;
+    min-width: 300px; max-width: 420px; max-height: 320px; overflow-y: auto;
+    margin: 0; padding: 4px; list-style: none;
+    background: #fff; border: 1px solid #cfd8e0; border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(16,32,48,.14); }
+  .f-suggest li { padding: 6px 8px; border-radius: 6px; cursor: pointer;
+    display: flex; flex-direction: column; gap: 1px; }
+  .f-suggest li.on { background: #eaf4ee; }
+  .f-suggestaddr { font-weight: 600; font-size: 13px; color: #16321f; }
+  .f-suggestmeta { font-size: 11px; color: #5a6672; }
+  .f-suggestnone { color: #5a6672; font-size: 12px; cursor: default; }
+  .f-suggestnone:hover { background: none; }
   .f-pill.ps { background: #ede4fb; color: #4a2a7a; border-color: #d4c2f0; }
   .f-people { margin: 12px 0 0; padding: 10px 12px; background: #f6f8fa; border-radius: 8px; }
   .f-peoplehead { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: #5a6672; margin-bottom: 6px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
