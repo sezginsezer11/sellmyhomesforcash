@@ -239,7 +239,7 @@ async function cmdFetch(jobId) {
   // stored addresses rather than carried in a file: foldKey is deterministic,
   // so the same inbox groups the same way now as it did at estimate time, and
   // there is no state to go stale or be lost between the two commands.
-  const allStored = await page(farm, 'owner_contacts', 'value,kind', (q) => q.eq('kind', 'email'));
+  const allStored = await page(farm, 'owner_contacts', 'id,value,kind', (q) => q.eq('kind', 'email'), 'id');
   const variantsOf = new Map();
   for (const r of allStored) {
     const e = (r.value || '').trim().toLowerCase();
