@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../lib/supabase';
 import { parseRealGeeksCsv, summarize, phoneDigits } from '../../../lib/realgeeks/import';
 import { matchesForLeads } from '../../../lib/leadmatch';
+import { refreshParcelFlags } from '../../../lib/parcel-universe';
 
 // ===== Real Geeks leads =====
 //
@@ -354,6 +355,10 @@ export async function POST(request) {
       }
       written += Math.min(500, payload.length - i);
     }
+
+    // last_valuation_at on these rows is half of "Home value interest", so the
+    // stored flag follows the upload. After the whole file, not each chunk.
+    await refreshParcelFlags();
 
     const inserted = parsed.rows.filter((r) => !known.has(r.id)).length;
     const summary = summarize({

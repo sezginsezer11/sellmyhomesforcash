@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../lib/supabase';
 import { geocodeAddress } from '../../../lib/sheets';
 import { matchesForLeads } from '../../../lib/leadmatch';
+import { refreshParcelFlags } from '../../../lib/parcel-universe';
 import { mergeCounts, isImportWindow } from '../../../lib/realscout/activity-import';
 import { activityRow, newestOf, ACTION_LABELS,
   contactCounts, mergeContactCounts, clampWindow } from '../../../lib/realscout/activity';
@@ -229,6 +230,11 @@ export async function POST(request) {
 
       const done = !cursor;
       if (done) {
+        // A home report view is what "Home value interest" reads, so the
+        // stored flag has to follow this sync. At the end of a finished run
+        // only: the loop above stores a page at a time, and rebuilding after
+        // each page would cost more than the sync itself.
+        await refreshParcelFlags();
         // Only moved at the end of a run: stopping halfway and recording the
         // newest row seen so far would skip everything older still unread.
         const { data: prev } = await supabaseAdmin

@@ -230,4 +230,14 @@ async function resolveApnsByAddress(addressKeys) {
     if (error) { console.error('Write failed: ' + error.message); process.exit(1); }
   }
   console.log(`\nStored ${unique.length} rows for ${parcels.size} parcels (export ${exportedOn}).`);
+
+  // The Parcels tab reads these as stored flags, not by joining this table on
+  // every search, so the page shows the previous load until this runs.
+  const { error: refreshErr } = await sb.rpc('refresh_parcel_flags');
+  if (refreshErr) {
+    console.error('\nStored, but the Parcels tab flags were NOT rebuilt: ' + refreshErr.message);
+    console.error('Run  select public.refresh_parcel_flags();  in the Supabase SQL editor.');
+  } else {
+    console.log('Parcels tab flags rebuilt.');
+  }
 })();

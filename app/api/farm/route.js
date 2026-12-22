@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '../../../lib/supabase';
 import { farmDb } from '../../../lib/farm/db';
+import { refreshParcelFlags } from '../../../lib/parcel-universe';
 // Shared with the lead matcher: the same address must resolve to the same
 // parcel during an upload and on screen.
 import { resolveApnsByAddress, apnKey, chunked } from '../../../lib/farm/resolve-apn';
@@ -102,7 +103,7 @@ const SCORE_FIELDS = ',seller_score,scored_contacts';
 // add_mls_parcels_mapped_view.sql once add_parcel_mailchimp.sql has made the
 // table the first of them reads. Asked for in the same breath as the score,
 // because they arrive with it and go missing with it.
-const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest,has_mailchimp_open,has_mailchimp_subscribed';
+const SIGNAL_FIELDS = ',has_mailchimp,failed_to_sell,has_value_interest,has_mailchimp_open,has_mailchimp_subscribed,has_realgeeks_subscribed';
 
 // The styles of email address on a parcel, as a set: ['gmail','company'] for a
 // home where one owner uses Gmail and another writes from work. An array
@@ -544,6 +545,11 @@ export async function GET(request) {
     // having been on the list is a fact about the household either way, and
     // this is how you ask for the ones you may still write to.
     mailchimp_subscribed: 'has_mailchimp_subscribed',
+    // The same question on the other side: a Real Geeks lead who has not
+    // opted out, whose address has not bounced, and who has an address at
+    // all. Sales status is deliberately NOT part of it -- see
+    // add_parcel_flags.sql.
+    realgeeks_subscribed: 'has_realgeeks_subscribed',
   };
   const signalFilter = [...new Set(
     url.searchParams.getAll('lead').filter((v) => SIGNAL_COLUMNS[v]),
@@ -984,6 +990,7 @@ export async function GET(request) {
       has_value_interest: m.has_value_interest === true,
       has_mailchimp_open: m.has_mailchimp_open === true,
       has_mailchimp_subscribed: m.has_mailchimp_subscribed === true,
+      has_realgeeks_subscribed: m.has_realgeeks_subscribed === true,
       lat: m.best_lat ?? m.lat,
       lng: m.best_lng ?? m.lng,
       owner_names: mail.owner_names || null,
@@ -1608,6 +1615,13 @@ export async function runUpload(body) {
     contactsAdded += part.length;
   }
   if (contactsNote) notes.push(contactsNote);
+
+  // Phones, emails, the style of each email address and whether a parcel has
+  // an owner on file are all stored flags. This import is what changes them,
+  // so it rebuilds them -- otherwise the owners just uploaded would not show
+  // a phone or an email on the Parcels tab until something else imported.
+  const flagRefresh = await refreshParcelFlags();
+  if (!flagRefresh.ok) notes.push(flagRefresh.note);
 
   const summary = {
     ...fileSummary,

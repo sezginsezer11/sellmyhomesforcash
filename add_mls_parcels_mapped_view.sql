@@ -92,6 +92,8 @@
 -- never shown as the community.
 
 drop view if exists public.mls_parcels_mapped;
+-- parcel_flags reads the universe, so it goes first.
+drop materialized view if exists public.parcel_flags;
 drop materialized view if exists public.mls_parcel_universe;
 
 -- ===== 1. one row per home, and the facts that only change on upload =====
@@ -240,7 +242,11 @@ create index mls_parcel_universe_addr  on public.mls_parcel_universe (address);
 -- lucky enough to land on a good plan. Every rebuild below does it too.
 analyze public.mls_parcel_universe;
 
--- ===== 2. the list itself, read live =====
+-- ===== 2. the list itself =====
+--
+-- Four joins now, not twelve. Run add_parcel_flags.sql before this one: the
+-- flags it builds are read here, and a missing parcel_flags makes this view
+-- fail to create.
 
 create view public.mls_parcels_mapped
 with (security_invoker = true) as
@@ -248,8 +254,7 @@ select
   u.group_key, u.apn_normalized, u.resolved_apn, u.parcel_source,
 
   -- Yours, and read live: a star has to show the moment it is clicked, not
-  -- after the next upload. One primary-key lookup against the listing the
-  -- parcel's last_id names, not the window function that found it.
+  -- after the next rebuild.
   coalesce(l.flagged, false) as flagged,
   coalesce(l.starred, false) as starred,
   l.tag,
@@ -261,8 +266,6 @@ select
   u.beds_total, u.baths_total, u.living_area, u.lot_size_sqft, u.year_built,
   u.last_status, u.last_list_price, u.last_current_price, u.last_close_price,
   u.original_list_price, u.last_off_market_date,
-  -- Counted from today, so it cannot be stored: a stored one would be a day
-  -- out by tomorrow morning.
   (current_date - u.last_off_market_date) as days_since_off_market,
   u.total_listings, u.times_listed_without_selling, u.times_sold, u.last_close_date,
   u.lat, u.lng,
@@ -270,195 +273,47 @@ select
   u.hoa_fee, u.hoa_fee_frequency, u.hoa_fee_2, u.hoa_fee_2_frequency,
   u.mello_roos_annual, u.hoa_mello_source_mls,
 
+  -- Also live: Sez re-tests the community mapping and expects the new name on
+  -- screen, not at the next import.
   nullif(pc.community, '') as map_community,
   nullif(pc.area, '')      as map_area,
   (pc.apn is not null)     as map_tested,
   pc.coord_source          as map_coord_source,
-
-  -- The best coordinate available: the county's address point where there is
-  -- one (3.2 m from Google's at the median), otherwise the MLS geocode.
   coalesce(pc.lat, u.lat) as best_lat,
   coalesce(pc.lng, u.lng) as best_lng,
 
-  -- Joined against the distinct APNs rather than asked as "exists" per row:
-  -- the same answer, but one hash join instead of an index lookup per row.
-  (rs.apn is not null) as has_realscout,
-  (rg.apn is not null) as has_realgeeks,
+  -- The flags come from public.parcel_flags, built once per import rather
+  -- than worked out on every search; see add_parcel_flags.sql for the plan
+  -- that made that necessary. coalesce, not a bare read: if the universe has
+  -- been rebuilt and the flags have not, a parcel added in between has no row
+  -- here, and "no" is the honest answer rather than a null that would drop it
+  -- out of both halves of a yes/no filter.
+  coalesce(f.has_realscout, false)            as has_realscout,
+  coalesce(f.has_realgeeks, false)            as has_realgeeks,
+  coalesce(f.in_homeowner_db, false)          as in_homeowner_db,
+  coalesce(f.has_owner, false)                as has_owner,
+  coalesce(f.has_phone, false)                as has_phone,
+  coalesce(f.has_email, false)                as has_email,
+  coalesce(f.has_callable_phone, false)       as has_callable_phone,
 
-  -- What the homeowner database knows about this parcel. Columns rather than
-  -- something worked out over the fetched page, so a search for "homes I can
-  -- email" is filtered, counted, sorted and paged by the database -- page-side
-  -- filtering would have left the match count describing unfiltered rows.
-  (fp.apn is not null) as in_homeowner_db,
-  (po.apn is not null) as has_owner,
-  -- One grouped pass over the owner contacts answers all four questions below.
-  -- These were three separate "select distinct apn where kind = ..." joins, so
-  -- adding the email styles would have been a fourth scan of the same 98,197
-  -- rows; folded together it is one. dnc is NOT NULL, so bool_or(... and not
-  -- dnc) is exactly the old "where not dnc" -- checked against the previous
-  -- definition, which agreed on every flag for all 31,911 parcels.
-  coalesce(oc.has_phone, false) as has_phone,
-  coalesce(oc.has_email, false) as has_email,
-  -- A number nobody is allowed to call is not a number you can call. 44,381 of
-  -- the first owner file's phone numbers came marked Public DNC.
-  coalesce(oc.has_callable_phone, false) as has_callable_phone,
-
-  -- How likely this owner is to sell, scored elsewhere and stored per APN.
-  -- Null where nobody has scored the parcel -- which is most of them, and is
-  -- not the same thing as a score of zero.
+  -- Live too: a primary-key lookup on 2,964 rows costs nothing, and a scoring
+  -- run rewrites this table without touching anything else.
   ss.seller_score,
   ss.scored_contacts,
 
-  -- Already on the email list. Any status counts as membership; the status
-  -- itself is on parcel_mailchimp_members for anything that needs to tell an
-  -- unsubscribe from a live subscriber.
-  (mc.apn is not null) as has_mailchimp,
+  coalesce(f.has_mailchimp, false)            as has_mailchimp,
+  coalesce(f.failed_to_sell, false)           as failed_to_sell,
+  coalesce(f.has_value_interest, false)       as has_value_interest,
+  f.email_kinds,
+  coalesce(f.has_mailchimp_open, false)       as has_mailchimp_open,
+  coalesce(f.has_mailchimp_subscribed, false) as has_mailchimp_subscribed,
+  coalesce(f.has_realgeeks_subscribed, false)  as has_realgeeks_subscribed
 
-  -- Tried to sell since buying, and failed. Both halves of the comparison come
-  -- out of one pass over the listing episodes: the last purchase, and the last
-  -- failed exit. If the last failure is more recent than the last purchase,
-  -- the owner on title now is the one who could not sell.
-  --
-  -- A parcel with failures and no recorded sale at all counts too: the MLS
-  -- has no purchase for it, so the attempt is the only thing known, and it
-  -- belongs to whoever owns it.
-  (ep.last_failed is not null
-     and (ep.bought_on is null or ep.last_failed > ep.bought_on)) as failed_to_sell,
-
-  -- Asked what the home is worth. A different question from "is a lead
-  -- attached to this parcel": plenty of contacts are attached because they
-  -- bought through you, and never asked about value since.
-  (vi.apn is not null) as has_value_interest,
-
-  -- What sort of mailbox the owner writes from. A set, not one value: a home
-  -- can have two owners on two providers, or one person who also gave a work
-  -- address. Null where no address is on file -- which is not the same as a
-  -- parcel whose only address is unrecognised, since that one reads
-  -- {company}.
-  oc.email_kinds,
-
-  -- Read at least one email, rather than merely being on the list. The
-  -- segment comes out of Mailchimp -- nothing here records a campaign open --
-  -- and is joined through the same member mapping "In Mailchimp" uses, so the
-  -- 6,416 rows that matched on a member's address bring their parcels with
-  -- them. All three export statuses count: someone who opened and later
-  -- unsubscribed still read one.
-  (op.apn is not null) as has_mailchimp_open,
-
-  -- Still on the list, rather than merely once on it. has_mailchimp counts
-  -- unsubscribed and cleaned members too, because having been on the list is
-  -- a fact about the household either way and an unsubscribe is worth seeing;
-  -- this is the column that answers "may I still write to them".
-  --
-  -- Parcel-level, like every flag here, which has one consequence worth
-  -- knowing: on a home with two members, this and has_mailchimp_open can be
-  -- true for two DIFFERENT people -- grandma subscribed and never reading,
-  -- her son unsubscribed but opening. 38 of the 2,520 homes that satisfy both
-  -- are like that. A per-person answer would need its own column; this one
-  -- composes with the rest of the dropdown, which a conjunction-specific
-  -- column would not.
-  (sub.apn is not null) as has_mailchimp_subscribed
 from public.mls_parcel_universe u
 left join public.mls_listings l on l.id = u.last_id
 left join public.parcel_communities pc on pc.apn = u.resolved_apn
-left join (
-  select distinct apn from public.lead_parcel_matches where source = 'realscout'
-) rs on rs.apn = u.resolved_apn
-left join (
-  select distinct apn from public.lead_parcel_matches where source = 'realgeeks'
-) rg on rg.apn = u.resolved_apn
-left join (select apn from farm.properties) fp on fp.apn = u.resolved_apn
-left join (select distinct apn from farm.property_owners) po on po.apn = u.resolved_apn
-left join (
-  select
-    apn,
-    bool_or(kind = 'phone')             as has_phone,
-    bool_or(kind = 'email')             as has_email,
-    bool_or(kind = 'phone' and not dnc) as has_callable_phone,
-    array_agg(distinct style) filter (where style is not null) as email_kinds
-  from (
-    -- Which provider runs each address. A join against the domain list rather
-    -- than a function holding it: as a function this was 2.9 s per search,
-    -- because the 150-domain CASE ran once for every contact row. Same answer
-    -- -- verified identical on all 34,129 addresses -- in 297 ms.
-    --
-    -- The patterns are here rather than in the table because they are rules,
-    -- not names: a yahoo.ca nobody has seen yet should still read as Yahoo.
-    -- Everything unmatched is a company domain, which is the only way to
-    -- answer "a work address" without a list of every employer; a consumer
-    -- provider that is missing from the table lands there too, so a domain
-    -- that is plainly an ISP is a row in email_domain_styles, not a change
-    -- here.
-    select
-      c.apn, c.kind, c.dnc,
-      case
-        when c.kind <> 'email' then null
-        when d.dom is null then null
-        when d.dom like '%.edu' or d.dom like '%.edu.%' then 'edu'
-        when ds.style is not null then ds.style
-        when d.dom like 'yahoo.%' then 'yahoo'
-        when d.dom like 'hotmail.%' then 'hotmail'
-        when d.dom like 'outlook.%' or d.dom like 'live.%' then 'microsoft'
-        when d.dom like 'cox.%' then 'cox'
-        when d.dom like '%.rr.com' then 'spectrum'
-        else 'company'
-      end as style
-    from farm.owner_contacts c
-    left join lateral (
-      select lower(nullif(split_part(c.value, '@', 2), '')) as dom
-    ) d on true
-    left join public.email_domain_styles ds on ds.domain = d.dom
-    where c.apn is not null
-  ) classified
-  group by apn
-) oc on oc.apn = u.resolved_apn
-left join public.parcel_seller_scores ss on ss.apn = u.resolved_apn
-left join (
-  select distinct apn from public.parcel_mailchimp_members
-) mc on mc.apn = u.resolved_apn
--- One grouped pass over every episode, not two. Written first as two
--- subqueries -- the last purchase, and the failed exits -- it scanned
--- mls_listings twice and hash-joined the results, and that pair was by far
--- the largest node in the plan. Folded into one aggregate with FILTER it
--- returns the identical 2,161 parcels (checked against the two-subquery
--- version row for row) from a single scan. Steady-state searches measure
--- 400-900 ms either way; this is the version that does not scan the sold
--- episodes a second time, against a database that gives up at eight seconds.
-left join (
-  select distinct m.apn
-  from public.parcel_mailchimp_members m
-  join public.mailchimp_opener_members o on o.member_leid = m.member_leid
-) op on op.apn = u.resolved_apn
-left join (
-  select distinct apn
-  from public.parcel_mailchimp_members
-  where status = 'subscribed'
-) sub on sub.apn = u.resolved_apn
-left join (
-  select
-    group_key,
-    max(close_date) filter (where status_normalized = 'sold') as bought_on,
-    max(off_market_date) filter (
-      where status_normalized in ('expired','canceled','withdrawn')
-    ) as last_failed
-  from public.mls_listings
-  group by group_key
-) ep on ep.group_key = u.group_key
--- Joined on group_key rather than the APN, because a listing episode is keyed
--- by group_key. The county half of the universe keys on its APN and matches
--- nothing here, which is the right answer: a home the MLS has never seen has
--- never failed to sell on it either.
-left join (
-  select distinct m.apn
-  from public.lead_parcel_matches m
-  join public.realscout_activity a on a.contact_id = m.lead_id
-  where m.source = 'realscout' and a.action = 'home_report_view'
-  union
-  select distinct m.apn
-  from public.lead_parcel_matches m
-  join public.realgeeks_leads g on g.id = m.lead_id
-  where m.source = 'realgeeks' and g.last_valuation_at is not null
-) vi on vi.apn = u.resolved_apn;
+left join public.parcel_flags f on f.group_key = u.group_key
+left join public.parcel_seller_scores ss on ss.apn = u.resolved_apn;
 
 -- "Automatically expose new tables" is off, so a new view arrives with no
 -- grants at all and the API answers 42501. Server only, as everywhere else.
@@ -468,36 +323,79 @@ grant select on public.mls_parcel_universe to service_role;
 -- the reader needs its own grant. Without this the API answers 42501, which
 -- reads on screen as "no parcel has a score".
 grant select on public.parcel_seller_scores to service_role;
-grant select on public.parcel_mailchimp_members to service_role;
-grant select on public.email_domain_styles to service_role;
-grant select on public.mailchimp_opener_members to service_role;
+-- parcel_flags is granted in its own file; the tables it reads no longer need
+-- a grant here, because nothing reads them through this view any more.
+grant select on public.parcel_flags to service_role;
 
 -- ===== 3. rebuilding it =====
 --
--- Called by the app after an MLS upload, which is the only thing that adds
--- parcels or changes a listing's facts. Owner imports and lead matching do
--- NOT need it: those are read live above.
+-- Two things to rebuild, and they are not rebuilt by the same events.
+--
+--   mls_parcel_universe   which homes exist and what each one's APN is.
+--                         Only an MLS upload changes it.
+--   parcel_flags          which lists each home is on and what its owner's
+--                         contacts look like. Changed by the homeowner
+--                         import, lead matching, the RealScout and Real Geeks
+--                         syncs, and both Mailchimp loaders.
+--
+-- So the flags have their own function, called far more often than the
+-- universe, and the universe's function chains it: parcel_flags is built FROM
+-- the universe, so a parcel added by an upload would otherwise have no flags
+-- row and read as "no" for everything until the next unrelated import.
 --
 -- Not CONCURRENTLY: that cannot run inside a function, because a function is
 -- always inside a transaction. So searches wait the few seconds a rebuild
--- takes -- the right trade for something that happens after an upload rather
--- than on a keystroke.
+-- takes -- the right trade for something that happens after an import rather
+-- than on a keystroke. Both matviews carry a unique index, so CONCURRENTLY is
+-- available by hand from the SQL editor if a rebuild ever has to happen while
+-- people are working.
+--
+-- statement_timeout is raised for the duration of each function. This is not
+-- a nicety: the API role's limit is 8 s, a cold flags rebuild measured 10.2 s
+-- and a universe-plus-flags rebuild 11.3 s, and without this the refresh that
+-- follows an upload is killed with 57014 and the page silently keeps serving
+-- the previous import's answers. refreshParcelUniverse never threw, so this
+-- had been failing quietly; it is also why the functions return their timing.
+create or replace function public.refresh_parcel_flags()
+returns text
+language plpgsql
+security definer
+set search_path = public, pg_catalog
+set statement_timeout = '300s'
+as $$
+declare started timestamptz := clock_timestamp();
+begin
+  refresh materialized view public.parcel_flags;
+  analyze public.parcel_flags;
+  return 'parcel_flags refreshed in '
+    || round(extract(epoch from clock_timestamp() - started)::numeric, 2) || 's';
+end;
+$$;
+
 create or replace function public.refresh_parcel_universe()
 returns text
 language plpgsql
 security definer
 set search_path = public, pg_catalog
+set statement_timeout = '300s'
 as $$
-declare started timestamptz := clock_timestamp();
+declare
+  started timestamptz := clock_timestamp();
+  flags   text;
 begin
   refresh materialized view public.mls_parcel_universe;
   -- A rebuild wipes the statistics with the rows. Without this, the first
   -- searches after an upload are the slow ones.
   analyze public.mls_parcel_universe;
-  return 'refreshed in ' || round(extract(epoch from clock_timestamp() - started)::numeric, 2) || 's';
+  flags := public.refresh_parcel_flags();
+  return 'refreshed in '
+    || round(extract(epoch from clock_timestamp() - started)::numeric, 2) || 's ('
+    || flags || ')';
 end;
 $$;
 
+revoke execute on function public.refresh_parcel_flags() from public;
+grant execute on function public.refresh_parcel_flags() to service_role;
 revoke execute on function public.refresh_parcel_universe() from public;
 grant execute on function public.refresh_parcel_universe() to service_role;
 
@@ -526,7 +424,9 @@ select
   count(*) filter (where has_mailchimp_subscribed) as still_subscribed,
   count(*) filter (where has_mailchimp_subscribed and has_mailchimp_open) as subscribed_and_opened,
   -- Both are subsets of membership: 0, or a join is wrong.
-  count(*) filter (where has_mailchimp_subscribed and not has_mailchimp) as subscribed_but_not_member
+  count(*) filter (where has_mailchimp_subscribed and not has_mailchimp) as subscribed_but_not_member,
+  count(*) filter (where has_realgeeks_subscribed) as realgeeks_email_ok,
+  count(*) filter (where has_realgeeks_subscribed and not has_realgeeks) as rg_email_ok_but_no_lead
 from public.mls_parcels_mapped
 where postal_code like '92130%'
    or postal_code like '92067%'
