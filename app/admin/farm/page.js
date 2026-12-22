@@ -743,6 +743,10 @@ function ParcelPropstream({ data, row }) {
         </p>
       )}
 
+      {/* The cards sit two or three across where there is room and fall to one
+          where there is not -- the same markup serves the wide modal and the
+          narrow row that opens under the table. */}
+      <div className="f-pscards">
       <PsCard title="Property &amp; owner" rows={[
         ['Address', g('Address')],
         ['City', [g('City'), g('State'), [g('Zip'), g('Zip+4')].filter(Boolean).join('-')].filter(Boolean).join(' ')],
@@ -871,6 +875,7 @@ function ParcelPropstream({ data, row }) {
         ['Emails', g('E-Mails')],
         ['Voicemail drops', g('Voicemail Drops')],
       ]} />
+      </div>
     </div>
   );
 }
@@ -914,10 +919,22 @@ function ParcelDetail({ token, row, onClose }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  // The page behind does not scroll while this is open: with the profile
+  // scrolling inside its own box, a wheel that ran out of panel and started
+  // moving the list underneath would lose his place in both.
+  useEffect(() => {
+    const was = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = was; };
+  }, []);
+
   return (
-    <div className="f-drawerwrap" onClick={onClose}>
-      <aside className="f-drawer" onClick={(e) => e.stopPropagation()}>
-        <div className="f-drawerhead">
+    // Closes on the backdrop itself, not on anything inside it. Tested by
+    // target rather than by stopping the click from bubbling, so selecting
+    // text in the panel and letting go outside it does not shut the panel.
+    <div className="f-modalwrap" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <aside className="f-modal" role="dialog" aria-modal="true" aria-label={row.address || 'Home'}>
+        <div className="f-modalhead">
           <div>
             <h3>{row.address || '—'}</h3>
             <div className="f-drawersub">
@@ -932,23 +949,29 @@ function ParcelDetail({ token, row, onClose }) {
           <button type="button" className="f-drawerclose" onClick={onClose} aria-label="Close">✕</button>
         </div>
 
-        <ParcelLinks row={row} />
+        <div className="f-modalbody">
+          <ParcelLinks row={row} />
 
-        <div className="f-drawersection">
-          <h4>The home</h4>
-          <ParcelFacts row={row} />
-        </div>
+          {/* Side by side now there is width for it: the facts and the people
+              are what he reads together. */}
+          <div className="f-modalcols">
+            <div className="f-drawersection">
+              <h4>The home</h4>
+              <ParcelFacts row={row} />
+            </div>
 
-        <div className="f-drawersection">
-          <h4>Owners {owners.length ? <span className="f-count">{owners.length}</span> : null}</h4>
-          <ParcelOwners data={data} err={err} loading={loading} />
-        </div>
-
-        {data?.propstream && (
-          <div className="f-drawersection">
-            <ParcelPropstream data={data} row={row} />
+            <div className="f-drawersection">
+              <h4>Owners {owners.length ? <span className="f-count">{owners.length}</span> : null}</h4>
+              <ParcelOwners data={data} err={err} loading={loading} />
+            </div>
           </div>
-        )}
+
+          {data?.propstream && (
+            <div className="f-drawersection">
+              <ParcelPropstream data={data} row={row} />
+            </div>
+          )}
+        </div>
       </aside>
     </div>
   );
@@ -2382,8 +2405,36 @@ const css = `
   /* The detail drawer: one home, everything on file. */
   .f-addrbtn { border: 0; background: none; padding: 0; font: inherit; color: #296190; text-align: left; cursor: pointer; text-decoration: underline; text-decoration-color: #c6d4de; text-underline-offset: 3px; }
   .f-addrbtn:hover { text-decoration-color: #296190; }
-  .f-drawerwrap { position: fixed; inset: 0; background: rgba(20,32,40,.35); z-index: 50; display: flex; justify-content: flex-end; }
-  .f-drawer { width: min(460px, 100%); background: #fff; height: 100%; overflow-y: auto; padding: 20px 22px 40px; box-shadow: -8px 0 28px rgba(20,32,40,.18); }
+  /* Centred over the page, dimmed behind, scrolling inside its own box. */
+  .f-modalwrap { position: fixed; inset: 0; background: rgba(20,32,40,.48); z-index: 50;
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+    overflow-y: auto; }
+  .f-modal { width: min(1120px, 100%); max-height: calc(100vh - 48px);
+    background: #fff; border-radius: 14px; overflow: hidden;
+    display: flex; flex-direction: column;
+    box-shadow: 0 18px 60px rgba(20,32,40,.32); }
+  /* The header stays put, so the X and the address are still there however
+     far down the profile he has scrolled. */
+  .f-modalhead { display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 12px; padding: 18px 22px 14px; border-bottom: 1px solid #eef2f4;
+    background: #fff; flex: 0 0 auto; }
+  .f-modalbody { overflow-y: auto; padding: 4px 22px 28px; flex: 1 1 auto;
+    -webkit-overflow-scrolling: touch; }
+  /* Sized for a 460px drawer, these became two enormous buttons across a
+     wide modal. They keep their shape instead. */
+  .f-modalbody .f-drawerlinks a { flex: 0 0 auto; min-width: 150px; }
+  .f-modalcols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 0 28px; align-items: start; }
+  /* 270px is chosen against the modal's own width: three fit from roughly a
+     900px body upward, and four never do, because four would be too narrow to
+     hold a label above its value. */
+  .f-pscards { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+    gap: 12px; align-items: start; }
+  .f-pscards .f-pscard { margin: 0; }
+  @media (max-width: 760px) {
+    .f-modalwrap { padding: 0; }
+    .f-modal { width: 100%; max-height: 100vh; border-radius: 0; }
+  }
   .f-drawerhead { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
   .f-drawerhead h3 { margin: 0 0 4px; font-size: 19px; color: #1a2630; }
   .f-drawersub { color: #6a7a82; font-size: 13px; line-height: 1.5; }
