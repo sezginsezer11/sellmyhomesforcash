@@ -2755,8 +2755,26 @@ const css = `
   /* The header stays put, so the X and the address are still there however
      far down the profile he has scrolled. */
   .f-modalhead { display: flex; align-items: flex-start; justify-content: space-between;
-    gap: 12px; padding: 18px 22px 14px; border-bottom: 1px solid #eef2f4;
+    gap: 12px; padding: 20px 22px 16px; border-bottom: 1px solid #eef2f4;
     background: #fff; flex: 0 0 auto; }
+  /* The address had no size of its own.
+     .f-drawerhead h3 set 19px for the side drawer, and when the profile
+     became a centred modal that selector stopped matching -- nothing
+     replaced it, so the street address fell back to the browser's default
+     h3, about 16px, and ended up SMALLER than it had been in the drawer.
+     It is the first thing Sez reads on the panel and the one line that says
+     which house he is looking at, so it leads now. */
+  .f-modalhead h3 { margin: 0 0 6px; font-size: 28px; line-height: 1.2;
+    font-weight: 700; color: #16212b; letter-spacing: -.01em; }
+  /* City, zip, APN, community and area: a step up in size and well darker
+     than the #6a7a82 they shared with every other caption on the page.
+     These are facts he checks, not labels he skims past. */
+  .f-modalhead .f-drawersub { font-size: 15px; line-height: 1.55; color: #44565f; }
+  .f-modalhead .f-drawersub .f-mono { font-size: 14px; color: #3c4d56; }
+  @media (max-width: 760px) {
+    .f-modalhead h3 { font-size: 22px; }
+    .f-modalhead .f-drawersub { font-size: 14px; }
+  }
   .f-modalbody { overflow-y: auto; padding: 4px 22px 28px; flex: 1 1 auto;
     -webkit-overflow-scrolling: touch; }
   /* Sized for a 460px drawer, these became two enormous buttons across a
