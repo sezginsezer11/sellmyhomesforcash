@@ -206,6 +206,7 @@ export default function RealScoutPage() {
           <a className="r-link" href="/admin/farm">Main Database</a>
           <a className="r-link" href="/admin/map">MB Map</a>
           <a className="r-link" href="/admin/market-data">Off Market</a>
+          <a className="r-link on" aria-current="page" href="/admin/realscout">RealScout</a>
           <a className="r-link" href="/admin/realgeeks">Real Geeks</a>
           <a className="r-link" href="/admin/comps">Comps</a>
           <a className="r-link" href="/admin">Leads</a>
@@ -1601,6 +1602,8 @@ const css = `
   .r-headright { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .r-link { color: #296190; text-decoration: none; font-size: 14px; }
   .r-link:hover { text-decoration: underline; }
+  .r-link.on { color: #1a2630; font-weight: 700; cursor: default; }
+  .r-link.on:hover { text-decoration: none; }
   .r-me { font-size: 13px; color: #6a7a82; }
   .r-dim { color: #6a7a82; font-size: 14px; }
   .r-err { color: #8a2020; font-size: 14px; }

@@ -317,6 +317,7 @@ function MapView({ token, email }) {
         </div>
         <nav className="mp-nav">
           <a href="/admin/farm">Main Database</a>
+          <a className="on" aria-current="page" href="/admin/map">MB Map</a>
           <a href="/admin/market-data">Off Market</a>
           <a href="/admin/realscout">RealScout</a>
           <a href="/admin/realgeeks">Real Geeks</a>
@@ -1006,6 +1007,8 @@ const css = `
   .mp-nav { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
   .mp-nav a { color: #296190; text-decoration: none; font-size: 13px; }
   .mp-nav a:hover { text-decoration: underline; }
+  .mp-nav a.on { color: #1a2630; font-weight: 700; cursor: default; }
+  .mp-nav a.on:hover { text-decoration: none; }
   .mp-me { font-size: 12px; color: #6a7a82; margin: 4px 0 12px; }
 
   .mp-dim { color: #6a7a82; font-size: 13px; }

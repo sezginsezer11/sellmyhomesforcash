@@ -56,6 +56,7 @@ export default function MarketDataPage() {
         <div className="m-headright">
           <a className="m-link" href="/admin/farm">Main Database</a>
           <a className="m-link" href="/admin/map">MB Map</a>
+          <a className="m-link on" aria-current="page" href="/admin/market-data">Off Market</a>
           <a className="m-link" href="/admin/realscout">RealScout</a>
           <a className="m-link" href="/admin/realgeeks">Real Geeks</a>
           <a className="m-link" href="/admin/comps">Comps</a>
@@ -1782,6 +1783,7 @@ const css = `
   .m-head h1 { font-family: 'Cormorant Garamond',serif; font-size: 30px; margin: 0; }
   .m-headright { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .m-link { color: #296190; text-decoration: none; font-size: 14px; }
+  .m-link.on { color: #1a2630; font-weight: 700; cursor: default; }
   .m-me { font-size: 13px; color: #6a7a82; }
   .m-uploadbtn { padding: 8px 15px; background: #296190; color: #fff; border: 0; border-radius: 6px; font-family: 'Jost',sans-serif; font-size: 13px; font-weight: 600; cursor: pointer; }
   .m-uploadbtn:hover { background: #21506f; }

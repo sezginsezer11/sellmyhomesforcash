@@ -755,6 +755,8 @@ const css = `
   .rg-headright { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .rg-link { color: #296190; text-decoration: none; font-size: 14px; }
   .rg-link:hover { text-decoration: underline; }
+  .rg-link.on { color: #1a2630; font-weight: 700; cursor: default; }
+  .rg-link.on:hover { text-decoration: none; }
   .rg-me { font-size: 13px; color: #6a7a82; }
   .rg-dim { color: #6a7a82; font-size: 14px; }
   .rg-warn { background: #fbf6e9; border: 1px solid #e0cf8f; border-radius: 8px; padding: 10px 14px; font-size: 13.5px; color: #6a5a20; }

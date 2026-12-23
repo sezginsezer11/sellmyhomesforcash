@@ -393,6 +393,7 @@ export default function AdminPage() {
           <a className="a-tool" href="/admin/realscout">RealScout</a>
           <a className="a-tool" href="/admin/realgeeks">Real Geeks</a>
           <a className="a-tool" href="/admin/comps">Comps</a>
+          <a className="a-tool on" aria-current="page" href="/admin">Leads</a>
           <a className="a-tool" href="/fix-and-flip-calculator" target="_blank" rel="noopener">Fix &amp; Flip Calculator ↗</a>
           <a className="a-tool" href="/admin/users">Accounts</a>
           <span className="a-me">{session.user.email}</span>
@@ -558,6 +559,11 @@ const css = `
   .a-head-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   .a-tool { font-size: 13px; color: #296190; text-decoration: none; border: 1px solid #296190; padding: 7px 13px; border-radius: 6px; font-weight: 600; }
   .a-tool:hover { background: #296190; color: #fff; }
+  /* The page you are on. It stays a link -- Sez asked for every link on
+     every page -- but in ink rather than link-blue, so the row says where
+     you are without being read. */
+  .a-tool.on { color: #1a2630; border-color: #aab6bc; background: #eef2f4; cursor: default; }
+  .a-tool.on:hover { background: #eef2f4; color: #1a2630; }
   .a-count { font-family: 'Jost',sans-serif; font-size: 14px; background: #eef1f3; color: #4a5a62; padding: 2px 10px; border-radius: 12px; vertical-align: middle; margin-left: 6px; }
   .a-me { font-size: 13px; color: #6a7a82; }
   .a-logout { background: none; border: 1px solid #d5dbdf; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-family: 'Jost',sans-serif; }

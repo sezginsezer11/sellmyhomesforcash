@@ -39,6 +39,7 @@ export default function RealGeeksPage() {
           <a className="rg-link" href="/admin/map">MB Map</a>
           <a className="rg-link" href="/admin/market-data">Off Market</a>
           <a className="rg-link" href="/admin/realscout">RealScout</a>
+          <a className="rg-link on" aria-current="page" href="/admin/realgeeks">Real Geeks</a>
           <a className="rg-link" href="/admin/comps">Comps</a>
           <a className="rg-link" href="/admin">Leads</a>
           <span className="rg-me">{session.user.email}</span>

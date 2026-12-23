@@ -1511,6 +1511,7 @@ export default function FarmPage() {
       <div className="f-head">
         <h1>Main Database</h1>
         <div className="f-headright">
+          <a className="f-link on" aria-current="page" href="/admin/farm">Main Database</a>
           <a className="f-link" href="/admin/map">MB Map</a>
           <a className="f-link" href="/admin/market-data">Off Market</a>
           <a className="f-link" href="/admin/realscout">RealScout</a>
@@ -1522,18 +1523,24 @@ export default function FarmPage() {
         </div>
       </div>
 
-      <div className="f-tabs">
-        <button className={'f-tab' + (tab === 'search' ? ' on' : '')} onClick={() => setTab('search')}>Parcels</button>
-      </div>
-
-      {tab === 'upload' ? <UploadTab token={session.access_token} />
-        : <Table token={session.access_token} />}
+      {tab === 'upload' ? (
+        <>
+          <button type="button" className="f-backlink" onClick={() => setTab('search')}>
+            ← Back to the parcels
+          </button>
+          <UploadTab token={session.access_token} />
+        </>
+      ) : <Table token={session.access_token} />}
       <style>{css}</style>
     </div>
   );
 }
 
 function Table({ token }) {
+  // The filter grid is a drop-down, shut on arrival, so the results start near
+  // the top of the page instead of below two rows of controls. The draft
+  // filters live out here, so closing the panel keeps whatever was typed.
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [rows, setRows] = useState([]);
   const [matched, setMatched] = useState(0);
   // The row whose detail drawer is open, or null. Holding the row itself, not
@@ -1920,7 +1927,18 @@ function Table({ token }) {
 
       {warnings.map((w, i) => <p className="f-warn" key={i}>{w}</p>)}
 
-      <form className="f-filters" onSubmit={submit}
+      <div className="f-filterhead">
+        <button type="button" className={'f-filtertoggle' + (filtersOpen ? ' on' : '')}
+          aria-expanded={filtersOpen}
+          onClick={() => { if (!filtersOpen) ensureOptions(); setFiltersOpen((o) => !o); }}>
+          <span className="f-caret">{filtersOpen ? '▾' : '▸'}</span>
+          Filters
+          {activeCount > 0 && <span className="f-filtercount">{activeCount}</span>}
+        </button>
+      </div>
+
+      {filtersOpen && (
+      <form className="f-filters" onSubmit={(e) => { submit(e); setFiltersOpen(false); }}
         onFocusCapture={ensureOptions} onMouseDownCapture={ensureOptions}>
         <AddressSuggest token={token} value={draft.q} onChange={set('q')} onPick={openSuggested} />
         <input placeholder="Community (MLS text search)…" value={draft.community}
@@ -2079,25 +2097,8 @@ function Table({ token }) {
           title="Back to the opening view: Sterling, 92130">Reset</button>
         <button className="f-resetbtn" type="button" onClick={clearAll} disabled={loading}
           title="Every parcel in all four ZIPs">Show all</button>
-        {rows.length > 0 && (
-          <button className="f-exportbtn" type="button" onClick={exportCSV}
-            title={pickedRows.length
-              ? 'Every column, for the parcels you ticked'
-              : 'Every column, for the parcels on this page'}>
-            {pickedRows.length ? `Export ${fmtNum(pickedRows.length)} selected` : 'Export page CSV'}
-          </button>
-        )}
-        {matched > 0 && (
-          <button className="f-exportbtn" type="button" onClick={exportMailing} disabled={mailing}
-            title={pickedRows.length
-              ? "Name, Address1, Address2, city, state, zip — only the parcels you ticked, addressed to the owner's mailing address"
-              : "Name, Address1, Address2, city, state, zip — every parcel these filters match, addressed to the owner's mailing address"}>
-            {mailing ? 'Building…'
-              : pickedRows.length ? `Mailing list for ${fmtNum(pickedRows.length)}`
-              : 'Export mailing list'}
-          </button>
-        )}
       </form>
+      )}
 
       <div className="f-resultbar">
         <span>{fmtNum(matched)} parcel{matched === 1 ? '' : 's'} match</span>
@@ -2113,6 +2114,28 @@ function Table({ token }) {
             <button type="button" className="f-textbtn" onClick={clearPicked}>Clear selection</button>
           </>
         )}
+        {/* The exports sit at the right-hand end of this row: they act on what
+            the count in front of them describes. */}
+        <span className="f-resultexports">
+          {rows.length > 0 && (
+            <button className="f-exportbtn" type="button" onClick={exportCSV}
+              title={pickedRows.length
+                ? 'Every column, for the parcels you ticked'
+                : 'Every column, for the parcels on this page'}>
+              {pickedRows.length ? `Export ${fmtNum(pickedRows.length)} selected` : 'Export page CSV'}
+            </button>
+          )}
+          {matched > 0 && (
+            <button className="f-exportbtn" type="button" onClick={exportMailing} disabled={mailing}
+              title={pickedRows.length
+                ? "Name, Address1, Address2, city, state, zip — only the parcels you ticked, addressed to the owner's mailing address"
+                : "Name, Address1, Address2, city, state, zip — every parcel these filters match, addressed to the owner's mailing address"}>
+              {mailing ? 'Building…'
+                : pickedRows.length ? `Mailing list for ${fmtNum(pickedRows.length)}`
+                : 'Export mailing list'}
+            </button>
+          )}
+        </span>
       </div>
 
       {mailNote && <p className="f-mailnote">{mailNote}</p>}
@@ -2505,6 +2528,8 @@ const css = `
   .f-headright { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   .f-link { color: #296190; text-decoration: none; font-size: 14px; }
   .f-link:hover { text-decoration: underline; }
+  .f-link.on { color: #1a2630; font-weight: 700; cursor: default; }
+  .f-link.on:hover { text-decoration: none; }
   .f-me { font-size: 13px; color: #6a7a82; }
   .f-dim { color: #6a7a82; font-size: 14px; }
   .f-err { color: #8a2020; font-size: 14px; }
@@ -2617,7 +2642,23 @@ const css = `
   .f-multiselectclear { display: block; width: 100%; text-align: left; padding: 6px 8px; border: 0; background: none; color: #296190; font-size: 13px; font-family: inherit; cursor: pointer; }
   .f-multiselectempty { padding: 8px; font-size: 13px; color: #9aa4ab; }
 
-  .f-resultbar { display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: #46535a; margin-bottom: 12px; }
+  /* The results row carries the exports at its far end. flex-wrap so a narrow
+     screen drops them to their own line rather than squeezing the count. */
+  .f-resultbar { display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: #46535a; margin-bottom: 12px; flex-wrap: wrap; }
+  .f-resultexports { margin-left: auto; display: inline-flex; gap: 8px; }
+
+  /* The Filters drop-down. Shut, it is one line, so the table starts straight
+     under the title. The count rides on the button because a shut panel
+     otherwise says nothing about what is filtering the rows. */
+  .f-filterhead { margin-bottom: 12px; }
+  .f-filtertoggle { display: inline-flex; align-items: center; gap: 8px; font-family: inherit; font-size: 14px;
+    font-weight: 600; color: #23557f; background: #fff; border: 1px solid #d3dade; border-radius: 8px;
+    padding: 8px 14px; cursor: pointer; }
+  .f-filtertoggle:hover { border-color: #296190; }
+  .f-filtertoggle.on { background: #f4f8fb; border-color: #296190; }
+  .f-caret { font-size: 11px; color: #6a7a82; }
+  .f-filtercount { background: #296190; color: #fff; border-radius: 999px; min-width: 18px; padding: 1px 6px;
+    font-size: 11.5px; font-weight: 700; text-align: center; }
   .f-filterchip { display: inline-flex; align-items: center; gap: 6px; background: #eaf2fa; color: #23557f; border-radius: 999px; padding: 2px 6px 2px 10px; font-size: 12px; font-weight: 600; }
   .f-filterchip button { border: 0; background: none; color: #23557f; cursor: pointer; font-size: 12px; padding: 0 2px; }
 
@@ -2735,9 +2776,9 @@ const css = `
   .f-pill.f-both { background: #eaf2fa; color: #23557f; }
   .f-pill.f-mls  { background: #f1f3f4; color: #67737a; }
 
-  .f-tabs { display: flex; gap: 6px; border-bottom: 1px solid #e3e8ea; margin-bottom: 20px; }
-  .f-tab { padding: 10px 16px; border: 0; background: none; font-family: inherit; font-size: 15px; font-weight: 600; color: #6a7a82; cursor: pointer; border-bottom: 3px solid transparent; margin-bottom: -1px; }
-  .f-tab.on { color: #296190; border-bottom-color: #296190; }
+  .f-backlink { border: 0; background: none; font-family: inherit; font-size: 14px; color: #296190;
+    cursor: pointer; padding: 0; margin: 0 0 14px; }
+  .f-backlink:hover { text-decoration: underline; }
   .f-uploadbtn { padding: 7px 14px; border: none; border-radius: 8px; background: #296190; color: #fff; font-family: inherit; font-size: 13.5px; cursor: pointer; }
 
   .f-uploadrow { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }

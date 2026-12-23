@@ -280,7 +280,7 @@ export default function AdminComps() {
     <div className="c-wrap">
       <div className="c-head">
         <h1>Comps</h1>
-        <div><a className="c-link" href="/admin/farm">Main Database</a><a className="c-link" href="/admin/map">MB Map</a><a className="c-link" href="/admin/market-data">Off Market</a><a className="c-link" href="/admin/realscout">RealScout</a><a className="c-link" href="/admin/realgeeks">Real Geeks</a><a className="c-link" href="/admin">Leads</a><span className="c-me">{session.user.email}</span></div>
+        <div><a className="c-link" href="/admin/farm">Main Database</a><a className="c-link" href="/admin/map">MB Map</a><a className="c-link" href="/admin/market-data">Off Market</a><a className="c-link" href="/admin/realscout">RealScout</a><a className="c-link" href="/admin/realgeeks">Real Geeks</a><a className="c-link on" aria-current="page" href="/admin/comps">Comps</a><a className="c-link" href="/admin">Leads</a><span className="c-me">{session.user.email}</span></div>
       </div>
 
       {!active ? (
@@ -441,6 +441,7 @@ const css = `
   .c-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
   .c-head h1 { font-family: 'Cormorant Garamond',serif; font-size: 30px; margin: 0; }
   .c-link { color: #296190; text-decoration: none; margin-right: 14px; font-size: 14px; }
+  .c-link.on { color: #1a2630; font-weight: 700; cursor: default; }
   .c-me { font-size: 13px; color: #6a7a82; }
   .c-dim { color: #6a7a82; }
   .c-newcard { background: #fff; border: 1px solid #e6e9ec; border-top: 3px solid #296190; border-radius: 12px; padding: 22px; margin-bottom: 26px; }
