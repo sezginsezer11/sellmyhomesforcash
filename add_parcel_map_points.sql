@@ -86,10 +86,17 @@ select
   coalesce(m.has_owner, false)                     as has_owner,
   coalesce(m.has_phone, false)                     as has_phone,
   coalesce(m.has_email, false)                     as has_email,
+  -- A phone you may legally ring, which is not the same as having a phone:
+  -- the Main Database separates them and the map's filter has to agree.
+  coalesce(m.has_callable_phone, false)            as has_callable_phone,
   coalesce(m.has_realscout, false)                 as has_realscout,
   coalesce(m.has_realgeeks, false)                 as has_realgeeks,
   coalesce(m.has_mailchimp, false)                 as has_mailchimp,
   coalesce(m.has_mailchimp_open, false)            as has_mailchimp_open,
+  coalesce(m.has_mailchimp_subscribed, false)      as has_mailchimp_subscribed,
+  coalesce(m.has_realgeeks_subscribed, false)      as has_realgeeks_subscribed,
+  coalesce(m.has_value_interest, false)            as has_value_interest,
+  coalesce(m.failed_to_sell, false)                as failed_to_sell,
   coalesce(m.rs_archived, false)                   as rs_archived,
   coalesce(m.mc_unsubscribed, false)               as mc_unsubscribed,
   coalesce(m.mc_bounced, false)                    as mc_bounced,
@@ -117,6 +124,10 @@ select
   m.year_built,
   m.last_close_date,
   m.last_close_price,
+  m.last_off_market_date,
+  -- Occupancy. Null is "not known", which is not the same as owner-occupied,
+  -- so it is left null rather than coalesced to false.
+  m.owner_lives_elsewhere,
 
   -- Fixed for the whole refresh: now() is the transaction's clock, not the
   -- row's. This is what lets the map say how old its pins are.
