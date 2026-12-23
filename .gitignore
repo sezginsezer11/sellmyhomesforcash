@@ -12,6 +12,7 @@ owners-*.csv
 realscout-upload-*.csv
 realscout-batch-*.csv
 realscout-import-*.csv
+realscout-ledger-*.sql
 
 # The PropStream importer's stage marker: points at one machine's batch.
 .propstream-import-state.json

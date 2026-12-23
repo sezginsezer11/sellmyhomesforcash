@@ -487,7 +487,16 @@ const main = async () => {
   const batchArea = process.env.BATCH_AREA;
   const batchAll = process.env.BATCH_ALL === '1';
   const batchSize = Number(process.env.BATCH_SIZE || 25);
-  const batchLabel = process.env.BATCH_LABEL || 'batch';
+  // Which send this is. Every contact carries it as a tag, so a bounce rate,
+  // an unsubscribe or a RealScout refusal can be traced back to the day it
+  // went out -- which matters while Sez is pacing 25 a day and watching
+  // whether the account stays healthy.
+  //
+  // Batch 1 went out before this existed, so its 24 contacts carry no batch
+  // tag on RealScout; they are recorded in public.realscout_uploaded instead.
+  const batchNumber = process.env.BATCH_NUMBER || '';
+  const batchTag = batchNumber ? 'Batch ' + batchNumber : '';
+  const batchLabel = process.env.BATCH_LABEL || (batchNumber ? 'batch' + batchNumber : 'batch');
   if (batchArea || batchAll) {
     // `named` is already in Sez's order of attack -- AREA_ORDER, then
     // NeverBounce verdict, then openers, then seller score -- so a batch
@@ -526,8 +535,10 @@ const main = async () => {
       source: r.lead_source, street_address: r.home_address,
       city: CITY_BY_ZIP[r.postal_code] || 'San Diego', state_abbrev: 'CA',
       postal_code: r.postal_code, note: '',
+      // Tier, then community, then the batch -- the order batch 1 went up
+      // with, so the first two tags read the same across every send.
       tags: [r.mailchimp_opener === 'yes' ? 'RealScout Tier 1' : 'RealScout Tier 3',
-        r.community].filter(Boolean).join(','),
+        r.community, batchTag].filter(Boolean).join(','),
     });
     const importCsv = [IMPORT_COLS.join(',')].concat(batch.map((r) => {
       const ir = importRow(r);
@@ -539,7 +550,23 @@ const main = async () => {
     const imf = path.join(outdir, 'realscout-import-' + batchLabel + '-' + batch.length + '.csv');
     fs.writeFileSync(imf, importCsv);
 
-    console.log('\nBATCH ' + (batchArea || 'across all areas in order') + ': ' + batch.length
+    // Ready to record once Sez says the import landed. NOT run from here:
+    // what RealScout accepted is known only after the import, and batch 1
+    // had one row refused out of 24.
+    if (batchNumber) {
+      const q = (v) => (v ? "'" + String(v).replace(/'/g, "''") + "'" : 'null');
+      const ledger = '-- Run AFTER the import, with any refused rows deleted first.\n'
+        + 'insert into public.realscout_uploaded (email, apn, batch, uploaded_on) values\n'
+        + batch.map((r) => '  (' + q(r.email) + ', ' + q(r.apn) + ', '
+          + q('batch-' + batchNumber) + ', ' + q(stamp) + ')').join(',\n')
+        + '\non conflict (email) do nothing;\n';
+      const lf = path.join(outdir, 'realscout-ledger-' + batchLabel + '.sql');
+      fs.writeFileSync(lf, ledger);
+      console.log('\n  ' + lf + '  (ledger insert, run after the import)');
+    }
+
+    console.log('\nBATCH ' + (batchArea || 'across all areas in order')
+      + (batchTag ? ' [' + batchTag + ']' : '') + ': ' + batch.length
       + ' of ' + pool.length + ' valid, named, not at a do-not-mail home');
     console.log('  ' + bf);
     console.log('  ' + imf + '  (RealScout import shape)');
