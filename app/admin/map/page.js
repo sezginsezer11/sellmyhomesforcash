@@ -334,6 +334,31 @@ function MapView({ token, email }) {
     }
   }, [token]);
 
+  // The address of the table view for exactly these homes. Written in the
+  // table's spelling, because the two pages encode two of these differently:
+  // the map's NeverBounce keys carry an nb_ prefix the table does not use,
+  // and the map's score band is the minimum itself where the table wants a
+  // named band -- 'custom' with a number under it.
+  //
+  // WHAT DOES NOT CROSS, and is said on the link rather than left to be
+  // noticed: the four pin layers. 'Homes', 'RealScout contacts', 'opt-outs'
+  // and 'uploaded' are one bucket per home, worked out in the pin list; the
+  // table has no such field. Opt-outs are the clearest case -- on the map it
+  // is archived OR unsubscribed OR bounced, and the table ANDs its lead
+  // filters, so there is no way to ask it the same question. 'Opener: no' is
+  // the other one: the table offers "has opened" and no inverse of it.
+  const tableHref = useMemo(() => {
+    const p = new URLSearchParams();
+    p.set('from', 'map');
+    if (zipsOn.length) p.set('zip', zipsOn.join(','));
+    if (communities.length) p.set('mapped', communities.join(','));
+    if (nb.length) p.set('nb', nb.map((k) => k.replace(/^nb_/, '')).join(','));
+    if (opener === 'yes') p.set('leads', 'mailchimp_open');
+    if (scoreBand === 'none') p.set('scoreBand', 'none');
+    else if (scoreBand) p.set('scoreMin', scoreBand);
+    return '/admin/farm?' + p.toString();
+  }, [zipsOn, communities, nb, opener, scoreBand]);
+
   const toggleZip = (z) => setZipsOn((cur) => (
     cur.includes(z) ? cur.filter((x) => x !== z) : [...cur, z]
   ));
@@ -549,7 +574,7 @@ function MapView({ token, email }) {
             </section>
 
             <ResultList points={filtered} communityNames={communityNames} zipNames={zipNames}
-              selectedApn={selected?.apn} onPick={openHome} />
+              selectedApn={selected?.apn} onPick={openHome} tableHref={tableHref} />
 
             <p className="mp-built">
               Pins built {data.built_at ? new Date(data.built_at).toLocaleString() : 'unknown'}.
@@ -686,8 +711,8 @@ function SearchBox({ token, onPick }) {
 // Shows the first 300 of whatever is filtered. Not a scroll of 31,163 rows:
 // the list is for reading what a filter selected and stepping through it, and
 // a browser asked to lay out thirty thousand rows stops being a browser.
-function ResultList({ points, communityNames, zipNames, selectedApn, onPick }) {
-  const CAP = 300;
+function ResultList({ points, communityNames, zipNames, selectedApn, onPick, tableHref }) {
+  const CAP = 10;
   const shown = points.slice(0, CAP);
   return (
     <section className="mp-block">
@@ -712,9 +737,18 @@ function ResultList({ points, communityNames, zipNames, selectedApn, onPick }) {
       </ul>
       {points.length > CAP && (
         <p className="mp-dim mp-listmore">
-          Showing the first {CAP} of {points.length.toLocaleString()}. Narrow the filters, or find one
-          by name in the box above.
+          The first {CAP} of {points.length.toLocaleString()}. Find one by name in the box above,
+          or read them all in the table.
         </p>
+      )}
+      {points.length > 0 && (
+        /* A new tab, so the map keeps its view, its filters and whatever is
+           open on it. noreferrer with noopener because the new tab has no
+           business reaching back into this one. */
+        <a className="mp-tablelink" href={tableHref} target="_blank" rel="noopener noreferrer"
+          title="Opens the Main Database in a new tab, filtered to these homes. The pin layers and 'opener: no' do not carry over -- the table has no equivalent.">
+          Open these {points.length.toLocaleString()} in table view ↗
+        </a>
       )}
     </section>
   );
@@ -1156,6 +1190,11 @@ const css = `
   .mp-ziptick.on { border-color: #296190; background: #eef5fa; color: #1a2630; font-weight: 600; }
   .mp-ziptick input { margin: 0; cursor: pointer; }
   .mp-zipsall { font-size: 12px; color: #6a7a82; }
+
+  .mp-tablelink { display: block; margin-top: 8px; padding: 8px 10px; border: 1px solid #cfd8dd;
+    border-radius: 8px; background: #fff; color: #296190; font-size: 13px; text-decoration: none;
+    text-align: center; }
+  .mp-tablelink:hover { border-color: #296190; background: #f3f8fc; }
   .mp-reload { border: 1px solid #d3dade; background: #fff; border-radius: 7px; width: 30px; height: 30px; font-size: 15px; cursor: pointer; color: #296190; }
   .mp-reload:disabled { opacity: .5; cursor: default; }
   .mp-nav { display: flex; flex-wrap: wrap; gap: 10px; align-items: center;

@@ -111,10 +111,32 @@ const FARM_ZIPS = ['92130', '92067', '92014', '92091'];
 // What the page opens on: the usual view, unless a ?q= arrived on the URL.
 function openingFilters() {
   if (typeof window === 'undefined') return DEFAULT_FILTERS;
-  const q = new URLSearchParams(window.location.search).get('q');
+  const p = new URLSearchParams(window.location.search);
+  const q = p.get('q');
   // A linked APN means "show me this one parcel", so the Sterling community
   // and ZIP would only hide it.
-  return q ? { ...EMPTY, q } : DEFAULT_FILTERS;
+  if (q) return { ...EMPTY, q };
+
+  // Handed over from the MB Map's "Open these in table view", so the table
+  // opens on the homes the map was showing rather than on Sterling. Starts
+  // from EMPTY for the same reason the APN link does: the default community
+  // would hide most of what the map had on screen.
+  //
+  // The map writes these in the table's own spelling -- the two pages encode
+  // the NeverBounce verdicts and the score band differently -- so nothing is
+  // translated here. What cannot cross at all is listed in the map's note.
+  if (p.get('from') === 'map') {
+    const list = (k) => (p.get(k) || '').split(',').map((x) => x.trim()).filter(Boolean);
+    const f = { ...EMPTY };
+    if (p.get('zip')) f.zip = p.get('zip');
+    if (list('mapped').length) f.mapped = list('mapped');
+    if (list('nb').length) f.nb = list('nb');
+    if (list('leads').length) f.leads = list('leads');
+    if (p.get('scoreBand') === 'none') f.scoreBand = 'none';
+    else if (p.get('scoreMin')) { f.scoreBand = 'custom'; f.scoreMin = p.get('scoreMin'); }
+    return f;
+  }
+  return DEFAULT_FILTERS;
 }
 
 // Both directions, because "everyone in RealScout who is not already in Real
