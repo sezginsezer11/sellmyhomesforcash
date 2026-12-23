@@ -2,6 +2,10 @@
 
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { supabaseBrowser } from '../../../lib/supabase-browser';
+// The same profile the Parcels page opens. Sez asked for a pin's profile to
+// open over the map rather than sending him to Parcels to find the home again.
+import { ParcelDetail, ParcelProfileStyle } from '../../../components/admin/ParcelProfile';
+import { fmtApn } from '../../../lib/admin-format';
 
 // ===== Map view =====
 //
@@ -114,8 +118,6 @@ const SCORE_BANDS = [
 ];
 
 const fmtMoney = (v) => (v == null ? null : '$' + Number(v).toLocaleString());
-const fmtApn = (a) =>
-  !a ? 'no APN' : a.length === 10 ? `${a.slice(0, 3)}-${a.slice(3, 6)}-${a.slice(6, 8)}-${a.slice(8)}` : a;
 const esc = (s) => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -168,6 +170,10 @@ function MapView({ token, email }) {
   const [nb, setNb] = useState([]);                     // chosen verdict keys, ORed
   const [opener, setOpener] = useState('');             // '' | 'yes' | 'no'
   const [selected, setSelected] = useState(null);       // the home whose card is open
+  // The home profile, opened over the map. The map holds only eight fields a
+  // pin needs, so the row the profile wants is fetched when it opens -- the
+  // same row the Parcels page would have handed it, from the same endpoint.
+  const [profile, setProfile] = useState(null);         // { key, address, row, loading, err }
   const [showMissing, setShowMissing] = useState(false);
 
   const flyToRef = useRef(null);   // set by the map, called by the search and the list
@@ -280,6 +286,32 @@ function MapView({ token, email }) {
     setCommunities([]); setScoreBand(''); setNb([]); setOpener('');
   };
 
+  // Opening the full profile, over the map, without leaving it.
+  //
+  // A pin carries an APN and an address and nothing else, so the row has to be
+  // fetched. ?q= takes either -- it matches resolved_apn for a 10-digit APN and
+  // the address text otherwise -- which is what lets the 256 homes with no APN
+  // open at all.
+  const openProfile = useCallback(async (key, address) => {
+    const term = /^\d{10}$/.test(key || '') ? key : (address || key || '');
+    if (!term) return;
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      try { await document.exitFullscreen(); } catch {}
+    }
+    setProfile({ key, address, row: null, loading: true, err: '' });
+    try {
+      const res = await fetch('/api/farm?limit=1&q=' + encodeURIComponent(term),
+        { headers: { Authorization: 'Bearer ' + token } });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(body?.error || 'Could not load that home.');
+      const row = (body?.rows || [])[0];
+      if (!row) throw new Error('That home is in the map\u2019s parcel list but not in the farm search.');
+      setProfile({ key, address, row, loading: false, err: '' });
+    } catch (e) {
+      setProfile({ key, address, row: null, loading: false, err: e.message });
+    }
+  }, [token]);
+
   // Opening a home from the search box or the list: centre on it and show its
   // card. A home with no coordinates cannot be centred on, and says so rather
   // than silently doing nothing.
@@ -336,7 +368,7 @@ function MapView({ token, email }) {
         {selected?.noCoords && (
           <div className="mp-warn">
             <b>{selected.address || fmtApn(selected.apn)}</b> has no coordinates, so it has no pin.
-            {' '}<a href={profileHref(selected.apn, selected.address)}>Open its profile</a> — it is in the database either way.
+            {' '}<button className="mp-linkbtn" onClick={() => openProfile(selected.apn, selected.address)}>Open its profile</button> — it is in the database either way.
             {' '}<button className="mp-clear" onClick={() => setSelected(null)}>Dismiss</button>
           </div>
         )}
@@ -352,7 +384,7 @@ function MapView({ token, email }) {
           <div className="mp-warn">
             That home is in the farm but not in this map&rsquo;s parcel list — it may have arrived since
             the pins were last built.
-            {' '}<a href={profileHref(selected.apn, selected.address)}>Open its profile</a>.
+            {' '}<button className="mp-linkbtn" onClick={() => openProfile(selected.apn, selected.address)}>Open its profile</button>.
             {' '}<button className="mp-clear" onClick={() => setSelected(null)}>Dismiss</button>
           </div>
         )}
@@ -380,9 +412,9 @@ function MapView({ token, email }) {
                   <ul className="mp-missinglist">
                     {(data.missing || []).map((m) => (
                       <li key={m.key}>
-                        <a href={profileHref(m.apn || m.key, m.address)}>
+                        <button className="mp-linkbtn" onClick={() => openProfile(m.apn || m.key, m.address)}>
                           {m.address || fmtApn(m.apn)}
-                        </a>
+                        </button>
                         <span className="mp-missingmeta">
                           {[m.community, m.zip].filter(Boolean).join(' · ') || 'no community'}
                         </span>
@@ -474,11 +506,37 @@ function MapView({ token, email }) {
       </aside>
 
       <main className="mp-mapwrap">
-        <GoogleMap points={filtered} communityNames={communityNames}
+        <GoogleMap points={filtered} communityNames={communityNames} onOpenProfile={openProfile}
           selected={selected} onSelect={setSelected} flyToRef={flyToRef} />
       </main>
 
+      {/* The profile, over the map. It is its own overlay with its own
+          backdrop, so the map keeps its view and its filters behind it: closing
+          puts him back exactly where he was, which is the whole point of not
+          sending him to Parcels. */}
+      {profile && (
+        profile.row
+          ? <ParcelDetail token={token} row={profile.row} onClose={() => setProfile(null)} />
+          : (
+            <div className="mp-profileboot" onClick={(e) => { if (e.target === e.currentTarget) setProfile(null); }}>
+              <div className="mp-profilecard">
+                {profile.loading
+                  ? <p>Opening {profile.address || fmtApn(profile.key)}…</p>
+                  : <>
+                      <p className="mp-profileerr">{profile.err}</p>
+                      <p>
+                        <a href={profileHref(profile.key, profile.address)}>Open it on the Parcels page</a>
+                        {' '}instead.
+                      </p>
+                    </>}
+                <button className="mp-clear" onClick={() => setProfile(null)}>Close</button>
+              </div>
+            </div>
+          )
+      )}
+
       <style>{css}</style>
+      <ParcelProfileStyle />
     </div>
   );
 }
@@ -665,7 +723,7 @@ function MultiSelect({ label, placeholder, options, selected, onChange, note, by
 }
 
 // ===== the map =====
-function GoogleMap({ points, communityNames, selected, onSelect, flyToRef }) {
+function GoogleMap({ points, communityNames, selected, onSelect, flyToRef, onOpenProfile }) {
   const hostRef = useRef(null);
   const mapRef = useRef(null);
   const infoRef = useRef(null);
@@ -927,7 +985,22 @@ function GoogleMap({ points, communityNames, selected, onSelect, flyToRef }) {
     info.setContent(cardHtml(selected));
     info.setPosition({ lat: selected.lat, lng: selected.lng });
     info.open({ map });
-  }, [selected, status]);
+    // The card is a string of HTML handed to Google, so its button cannot carry
+    // a React handler. domready fires once Google has put that HTML in the
+    // page; the listener is dropped straight after so it cannot pile up card
+    // after card. Falling back to the href would navigate away, which is the
+    // thing Sez asked to stop, so it is cancelled whether or not the handler
+    // is there.
+    const bind = info.addListener('domready', () => {
+      const btn = document.getElementById('mp-openprofile');
+      if (btn) btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        onOpenProfile(selected.apn, selected.address);
+      });
+      bind.remove();
+    });
+    return () => bind.remove();
+  }, [selected, status, onOpenProfile]);
 
   return (
     <>
@@ -984,7 +1057,7 @@ function cardHtml(h) {
     + (badges.length
       ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:7px">${badges.join('')}</div>`
       : '')
-    + `<a href="${esc(profileHref(h.apn, h.address))}" style="display:inline-block;margin-top:9px;background:#296190;color:#fff;text-decoration:none;border-radius:6px;padding:6px 11px;font-size:13px;font-weight:600">Open home profile →</a>`
+    + `<a id="mp-openprofile" href="${esc(profileHref(h.apn, h.address))}" style="display:inline-block;margin-top:9px;background:#296190;color:#fff;text-decoration:none;border-radius:6px;padding:6px 11px;font-size:13px;font-weight:600">Open home profile →</a>`
     + '</div>'
   );
 }
@@ -1008,6 +1081,19 @@ const css = `
   .mp-nav a { color: #296190; text-decoration: none; font-size: 13px; }
   .mp-nav a:hover { text-decoration: underline; }
   .mp-nav a.on { color: #1a2630; font-weight: 700; cursor: default; }
+  /* Buttons that read as links: these used to be anchors to the Parcels page
+     and now open the profile here, but they should still look the same. */
+  .mp-linkbtn { border: 0; background: none; padding: 0; font-family: inherit; font-size: inherit;
+    color: #296190; text-decoration: none; cursor: pointer; text-align: left; }
+  .mp-linkbtn:hover { text-decoration: underline; }
+  /* While the row is being fetched, and if it cannot be. Same backdrop as the
+     profile so the two do not jump about as one replaces the other. */
+  .mp-profileboot { position: fixed; inset: 0; background: rgba(16,28,36,.46); z-index: 60;
+    display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .mp-profilecard { background: #fff; border-radius: 12px; padding: 20px 22px; max-width: 420px;
+    font-size: 14px; color: #1a2630; }
+  .mp-profilecard p { margin: 0 0 10px; }
+  .mp-profileerr { color: #8a2020; }
   .mp-nav a.on:hover { text-decoration: none; }
   .mp-me { font-size: 12px; color: #6a7a82; margin: 4px 0 12px; }
 
