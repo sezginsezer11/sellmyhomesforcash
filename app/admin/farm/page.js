@@ -1208,9 +1208,7 @@ function Table({ token }) {
           <span><b>{fmtNum(totals.all)}</b> parcels</span>
           <span><b>{fmtNum(totals.with_apn)}</b> with an APN</span>
           <span><b>{fmtNum(totals.farm)}</b> in homeowner database</span>
-          <span className="f-dim">
-            {zips ? zips.join(' · ') : ''}
-          </span>
+          <span>{zips ? zips.join(' · ') : ''}</span>
         </div>
       )}
 
@@ -1918,8 +1916,13 @@ const css = `
   .cmp-clear { border: 1px solid #ccd6dd; background: #fff; border-radius: 7px; padding: 6px 13px; font-size: 13px; cursor: pointer; color: #46535a; }
   .cmp-done { border: none; background: #0b5c8a; color: #fff; border-radius: 7px; padding: 7px 18px; font-size: 13px; font-weight: 600; cursor: pointer; }
   .leaflet-container { font: inherit; }
-  .f-stats { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13.5px; color: #46535a; margin-bottom: 16px; }
-  .f-stats b { color: #1a2630; font-size: 15px; }
+  /* A quiet line. These three numbers barely change from day to day, so the
+     bold 15px figures were pulling the eye away from the rows underneath --
+     the numbers now read at the same size, weight and colour as their words. */
+  .f-stats { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: #9aa4ab;
+    margin-bottom: 14px; }
+  .f-stats b { color: inherit; font-size: inherit; font-weight: 500; }
+  .f-stats span + span::before { content: '·'; margin-right: 10px; color: #c8d0d4; }
 
   .f-search { flex: 1 1 240px; min-width: 180px; }
   .f-zipinput { width: 140px; }
