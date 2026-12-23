@@ -1,0 +1,1078 @@
+'use client';
+
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { supabaseBrowser } from '../../../lib/supabase-browser';
+
+// ===== Map view =====
+//
+// Every home in the farm as a pin, coloured by which list it is on, with the
+// switches and filters down the left and the home's own profile one click away.
+//
+// HOW IT STAYS FAST WITH 31,163 PINS
+//
+// Two decisions, and they are the whole trick:
+//
+//  1. The points arrive in ONE request and never again. /api/farm?map=1 reads
+//     public.parcel_map_points -- a stored list built for exactly this -- and
+//     sends about 2 MB of arrays. Every filter on this page is then applied in
+//     the browser over that array, so ticking a box redraws in a frame instead
+//     of waiting on a query. Nothing here refetches except the Reload button.
+//
+//  2. Only what is in view is drawn, and near neighbours are drawn as one.
+//     On every map idle the points inside the viewport are bucketed into a
+//     grid of 54-pixel cells; a cell with more than one home becomes a numbered
+//     cluster. That keeps the number of live Google markers in the low
+//     hundreds whatever the zoom, which is what the browser actually cares
+//     about -- 31,163 markers is a locked tab.
+//
+// Markers are pooled and reassigned rather than created and thrown away: a pan
+// reuses the same objects, so panning does not allocate.
+//
+// WHEN THIS NEEDS REPLACING: at roughly 200,000 homes the single payload stops
+// being reasonable. The endpoint already takes ?zip= and ?community= to narrow
+// it in the database; the real answer at that size is to load by viewport.
+// Both are noted beside MAP_CAP in app/api/farm/route.js.
+
+const MAPS_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY;
+
+// Carmel Valley, with Del Mar, Rancho Santa Fe and Fairbanks Ranch around it.
+const DEFAULT_CENTER = { lat: 32.9595, lng: -117.2265 };
+const DEFAULT_ZOOM = 12;
+
+// The four lists a home can be on, in the order the stored list ranks them --
+// see the CASE in add_parcel_map_points.sql. A home gets ONE of these, the
+// highest it qualifies for, so the four counts add up to the number of homes
+// and turning a switch off can never leave a pin behind under a colour it was
+// not counted in.
+const BUCKETS = [
+  {
+    key: 'home',
+    label: 'Homes / owners',
+    color: '#1c5b34',
+    hint: 'Every other home in the farm: the county and MLS parcel list, with whatever owner is on file. Not in RealScout, not blocked, not uploaded.',
+  },
+  {
+    key: 'realscout',
+    label: 'RealScout contacts',
+    color: '#296190',
+    hint: 'A RealScout contact points at this home. Matched by lib/leadmatch.js, the same match the Parcels tab shows.',
+  },
+  {
+    key: 'optout',
+    label: 'Opt-outs (do not upload)',
+    color: '#8a2020',
+    hint: 'Archived in RealScout, or unsubscribed or bounced in Mailchimp. Blocked per home, not per address: one archived person blocks the house. These outrank every other colour, because the one thing this map must not do is show a blocked home as free to upload.',
+  },
+  {
+    key: 'uploaded',
+    label: 'RealScout batch uploaded',
+    color: '#6b3fa0',
+    hint: 'Handed to RealScout in a batch and recorded in public.realscout_uploaded, so a later batch cannot offer it again before the contact sync catches up.',
+  },
+];
+const BUCKET_BY_KEY = Object.fromEntries(BUCKETS.map((b) => [b.key, b]));
+
+// Which bit of the flags integer is which. Must stay in step with flagsOf() in
+// app/api/farm/route.js -- they are two halves of one wire format.
+const FLAG = {
+  has_owner: 1,
+  has_phone: 2,
+  has_email: 4,
+  has_realscout: 8,
+  has_realgeeks: 16,
+  has_mailchimp: 32,
+  has_mailchimp_open: 64,
+  rs_archived: 128,
+  mc_unsubscribed: 256,
+  mc_bounced: 512,
+  nb_valid: 1024,
+  nb_invalid: 2048,
+  nb_catchall: 4096,
+  nb_unknown: 8192,
+  nb_disposable: 16384,
+  nb_unchecked: 32768,
+};
+
+// The same words NeverBounce's verdicts go by everywhere else in the admin, in
+// the same order the Parcels filter lists them.
+const NB_OPTIONS = [
+  ['nb_valid', 'Valid'],
+  ['nb_invalid', 'Invalid'],
+  ['nb_catchall', 'Catch-all'],
+  ['nb_unknown', 'Unknown'],
+  ['nb_disposable', 'Disposable'],
+  ['nb_unchecked', 'Not checked'],
+];
+
+// Matches the Parcels tab's own bands, so a score filter means the same thing
+// on both screens: a minimum, no ceiling -- "80+" has to keep matching a 93
+// the day a rescore produces one.
+const SCORE_BANDS = [
+  ['', 'Any score'],
+  ...Array.from({ length: 9 }, (_, i) => [String((i + 1) * 10), `${(i + 1) * 10}+`]),
+  ['none', 'No score'],
+];
+
+const fmtMoney = (v) => (v == null ? null : '$' + Number(v).toLocaleString());
+const fmtApn = (a) =>
+  !a ? 'no APN' : a.length === 10 ? `${a.slice(0, 3)}-${a.slice(3, 6)}-${a.slice(6, 8)}-${a.slice(8)}` : a;
+const esc = (s) => String(s == null ? '' : s)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+// Where a pin goes when it is clicked. The Parcels tab holds the home profile
+// -- owners, phones, emails, the PropStream record -- so the map does not
+// rebuild it; ?q= finds the one home and ?open= tells that page to open its
+// panel straight away.
+//
+// 256 homes in the farm have no APN, and their key is a short malformed one the
+// export carried ("03716153"). Searching for that finds nothing -- it matches
+// neither an APN nor an address -- so those are searched for by address
+// instead, while ?open= still carries the key, which is what the Parcels row
+// is keyed on either way.
+const profileHref = (key, address) => {
+  const q = /^\d{10}$/.test(key || '') ? key : (address || key || '');
+  return '/admin/farm?q=' + encodeURIComponent(q) + '&open=' + encodeURIComponent(key || '');
+};
+
+export default function MapPage() {
+  const [session, setSession] = useState(null);
+  const [checking, setChecking] = useState(true);
+
+  useEffect(() => {
+    let done = false;
+    supabaseBrowser.auth.getSession().then(({ data }) => {
+      if (done) return;
+      setSession(data.session); setChecking(false);
+    });
+    const t = setTimeout(() => { if (!done) setChecking(false); }, 6000);
+    const { data: sub } = supabaseBrowser.auth.onAuthStateChange((_e, s) => setSession(s));
+    return () => { done = true; clearTimeout(t); sub.subscription.unsubscribe(); };
+  }, []);
+
+  if (checking) return <div className="mp-boot"><p>Loading…</p><style>{css}</style></div>;
+  if (!session) return (
+    <div className="mp-boot"><p>Please <a href="/admin">sign in</a> first.</p><style>{css}</style></div>
+  );
+  return <MapView token={session.access_token} email={session.user.email} />;
+}
+
+function MapView({ token, email }) {
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+
+  // ---- what is switched on ----
+  const [on, setOn] = useState({ home: true, realscout: true, optout: true, uploaded: true });
+  const [communities, setCommunities] = useState([]);   // chosen names
+  const [scoreBand, setScoreBand] = useState('');
+  const [nb, setNb] = useState([]);                     // chosen verdict keys, ORed
+  const [opener, setOpener] = useState('');             // '' | 'yes' | 'no'
+  const [selected, setSelected] = useState(null);       // the home whose card is open
+  const [showMissing, setShowMissing] = useState(false);
+
+  const flyToRef = useRef(null);   // set by the map, called by the search and the list
+
+  const load = useCallback(async () => {
+    setLoading(true); setErr('');
+    try {
+      const res = await fetch('/api/farm?map=1', { headers: { Authorization: 'Bearer ' + token } });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not load the map.');
+      setData(json);
+    } catch (e) {
+      setErr(e.message || 'Could not load the map.');
+      setData(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [token]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const points = data?.points || null;
+  const communityNames = data?.communities || [];
+
+  // ---- the filters, applied over the loaded array ----
+  //
+  // ONE predicate, built once and used three times, rather than the same test
+  // written out beside each count: the switches, the community counts and the
+  // pins have to agree about what a filter means, and three copies of a test
+  // is three chances for them to stop agreeing.
+  //
+  // `skip` leaves one dimension out, which is what makes the counts honest.
+  // The number beside a switch is how many homes it would put on the map under
+  // everything else that is ticked, so it is counted with the switches
+  // themselves skipped; a community's count is counted with the community
+  // choice skipped, for the same reason.
+  //
+  // All of it is a loop over plain numbers -- 31,163 points cost well under a
+  // millisecond -- which is why every control on this page is instant and
+  // nothing here goes back to the server.
+  const test = useCallback((skip) => {
+    const bucketOn = BUCKETS.map((b) => on[b.key] !== false);
+    let commSet = null;
+    if (communities.length) {
+      // Communities as an index set, so the test is an integer lookup rather
+      // than a string compare per point.
+      commSet = new Set();
+      for (const name of communities) {
+        const i = communityNames.indexOf(name);
+        if (i >= 0) commSet.add(i);
+      }
+    }
+    const nbMask = nb.reduce((m, k) => m | (FLAG[k] || 0), 0);
+    const wantNoScore = scoreBand === 'none';
+    const scoreMin = wantNoScore || !scoreBand ? null : Number(scoreBand);
+    return (p) => {
+      if (skip !== 'bucket' && !bucketOn[p[3]]) return false;
+      if (skip !== 'community' && commSet && !commSet.has(p[5])) return false;
+      // A score of 0 is a judgement and no score is the absence of one, so
+      // "No score" is its own answer and is never swept into a band.
+      if (wantNoScore) { if (p[4] != null) return false; }
+      else if (scoreMin != null) { if (p[4] == null || p[4] < scoreMin) return false; }
+      // ORed, like the Parcels tab: a home qualifies if ANY address on it came
+      // back any of the ticked verdicts.
+      if (nbMask && !(p[6] & nbMask)) return false;
+      if (opener === 'yes' && !(p[6] & FLAG.has_mailchimp_open)) return false;
+      if (opener === 'no' && (p[6] & FLAG.has_mailchimp_open)) return false;
+      return true;
+    };
+  }, [communityNames, on, communities, scoreBand, nb, opener]);
+
+  const filtered = useMemo(() => {
+    if (!points) return [];
+    const ok = test(null);
+    const out = [];
+    for (let i = 0; i < points.length; i++) if (ok(points[i])) out.push(points[i]);
+    return out;
+  }, [points, test]);
+
+  const bucketCounts = useMemo(() => {
+    const counts = { home: 0, realscout: 0, optout: 0, uploaded: 0 };
+    if (!points) return counts;
+    const ok = test('bucket');
+    for (const p of points) if (ok(p)) counts[BUCKETS[p[3]].key] += 1;
+    return counts;
+  }, [points, test]);
+
+  // The community pick-list, with how many homes each holds under everything
+  // else that is ticked. An option that matches nothing says 0 rather than
+  // disappearing: a count of none is an answer.
+  const communityOptions = useMemo(() => {
+    if (!points) return [];
+    const ok = test('community');
+    const counts = new Map();
+    for (const p of points) {
+      if (p[5] < 0 || !ok(p)) continue;
+      const name = communityNames[p[5]];
+      if (!name) continue;
+      counts.set(name, (counts.get(name) || 0) + 1);
+    }
+    return communityNames
+      .map((name) => ({ name, count: counts.get(name) || 0 }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [points, communityNames, test]);
+
+  const anyFilter = communities.length || scoreBand || nb.length || opener
+    || BUCKETS.some((b) => on[b.key] === false);
+  const reset = () => {
+    setOn({ home: true, realscout: true, optout: true, uploaded: true });
+    setCommunities([]); setScoreBand(''); setNb([]); setOpener('');
+  };
+
+  // Opening a home from the search box or the list: centre on it and show its
+  // card. A home with no coordinates cannot be centred on, and says so rather
+  // than silently doing nothing.
+  const openHome = useCallback((apn) => {
+    if (!points) return;
+    const p = points.find((x) => x[0] === apn);
+    if (!p) {
+      const gone = (data?.missing || []).find((m) => m.apn === apn || m.key === apn);
+      setSelected(gone
+        ? { apn: gone.apn, address: gone.address, community: gone.community, noCoords: true }
+        : { apn, address: null, notHere: true });
+      return;
+    }
+    setSelected(pointToHome(p, communityNames));
+    if (flyToRef.current) flyToRef.current(p[1], p[2]);
+  }, [points, communityNames, data]);
+
+  // Whether the chosen home is one the filters are currently hiding, worked
+  // out on each render rather than stored on the selection: stored, it would
+  // still claim the home was hidden after the filters were cleared.
+  const selectedHidden = useMemo(() => {
+    if (!selected || selected.lat == null) return false;
+    return !filtered.some((p) => p[0] === selected.apn);
+  }, [selected, filtered]);
+
+  return (
+    <div className="mp-shell">
+      <aside className="mp-side">
+        <div className="mp-head">
+          <h1>Map</h1>
+          <button className="mp-reload" onClick={load} disabled={loading}
+            title="Read the pins again. The stored list is rebuilt after every import; this re-reads it.">
+            {loading ? '…' : '↻'}
+          </button>
+        </div>
+        <nav className="mp-nav">
+          <a href="/admin">← Leads</a>
+          <a href="/admin/farm">Main Database</a>
+          <a href="/admin/realscout">RealScout</a>
+        </nav>
+        <p className="mp-me">{email}</p>
+
+        <SearchBox token={token} onPick={openHome} />
+
+        {err && <p className="mp-err">{err}</p>}
+
+        {/* A home the map cannot show. Without this the search box looks
+            broken: it finds the house, and then nothing happens, because
+            there is no pin to centre on. */}
+        {selected?.noCoords && (
+          <div className="mp-warn">
+            <b>{selected.address || fmtApn(selected.apn)}</b> has no coordinates, so it has no pin.
+            {' '}<a href={profileHref(selected.apn, selected.address)}>Open its profile</a> — it is in the database either way.
+            {' '}<button className="mp-clear" onClick={() => setSelected(null)}>Dismiss</button>
+          </div>
+        )}
+        {selectedHidden && (
+          <div className="mp-warn">
+            <b>{selected.address || fmtApn(selected.apn)}</b> is a
+            {' '}{selected.bucket ? selected.bucket.label.toLowerCase() : 'home'} that the filters below are
+            hiding, so there is no pin under the card.
+            {' '}<button className="mp-clear" onClick={reset}>Clear filters</button>
+          </div>
+        )}
+        {selected?.notHere && (
+          <div className="mp-warn">
+            That home is in the farm but not in this map&rsquo;s parcel list — it may have arrived since
+            the pins were last built.
+            {' '}<a href={profileHref(selected.apn, selected.address)}>Open its profile</a>.
+            {' '}<button className="mp-clear" onClick={() => setSelected(null)}>Dismiss</button>
+          </div>
+        )}
+
+        {loading && !data && <p className="mp-dim">Loading the farm…</p>}
+
+        {data && (
+          <>
+            <div className="mp-count">
+              <b>{filtered.length.toLocaleString()}</b> of {(data.plotted || 0).toLocaleString()} homes on the map
+              {anyFilter ? <button className="mp-clear" onClick={reset}>Clear filters</button> : null}
+            </div>
+
+            {/* Said out loud, not hidden by a shorter list of pins. */}
+            {data.missing_count > 0 && (
+              <div className="mp-missing">
+                <button className="mp-missingbtn" onClick={() => setShowMissing((v) => !v)}>
+                  {showMissing ? '▾' : '▸'} {data.missing_count.toLocaleString()} homes have no coordinates
+                </button>
+                <p className="mp-missingnote">
+                  They are in the database and in every count on the Parcels tab, but nothing knows where
+                  to put them, so they are not pins. Open one to see it; they need geocoding.
+                </p>
+                {showMissing && (
+                  <ul className="mp-missinglist">
+                    {(data.missing || []).map((m) => (
+                      <li key={m.key}>
+                        <a href={profileHref(m.apn || m.key, m.address)}>
+                          {m.address || fmtApn(m.apn)}
+                        </a>
+                        <span className="mp-missingmeta">
+                          {[m.community, m.zip].filter(Boolean).join(' · ') || 'no community'}
+                        </span>
+                      </li>
+                    ))}
+                    {data.missing_count > (data.missing || []).length && (
+                      <li className="mp-dim">
+                        …and {(data.missing_count - (data.missing || []).length).toLocaleString()} more.
+                      </li>
+                    )}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {data.capped && (
+              <p className="mp-warn">
+                This map is showing {data.capped.cap.toLocaleString()} of {data.capped.matched.toLocaleString()} homes.
+                Narrow it by community, or switch the endpoint to loading by viewport.
+              </p>
+            )}
+
+            <section className="mp-block">
+              <h2>Pins</h2>
+              {BUCKETS.map((b) => (
+                <label key={b.key} className="mp-switch" title={b.hint}>
+                  <input type="checkbox" checked={on[b.key] !== false}
+                    onChange={(e) => setOn((prev) => ({ ...prev, [b.key]: e.target.checked }))} />
+                  <i className="mp-dot" style={{ background: b.color }} />
+                  <span className="mp-switchlabel">{b.label}</span>
+                  <span className="mp-switchcount">{bucketCounts[b.key].toLocaleString()}</span>
+                </label>
+              ))}
+              <p className="mp-note">
+                Each home gets one colour — the topmost list it is on, reading opt-outs first — so these
+                four add up to the farm. A cluster takes the colour of whichever list most of its homes
+                are on; zoom in to see them apart.
+              </p>
+            </section>
+
+            <section className="mp-block">
+              <h2>Filters</h2>
+
+              <MultiSelect
+                label="Community"
+                placeholder="Any community"
+                options={communityOptions}
+                selected={communities}
+                onChange={setCommunities}
+                note="From Sez's My Maps boundaries, never from MLS text."
+              />
+
+              <label className="mp-field">
+                <span>Seller score</span>
+                <select value={scoreBand} onChange={(e) => setScoreBand(e.target.value)}>
+                  {SCORE_BANDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </label>
+
+              <MultiSelect
+                label="NeverBounce result"
+                placeholder="Any result"
+                options={NB_OPTIONS.map(([key, label]) => ({ name: label, value: key }))}
+                selected={nb}
+                onChange={setNb}
+                byValue
+                note="Any address on the home that came back one of these."
+              />
+
+              <label className="mp-field">
+                <span>Mailchimp</span>
+                <select value={opener} onChange={(e) => setOpener(e.target.value)}>
+                  <option value="">Opener or not</option>
+                  <option value="yes">Opened an email</option>
+                  <option value="no">Never opened one</option>
+                </select>
+              </label>
+            </section>
+
+            <ResultList points={filtered} communityNames={communityNames}
+              selectedApn={selected?.apn} onPick={openHome} />
+
+            <p className="mp-built">
+              Pins built {data.built_at ? new Date(data.built_at).toLocaleString() : 'unknown'}.
+              Rebuilt with the flags after every import.
+            </p>
+          </>
+        )}
+      </aside>
+
+      <main className="mp-mapwrap">
+        <GoogleMap points={filtered} communityNames={communityNames}
+          selected={selected} onSelect={setSelected} flyToRef={flyToRef} />
+      </main>
+
+      <style>{css}</style>
+    </div>
+  );
+}
+
+// A point array as the card and the list want it.
+function pointToHome(p, communityNames) {
+  return {
+    apn: p[0],
+    lat: p[1],
+    lng: p[2],
+    bucket: BUCKETS[p[3]],
+    seller_score: p[4],
+    community: p[5] >= 0 ? communityNames[p[5]] : null,
+    flags: p[6],
+    address: p[7],
+  };
+}
+
+// ===== the search box =====
+//
+// Reuses /api/farm?suggest=, which already answers an address, an APN, an
+// owner's name and a phone number from the one box -- and says which of them
+// matched. Rebuilding any of that here would have meant two different answers
+// to "where is the Vrabel house".
+function SearchBox({ token, onPick }) {
+  const [q, setQ] = useState('');
+  const [matches, setMatches] = useState([]);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const boxRef = useRef(null);
+
+  useEffect(() => {
+    const term = q.trim();
+    if (term.length < 3) { setMatches([]); return; }
+    let cancelled = false;
+    setBusy(true);
+    const t = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/farm?suggest=' + encodeURIComponent(term), {
+          headers: { Authorization: 'Bearer ' + token },
+        });
+        const json = await res.json();
+        if (!cancelled) { setMatches(json.matches || []); setOpen(true); }
+      } catch {
+        if (!cancelled) setMatches([]);
+      } finally {
+        if (!cancelled) setBusy(false);
+      }
+    }, 220);
+    return () => { cancelled = true; clearTimeout(t); setBusy(false); };
+  }, [q, token]);
+
+  useEffect(() => {
+    const away = (e) => { if (boxRef.current && !boxRef.current.contains(e.target)) setOpen(false); };
+    document.addEventListener('mousedown', away);
+    return () => document.removeEventListener('mousedown', away);
+  }, []);
+
+  return (
+    <div className="mp-search" ref={boxRef}>
+      <input
+        value={q}
+        placeholder="Jump to an address or owner"
+        onChange={(e) => setQ(e.target.value)}
+        onFocus={() => matches.length && setOpen(true)}
+      />
+      {busy && <span className="mp-searchbusy">…</span>}
+      {open && matches.length > 0 && (
+        <ul className="mp-suggest">
+          {matches.map((m) => (
+            <li key={m.key}>
+              <button onClick={() => { onPick(m.apn || m.key); setOpen(false); }}>
+                <span className="mp-suggestaddr">{m.address || fmtApn(m.apn)}</span>
+                <span className="mp-suggestmeta">
+                  {[m.matched, m.community, m.zip].filter(Boolean).join(' · ')}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {open && q.trim().length >= 3 && !busy && matches.length === 0 && (
+        <ul className="mp-suggest"><li className="mp-dim mp-suggestnone">No home, owner or number matches that.</li></ul>
+      )}
+    </div>
+  );
+}
+
+// ===== the list beside the map =====
+//
+// Shows the first 300 of whatever is filtered. Not a scroll of 31,163 rows:
+// the list is for reading what a filter selected and stepping through it, and
+// a browser asked to lay out thirty thousand rows stops being a browser.
+function ResultList({ points, communityNames, selectedApn, onPick }) {
+  const CAP = 300;
+  const shown = points.slice(0, CAP);
+  return (
+    <section className="mp-block">
+      <h2>Homes</h2>
+      {points.length === 0 && <p className="mp-dim">Nothing matches these filters.</p>}
+      <ul className="mp-list">
+        {shown.map((p) => {
+          const h = pointToHome(p, communityNames);
+          return (
+            <li key={h.apn} className={h.apn === selectedApn ? 'on' : ''}>
+              <button onClick={() => onPick(h.apn)}>
+                <i className="mp-dot" style={{ background: h.bucket.color }} />
+                <span className="mp-listaddr">{h.address || fmtApn(h.apn)}</span>
+                <span className="mp-listmeta">
+                  {h.community || 'no community'}
+                  {h.seller_score != null ? ' · score ' + h.seller_score : ''}
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {points.length > CAP && (
+        <p className="mp-dim mp-listmore">
+          Showing the first {CAP} of {points.length.toLocaleString()}. Narrow the filters, or find one
+          by name in the box above.
+        </p>
+      )}
+    </section>
+  );
+}
+
+// ===== the multi-select =====
+function MultiSelect({ label, placeholder, options, selected, onChange, note, byValue }) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const ref = useRef(null);
+  useEffect(() => {
+    const away = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    document.addEventListener('mousedown', away);
+    return () => document.removeEventListener('mousedown', away);
+  }, []);
+  const keyOf = (o) => (byValue ? o.value : o.name);
+  const list = q.trim()
+    ? options.filter((o) => o.name.toLowerCase().includes(q.trim().toLowerCase()))
+    : options;
+  const toggle = (k) => onChange(selected.includes(k) ? selected.filter((v) => v !== k) : [...selected, k]);
+  const names = selected.map((k) => {
+    const o = options.find((x) => keyOf(x) === k);
+    return o ? o.name : k;
+  });
+  return (
+    <div className="mp-field mp-multi" ref={ref}>
+      <span>{label}</span>
+      <button type="button" className={'mp-multibtn' + (selected.length ? ' on' : '')}
+        onClick={() => setOpen((v) => !v)}>
+        <span className="mp-multitext">
+          {selected.length === 0 ? placeholder
+            : selected.length <= 2 ? names.join(', ')
+            : selected.length + ' chosen'}
+        </span>
+        <span className="mp-multicaret">▾</span>
+      </button>
+      {open && (
+        <div className="mp-multipanel">
+          {options.length > 12 && (
+            <input className="mp-multisearch" value={q} placeholder="Find…"
+              onChange={(e) => setQ(e.target.value)} />
+          )}
+          {selected.length > 0 && (
+            <button type="button" className="mp-multiclear" onClick={() => onChange([])}>Clear</button>
+          )}
+          {list.map((o) => {
+            const k = keyOf(o);
+            return (
+              <label key={k} className="mp-multirow">
+                <input type="checkbox" checked={selected.includes(k)} onChange={() => toggle(k)} />
+                <span>{o.name}</span>
+                {o.count != null && <span className="mp-multicount">{o.count.toLocaleString()}</span>}
+              </label>
+            );
+          })}
+          {list.length === 0 && <p className="mp-dim mp-multinone">No match.</p>}
+        </div>
+      )}
+      {note && <p className="mp-note">{note}</p>}
+    </div>
+  );
+}
+
+// ===== the map =====
+function GoogleMap({ points, communityNames, selected, onSelect, flyToRef }) {
+  const hostRef = useRef(null);
+  const mapRef = useRef(null);
+  const infoRef = useRef(null);
+  const poolRef = useRef([]);          // reused google.maps.Marker objects
+  const builtRef = useRef(false);
+  const pointsRef = useRef(points);
+  const [status, setStatus] = useState('loading');   // loading | ok | noauth
+  const [pending, setPending] = useState(null);      // a fly-to asked for before the map was ready
+
+  pointsRef.current = points;
+
+  // ---- load the API, once ----
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!MAPS_KEY) { setStatus('noauth'); return; }
+    let cancelled = false;
+    window.gm_authFailure = () => { if (!cancelled) setStatus('noauth'); };
+
+    const ensureLoader = () => new Promise((resolve, reject) => {
+      if (window.google?.maps?.Map) { resolve(); return; }
+      const existing = document.getElementById('gmaps-js');
+      if (existing) {
+        existing.addEventListener('load', () => resolve());
+        existing.addEventListener('error', reject);
+        return;
+      }
+      const s = document.createElement('script');
+      s.id = 'gmaps-js';
+      s.src = `https://maps.googleapis.com/maps/api/js?key=${MAPS_KEY}&libraries=marker`;
+      s.async = true;
+      s.onload = () => resolve();
+      s.onerror = () => reject(Error('Google Maps could not load.'));
+      document.head.append(s);
+    });
+
+    (async () => {
+      try {
+        await ensureLoader();
+        if (cancelled || !hostRef.current || builtRef.current) return;
+        builtRef.current = true;
+        const g = window.google.maps;
+        mapRef.current = new g.Map(hostRef.current, {
+          center: DEFAULT_CENTER,
+          zoom: DEFAULT_ZOOM,
+          mapTypeId: 'roadmap',
+          mapTypeControl: true,
+          streetViewControl: false,
+          fullscreenControl: true,
+          clickableIcons: false,
+          // Google's own points of interest compete with the pins for
+          // attention and for clicks, and none of them is a home.
+          styles: [
+            { featureType: 'poi', elementType: 'labels', stylers: [{ visibility: 'off' }] },
+            { featureType: 'transit', elementType: 'labels', stylers: [{ visibility: 'off' }] },
+          ],
+        });
+        infoRef.current = new g.InfoWindow();
+        // Closing the card has to clear the selection as well as hide the
+        // window: without this, clicking the same pin again sets state that is
+        // already set, nothing re-renders, and the card appears to be broken.
+        infoRef.current.addListener('closeclick', () => onSelect(null));
+        if (!cancelled) setStatus('ok');
+      } catch {
+        if (!cancelled) setStatus('noauth');
+      }
+    })();
+    return () => {
+      cancelled = true;
+      // Markers outlive React's tree unless they are taken off the map by
+      // hand: leaving the pool behind on a route change is 31,163 overlays
+      // nobody can reach.
+      for (const m of poolRef.current) m.setMap(null);
+      poolRef.current = [];
+    };
+    // onSelect is setState and never changes identity, so this runs once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ---- draw what is in view, clustering near neighbours ----
+  //
+  // Runs on every idle and whenever the filters change. Everything in here is
+  // a loop over plain numbers, so it costs about a millisecond for the whole
+  // farm; the expensive thing is Google markers, and the grid is what keeps
+  // their number in the hundreds.
+  const redraw = useCallback(() => {
+    const map = mapRef.current;
+    if (!map || status !== 'ok') return;
+    const g = window.google.maps;
+    const bounds = map.getBounds();
+    if (!bounds) return;
+
+    const ne = bounds.getNorthEast();
+    const sw = bounds.getSouthWest();
+    // A tenth of the viewport of slack, so a short pan does not pop pins in at
+    // the edge.
+    const padLat = (ne.lat() - sw.lat()) * 0.1;
+    const padLng = (ne.lng() - sw.lng()) * 0.1;
+    const north = ne.lat() + padLat, south = sw.lat() - padLat;
+    const east = ne.lng() + padLng, west = sw.lng() - padLng;
+
+    const zoom = map.getZoom();
+    const worldPx = 256 * Math.pow(2, zoom);
+    const CELL = 54;   // pixels; about a thumb, so a cluster is always tappable
+
+    const cells = new Map();
+    const all = pointsRef.current;
+    for (let i = 0; i < all.length; i++) {
+      const p = all[i];
+      const lat = p[1], lng = p[2];
+      if (lat > north || lat < south || lng > east || lng < west) continue;
+      // Web Mercator, the projection the tiles are in: clustering in degrees
+      // instead would draw tighter cells at the top of the screen than the
+      // bottom.
+      const wx = ((lng + 180) / 360) * worldPx;
+      const siny = Math.min(Math.max(Math.sin((lat * Math.PI) / 180), -0.9999), 0.9999);
+      const wy = (0.5 - Math.log((1 + siny) / (1 - siny)) / (4 * Math.PI)) * worldPx;
+      // A string key, not two numbers packed into one. Packing them as
+      // cx * 100000 + cy looked tidier and was wrong: at zoom 20 a cell index
+      // runs to 4,971,027, so cells far apart shared a key and two homes
+      // streets apart merged into one cluster drawn between them. The few
+      // milliseconds this costs on a full-farm frame are worth a map that
+      // never invents a cluster.
+      const key = ((wx / CELL) | 0) + ',' + ((wy / CELL) | 0);
+      let cell = cells.get(key);
+      if (!cell) { cell = { n: 0, lat: 0, lng: 0, buckets: [0, 0, 0, 0], first: p }; cells.set(key, cell); }
+      cell.n += 1;
+      cell.lat += lat;
+      cell.lng += lng;
+      cell.buckets[p[3]] += 1;
+    }
+
+    const info = infoRef.current;
+    const pool = poolRef.current;
+    let used = 0;
+
+    const take = () => {
+      let m = pool[used];
+      if (!m) {
+        // optimized is deliberately left to Google's own judgement: forcing it
+        // on draws the markers into one canvas, where a cluster's count label
+        // is not reliably drawn, and the grid above has already cut the number
+        // of live markers to the point where it makes little difference.
+        m = new g.Marker({ map });
+        // One listener per pooled marker, reading whatever that marker is
+        // currently standing for. Re-adding listeners on every redraw leaked
+        // them by the thousand.
+        m.addListener('click', () => {
+          const payload = m.get('payload');
+          if (!payload) return;
+          if (payload.kind === 'cluster') {
+            // Zoom into the cluster rather than listing what is in it: the
+            // next zoom breaks it apart, which is the answer to "what is in
+            // there".
+            map.setCenter({ lat: payload.lat, lng: payload.lng });
+            map.setZoom(Math.min((map.getZoom() || DEFAULT_ZOOM) + 2, 20));
+            return;
+          }
+          onSelect(payload.home);
+        });
+        // pool[used] is the slot this marker was asked for, so appending puts
+        // it exactly there and the next frame finds it again.
+        pool.push(m);
+      }
+      used += 1;
+      return m;
+    };
+
+    for (const cell of cells.values()) {
+      const m = take();
+      if (cell.n === 1) {
+        const p = cell.first;
+        const bucket = BUCKETS[p[3]];
+        m.setPosition({ lat: p[1], lng: p[2] });
+        m.setIcon({
+          path: g.SymbolPath.CIRCLE,
+          scale: 6,
+          fillColor: bucket.color,
+          fillOpacity: 0.95,
+          strokeColor: '#fff',
+          strokeWeight: 1.5,
+        });
+        m.setLabel(null);
+        m.setTitle(p[7] || fmtApn(p[0]));
+        m.setZIndex(p[3] === 2 ? 3 : 2);   // an opt-out is never hidden under a neighbour
+        m.set('payload', { kind: 'home', home: pointToHome(p, communityNames) });
+      } else {
+        // The colour of whichever list most of the cell's homes are on. Said
+        // in the legend, because a cluster cannot be four colours at once.
+        let top = 0;
+        for (let b = 1; b < 4; b++) if (cell.buckets[b] > cell.buckets[top]) top = b;
+        const bucket = BUCKETS[top];
+        const scale = cell.n < 10 ? 11 : cell.n < 50 ? 14 : cell.n < 200 ? 17 : cell.n < 1000 ? 20 : 23;
+        m.setPosition({ lat: cell.lat / cell.n, lng: cell.lng / cell.n });
+        m.setIcon({
+          path: g.SymbolPath.CIRCLE,
+          scale,
+          fillColor: bucket.color,
+          fillOpacity: 0.82,
+          strokeColor: '#fff',
+          strokeWeight: 2,
+        });
+        m.setLabel({
+          text: cell.n < 1000 ? String(cell.n) : (cell.n / 1000).toFixed(1) + 'k',
+          color: '#fff',
+          fontSize: cell.n < 1000 ? '11px' : '10px',
+          fontWeight: '700',
+        });
+        m.setTitle(cell.n.toLocaleString() + ' homes — click to zoom in');
+        m.setZIndex(1);
+        m.set('payload', { kind: 'cluster', lat: cell.lat / cell.n, lng: cell.lng / cell.n });
+      }
+      if (!m.getMap()) m.setMap(map);
+    }
+
+    // Whatever the pool holds beyond what this frame needed is parked, not
+    // destroyed: the next pan almost certainly wants it back.
+    for (let i = used; i < pool.length; i++) {
+      if (pool[i].getMap()) pool[i].setMap(null);
+    }
+    // Nothing on screen means nothing to point at.
+    if (cells.size === 0) info?.close();
+  }, [status, communityNames, onSelect]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || status !== 'ok') return;
+    const g = window.google.maps;
+    const l = map.addListener('idle', redraw);
+    return () => g.event.removeListener(l);
+  }, [status, redraw]);
+
+  useEffect(() => { redraw(); }, [points, redraw]);
+
+  // ---- centring on one home ----
+  useEffect(() => {
+    flyToRef.current = (lat, lng) => {
+      const map = mapRef.current;
+      if (!map) { setPending({ lat, lng }); return; }
+      map.panTo({ lat, lng });
+      if ((map.getZoom() || 0) < 17) map.setZoom(17);
+    };
+    return () => { flyToRef.current = null; };
+  }, [flyToRef]);
+
+  useEffect(() => {
+    if (status === 'ok' && pending && mapRef.current) {
+      mapRef.current.panTo(pending);
+      mapRef.current.setZoom(17);
+      setPending(null);
+    }
+  }, [status, pending]);
+
+  // ---- the card on the chosen home ----
+  useEffect(() => {
+    const map = mapRef.current;
+    const info = infoRef.current;
+    if (!map || !info || status !== 'ok') return;
+    if (!selected || selected.lat == null) { info.close(); return; }
+    info.setContent(cardHtml(selected));
+    info.setPosition({ lat: selected.lat, lng: selected.lng });
+    info.open({ map });
+  }, [selected, status]);
+
+  return (
+    <>
+      {status === 'noauth' && (
+        <div className="mp-mapfail">
+          <p><b>The map could not load.</b></p>
+          <p className="mp-dim">
+            Google Maps refused the key. Check <code>NEXT_PUBLIC_GOOGLE_MAPS_KEY</code> — the same one the
+            RealScout map uses — and that the Maps JavaScript API is enabled on it.
+          </p>
+        </div>
+      )}
+      <div ref={hostRef} className="mp-map" />
+      {/* The card's own button has to be a real link so a middle-click opens the
+          profile in a new tab; an InfoWindow cannot host a React handler, so it
+          carries an anchor and this layer carries nothing. */}
+    </>
+  );
+}
+
+// The pin card. Plain HTML because an InfoWindow is not React's to render.
+function cardHtml(h) {
+  const badges = [];
+  if (h.bucket) {
+    badges.push(`<span style="background:${h.bucket.color};color:#fff;border-radius:4px;padding:1px 6px;font-size:11px">${esc(h.bucket.label)}</span>`);
+  }
+  const f = h.flags || 0;
+  const chip = (text, color) =>
+    `<span style="border:1px solid ${color};color:${color};border-radius:4px;padding:1px 5px;font-size:11px">${esc(text)}</span>`;
+  if (f & FLAG.rs_archived) badges.push(chip('Archived in RealScout', '#8a2020'));
+  if (f & FLAG.mc_unsubscribed) badges.push(chip('Unsubscribed', '#8a2020'));
+  if (f & FLAG.mc_bounced) badges.push(chip('Bounced', '#8a2020'));
+  if (f & FLAG.has_realgeeks) badges.push(chip('Real Geeks lead', '#296190'));
+  if (f & FLAG.has_mailchimp_open) badges.push(chip('Opened an email', '#1c5b34'));
+  else if (f & FLAG.has_mailchimp) badges.push(chip('In Mailchimp', '#6a7a82'));
+  if (f & FLAG.nb_valid) badges.push(chip('Valid email', '#1c5b34'));
+  if (f & FLAG.nb_invalid) badges.push(chip('Invalid email', '#8a2020'));
+
+  const reach = [];
+  if (f & FLAG.has_owner) reach.push('owner on file');
+  if (f & FLAG.has_phone) reach.push('phone');
+  if (f & FLAG.has_email) reach.push('email');
+
+  return (
+    '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#1a2630;max-width:280px">'
+    + `<div style="font-weight:700;font-size:14px;line-height:1.3">${esc(h.address || fmtApn(h.apn))}</div>`
+    + `<div style="font-size:12px;color:#6a7a82;margin-top:2px">${esc([h.community || 'no community', fmtApn(h.apn)].join(' · '))}</div>`
+    + (h.seller_score != null
+      ? `<div style="font-size:12.5px;margin-top:6px">Seller score <b>${h.seller_score}</b></div>`
+      : '<div style="font-size:12.5px;margin-top:6px;color:#6a7a82">Not scored</div>')
+    + (reach.length
+      ? `<div style="font-size:12px;color:#6a7a82;margin-top:3px">Have: ${esc(reach.join(', '))}</div>`
+      : '<div style="font-size:12px;color:#6a7a82;margin-top:3px">No owner contact on file</div>')
+    + (badges.length
+      ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:7px">${badges.join('')}</div>`
+      : '')
+    + `<a href="${esc(profileHref(h.apn, h.address))}" style="display:inline-block;margin-top:9px;background:#296190;color:#fff;text-decoration:none;border-radius:6px;padding:6px 11px;font-size:13px;font-weight:600">Open home profile →</a>`
+    + '</div>'
+  );
+}
+
+const css = `
+  .mp-boot { max-width: 600px; margin: 60px auto; padding: 0 16px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #1a2630; }
+  .mp-boot a { color: #296190; }
+
+  .mp-shell { display: flex; height: 100vh; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #1a2630; }
+  .mp-side { width: 340px; flex: none; border-right: 1px solid #dde4e8; background: #fbfcfd; overflow-y: auto; padding: 16px 16px 40px; }
+  .mp-mapwrap { flex: 1; position: relative; min-width: 0; }
+  .mp-map { position: absolute; inset: 0; }
+  .mp-mapfail { position: absolute; z-index: 5; inset: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 6px; background: #fff; padding: 24px; text-align: center; }
+  .mp-mapfail code { background: #eef2f4; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+
+  .mp-head { display: flex; align-items: center; justify-content: space-between; }
+  .mp-head h1 { font-size: 22px; margin: 0; }
+  .mp-reload { border: 1px solid #d3dade; background: #fff; border-radius: 7px; width: 30px; height: 30px; font-size: 15px; cursor: pointer; color: #296190; }
+  .mp-reload:disabled { opacity: .5; cursor: default; }
+  .mp-nav { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
+  .mp-nav a { color: #296190; text-decoration: none; font-size: 13px; }
+  .mp-nav a:hover { text-decoration: underline; }
+  .mp-me { font-size: 12px; color: #6a7a82; margin: 4px 0 12px; }
+
+  .mp-dim { color: #6a7a82; font-size: 13px; }
+  .mp-err { color: #8a2020; font-size: 13px; background: #fdf0f0; border: 1px solid #e6c4c4; border-radius: 8px; padding: 8px 10px; }
+  .mp-warn { color: #7a5200; font-size: 12.5px; background: #fdf8e8; border: 1px solid #e6d8a8; border-radius: 8px; padding: 8px 10px; }
+  .mp-note { font-size: 11.5px; color: #78868d; line-height: 1.45; margin: 6px 0 0; }
+
+  .mp-search { position: relative; margin-bottom: 12px; }
+  .mp-search input { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid #d3dade; border-radius: 8px; font-size: 14px; font-family: inherit; }
+  .mp-search input:focus { outline: none; border-color: #296190; }
+  .mp-searchbusy { position: absolute; right: 10px; top: 9px; color: #9aa4ab; }
+  .mp-suggest { position: absolute; z-index: 30; top: calc(100% + 3px); left: 0; right: 0; max-height: 300px; overflow-y: auto; list-style: none; margin: 0; padding: 4px; background: #fff; border: 1px solid #d3dade; border-radius: 8px; box-shadow: 0 8px 24px rgba(20,40,60,.14); }
+  .mp-suggest button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 6px 8px; border-radius: 6px; cursor: pointer; font-family: inherit; }
+  .mp-suggest button:hover { background: #eaf2fa; }
+  .mp-suggestaddr { display: block; font-size: 13.5px; color: #1c2b33; }
+  .mp-suggestmeta { display: block; font-size: 11.5px; color: #6a7a82; }
+  .mp-suggestnone { padding: 8px; }
+
+  .mp-count { font-size: 14px; margin: 4px 0 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .mp-clear { border: 0; background: none; color: #296190; font-size: 12.5px; cursor: pointer; padding: 0; text-decoration: underline; font-family: inherit; }
+
+  .mp-missing { background: #fdf8e8; border: 1px solid #e6d8a8; border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; }
+  .mp-missingbtn { border: 0; background: none; padding: 0; font-family: inherit; font-size: 13px; font-weight: 600; color: #7a5200; cursor: pointer; text-align: left; }
+  .mp-missingnote { font-size: 11.5px; color: #7a5200; line-height: 1.45; margin: 4px 0 0; }
+  .mp-missinglist { list-style: none; margin: 8px 0 0; padding: 0; max-height: 220px; overflow-y: auto; }
+  .mp-missinglist li { padding: 3px 0; border-top: 1px solid #ece0bb; }
+  .mp-missinglist a { color: #296190; font-size: 12.5px; text-decoration: none; display: block; }
+  .mp-missinglist a:hover { text-decoration: underline; }
+  .mp-missingmeta { font-size: 11px; color: #8a7340; }
+
+  .mp-block { border-top: 1px solid #e4eaee; padding-top: 12px; margin-top: 12px; }
+  .mp-block h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: #6a7a82; margin: 0 0 8px; }
+
+  .mp-switch { display: flex; align-items: center; gap: 7px; padding: 5px 0; cursor: pointer; font-size: 13.5px; }
+  .mp-switch input { margin: 0; cursor: pointer; }
+  .mp-switchlabel { flex: 1; min-width: 0; }
+  .mp-switchcount { color: #6a7a82; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .mp-dot { width: 11px; height: 11px; border-radius: 50%; flex: none; box-shadow: 0 0 0 1.5px #fff inset; }
+
+  .mp-field { display: block; margin-bottom: 10px; position: relative; }
+  .mp-field > span { display: block; font-size: 12px; color: #6a7a82; margin-bottom: 3px; }
+  .mp-field select { width: 100%; padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px; font-size: 13.5px; font-family: inherit; background: #fff; color: #1c2b33; }
+
+  .mp-multibtn { display: flex; align-items: center; width: 100%; gap: 6px; padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px; font-family: inherit; font-size: 13.5px; background: #fff; color: #1c2b33; cursor: pointer; text-align: left; }
+  .mp-multibtn.on { border-color: #296190; color: #296190; background: #eaf2fa; }
+  .mp-multitext { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mp-multicaret { font-size: 10px; color: #9aa4ab; }
+  .mp-multipanel { position: absolute; z-index: 25; top: calc(100% + 3px); left: 0; right: 0; max-height: 290px; overflow-y: auto; background: #fff; border: 1px solid #d3dade; border-radius: 8px; box-shadow: 0 8px 24px rgba(20,40,60,.14); padding: 6px; }
+  .mp-multisearch { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #d3dade; border-radius: 6px; font-size: 13px; font-family: inherit; margin-bottom: 4px; }
+  .mp-multiclear { border: 0; background: none; color: #296190; font-size: 12px; cursor: pointer; padding: 2px 6px; font-family: inherit; text-decoration: underline; }
+  .mp-multirow { display: flex; align-items: center; gap: 7px; padding: 4px 6px; border-radius: 5px; cursor: pointer; font-size: 13px; }
+  .mp-multirow:hover { background: #f1f5f8; }
+  .mp-multirow span:first-of-type { flex: 1; min-width: 0; }
+  .mp-multicount { color: #9aa4ab; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .mp-multinone { padding: 6px; }
+
+  .mp-list { list-style: none; margin: 0; padding: 0; }
+  .mp-list li { border-bottom: 1px solid #eef2f4; }
+  .mp-list li.on { background: #eaf2fa; }
+  .mp-list button { display: flex; align-items: center; gap: 7px; width: 100%; text-align: left; border: 0; background: none; padding: 7px 4px; cursor: pointer; font-family: inherit; }
+  .mp-list button:hover { background: #f1f5f8; }
+  .mp-listaddr { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mp-listmeta { font-size: 11px; color: #6a7a82; white-space: nowrap; }
+  .mp-listmore { margin-top: 8px; line-height: 1.45; }
+
+  .mp-built { font-size: 11px; color: #9aa4ab; margin-top: 16px; line-height: 1.45; }
+
+  @media (max-width: 860px) {
+    .mp-shell { flex-direction: column; height: auto; }
+    .mp-side { width: auto; border-right: 0; border-bottom: 1px solid #dde4e8; max-height: none; }
+    .mp-mapwrap { height: 70vh; }
+  }
+`;

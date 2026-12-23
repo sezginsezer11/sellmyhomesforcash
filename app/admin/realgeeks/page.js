@@ -37,6 +37,7 @@ export default function RealGeeksPage() {
         <div className="rg-headright">
           <a className="rg-link" href="/admin">← Leads</a>
           <a className="rg-link" href="/admin/farm">Main Database</a>
+          <a className="rg-link" href="/admin/map">Map</a>
           <a className="rg-link" href="/admin/comps">Comps</a>
           <a className="rg-link" href="/admin/market-data">Off Market</a>
           <a className="rg-link" href="/admin/realscout">RealScout</a>

@@ -328,6 +328,7 @@ export default function AdminPage() {
         <h1>Leads <span className="a-count">{view.length}</span></h1>
         <div className="a-head-right">
           <a className="a-tool" href="/admin/farm">Main Database</a>
+          <a className="a-tool" href="/admin/map">Map</a>
           <a className="a-tool" href="/admin/comps">Comps</a>
           <a className="a-tool" href="/admin/market-data">Off Market</a>
           <a className="a-tool" href="/admin/realscout">RealScout</a>

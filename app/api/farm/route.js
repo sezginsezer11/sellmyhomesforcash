@@ -762,6 +762,203 @@ export async function GET(request) {
     return NextResponse.json(value);
   }
 
+  // ---- every pin on the Map view, in one request ----
+  //
+  // Read from public.parcel_map_points, not from mls_parcels_mapped: one full
+  // pass of that view is 3.56s and a LIMIT does not shorten it, so paging 31
+  // thousand homes out of it would have been 32 requests at 3.5s each. See the
+  // head of add_parcel_map_points.sql.
+  //
+  // The whole set goes to the browser at once and every filter on the map is
+  // applied there, which is what makes the switches and the sliders feel
+  // instant -- there is no round trip between ticking "opened a Mailchimp
+  // email" and seeing the pins thin out. Everything a filter asks about
+  // therefore has to ride along: the community, the score, the six NeverBounce
+  // verdicts and the Mailchimp opener flag are all in the payload.
+  //
+  // Measured end to end on 23 December, warm, against the live database:
+  // 31,163 homes read in 2.35s over four batches of eight pages, shaped in
+  // 8ms, 2.12 MB of JSON that gzips to 0.39 MB for the browser. 162
+  // communities, 30,885 pins, 278 homes with no coordinates. Paging repeated
+  // and skipped nothing -- checked by counting distinct keys, which is the
+  // failure this ordering exists to prevent.
+  //
+  // ?zip= and ?community= narrow it in the database instead. They are not used
+  // by the page today -- one 2 MB load per session is cheaper than a query per
+  // filter change -- and they are here for the farm that grows past what one
+  // response should carry. When that happens, the honest fix is loading by
+  // viewport rather than a bigger cap: see MAP_CAP below.
+  //
+  // Two things were measured and NOT done, so they are not re-litigated:
+  // aliasing the columns in the select (`select=k:group_key,...`) cuts what
+  // PostgREST sends per page from 555 KB to 354 KB, which is not worth a route
+  // where a reader has to decode `fa` to mean mc_bounced; and keyset paging
+  // instead of offset saves about 45ms a page warm (200ms against 246ms), the
+  // cold 828ms being the index walk on a cold cache, which neither fixes.
+  if (url.searchParams.get('map') === '1') {
+    // Well under Vercel's 4.5 MB response ceiling at the measured 68 bytes a
+    // point, and a deliberate line rather than a silent truncation: past this
+    // the page is told it is seeing part of the farm.
+    const MAP_CAP = 60000;
+    const mapZips = (url.searchParams.get('zip') || '').trim()
+      .split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+    const mapCommunities = splitCsv(url.searchParams.get('community'));
+
+    const narrow = (sel) => {
+      let s = sel;
+      if (mapZips.length) s = s.or(mapZips.map((z) => `zip.like.${escLike(z)}*`).join(','));
+      if (mapCommunities.length) s = s.in('community', mapCommunities);
+      return s;
+    };
+
+    const { count, error: countErr } = await narrow(supabaseAdmin
+      .from('parcel_map_points').select('group_key', { count: 'exact', head: true }));
+    if (countErr) {
+      // Said the way every other missing piece of schema is said here: which
+      // file to run, rather than a message the screen has no better word for
+      // than "Request failed".
+      const missingView = countErr.code === '42P01' || countErr.code === 'PGRST205';
+      return NextResponse.json({
+        error: missingView
+          ? 'The map\u2019s parcel list does not exist yet. Run add_parcel_map_points.sql in the Supabase SQL editor \u2014 it builds public.parcel_map_points and wires its refresh into refresh_parcel_flags().'
+          : countErr.message,
+        code: countErr.code,
+      }, { status: missingView ? 503 : 500 });
+    }
+
+    const total = Math.min(count ?? 0, MAP_CAP);
+    const pageSize = 1000;
+    const starts = [];
+    for (let from = 0; from < total; from += pageSize) starts.push(from);
+
+    // built_at is the same value on every row -- it is the refresh's clock --
+    // so it is asked for once rather than 31,163 times. Thirty thousand copies
+    // of one timestamp is about a megabyte between the database and here for
+    // something the browser is told once.
+    const builtAt = supabaseAdmin
+      .from('parcel_map_points').select('built_at').limit(1).maybeSingle();
+
+    // Fetched several at a time rather than one after another, like the
+    // pick-lists above: 32 sequential pages of a narrow table is still 32 round
+    // trips. Bounded at eight in flight, though -- all 32 at once is more than
+    // the connection pooler should be handed for one page load, and the gain
+    // over eight is small.
+    //
+    // Ordered by the key on every page. Without a stable order PostgREST is
+    // free to return a row twice and skip another, which on a map is a pin in
+    // the wrong place and a home missing from it.
+    const FIELDS = 'group_key,apn,address,zip,lat,lng,community,area,status,'
+      + 'seller_score,has_owner,has_phone,has_email,has_realscout,has_realgeeks,'
+      + 'has_mailchimp,has_mailchimp_open,rs_archived,mc_unsubscribed,mc_bounced,'
+      + 'nb_valid,nb_invalid,nb_catchall,nb_unknown,nb_disposable,nb_unchecked';
+    const rows = [];
+    for (let i = 0; i < starts.length; i += 8) {
+      const pages = await Promise.all(starts.slice(i, i + 8).map((from) => narrow(supabaseAdmin
+        .from('parcel_map_points').select(FIELDS))
+        .order('group_key', { ascending: true })
+        .range(from, from + pageSize - 1)));
+      const failed = pages.find((p) => p.error);
+      if (failed) {
+        return NextResponse.json({ error: failed.error.message, code: failed.error.code }, { status: 500 });
+      }
+      for (const p of pages) rows.push(...(p.data || []));
+    }
+    const { data: builtRow } = await builtAt;
+
+    // ---- the payload ----
+    //
+    // Arrays, not objects: the key names repeated 31,163 times are most of
+    // what a map response weighs. Communities become a dictionary and an index
+    // for the same reason -- 161 names instead of 31,163 copies of them.
+    const communities = [];
+    const communityIdx = new Map();
+    const idxOf = (name) => {
+      if (!name) return -1;
+      if (!communityIdx.has(name)) { communityIdx.set(name, communities.length); communities.push(name); }
+      return communityIdx.get(name);
+    };
+
+    // One integer per home instead of sixteen booleans. The browser reads it
+    // with the same bit names -- see FLAG in app/admin/map/page.js, which must
+    // stay in step with this list.
+    const flagsOf = (r) => (
+      (r.has_owner ? 1 : 0)
+      | (r.has_phone ? 2 : 0)
+      | (r.has_email ? 4 : 0)
+      | (r.has_realscout ? 8 : 0)
+      | (r.has_realgeeks ? 16 : 0)
+      | (r.has_mailchimp ? 32 : 0)
+      | (r.has_mailchimp_open ? 64 : 0)
+      | (r.rs_archived ? 128 : 0)
+      | (r.mc_unsubscribed ? 256 : 0)
+      | (r.mc_bounced ? 512 : 0)
+      | (r.nb_valid ? 1024 : 0)
+      | (r.nb_invalid ? 2048 : 0)
+      | (r.nb_catchall ? 4096 : 0)
+      | (r.nb_unknown ? 8192 : 0)
+      | (r.nb_disposable ? 16384 : 0)
+      | (r.nb_unchecked ? 32768 : 0)
+    );
+
+    const BUCKETS = ['home', 'realscout', 'optout', 'uploaded'];
+    // Five decimal places is about a metre. A pin is a house, not a doorway,
+    // and the sixth decimal costs 31,163 bytes to say nothing.
+    const round5 = (v) => Math.round(Number(v) * 1e5) / 1e5;
+
+    const points = [];
+    const missing = [];
+    const counts = { home: 0, realscout: 0, optout: 0, uploaded: 0 };
+    for (const r of rows) {
+      const bucket = Math.max(0, BUCKETS.indexOf(r.status || 'home'));
+      counts[BUCKETS[bucket]] += 1;
+      // A home with no coordinates is not dropped quietly: it is counted, and
+      // the first thousand are listed by name so they can be opened and fixed.
+      if (r.lat == null || r.lng == null) {
+        if (missing.length < 1000) {
+          missing.push({
+            apn: r.apn || null,
+            key: r.apn || r.group_key,
+            address: r.address || null,
+            zip: r.zip || null,
+            community: r.community || null,
+            status: BUCKETS[bucket],
+          });
+        }
+        continue;
+      }
+      points.push([
+        r.apn || r.group_key,
+        round5(r.lat),
+        round5(r.lng),
+        bucket,
+        r.seller_score == null ? null : r.seller_score,
+        idxOf(r.community),
+        flagsOf(r),
+        r.address || '',
+      ]);
+    }
+
+    return NextResponse.json({
+      // The order the arrays above are written in, so a reader of the JSON
+      // does not have to count commas to work out which field is which.
+      fields: ['apn', 'lat', 'lng', 'bucket', 'seller_score', 'community', 'flags', 'address'],
+      buckets: BUCKETS,
+      communities,
+      points,
+      counts,
+      // Said plainly rather than implied by a shorter list of pins.
+      total: rows.length,
+      plotted: points.length,
+      missing,
+      missing_count: rows.length - points.length,
+      // How old the pins are. The list is rebuilt with the flags after every
+      // import; a map that has not been rebuilt since the last upload should
+      // say so instead of looking current.
+      built_at: builtRow?.built_at || null,
+      capped: (count ?? 0) > MAP_CAP ? { cap: MAP_CAP, matched: count } : null,
+    });
+  }
+
   if (url.searchParams.get('options') === '1') {
     if (optionsCache.value && Date.now() - optionsCache.at < OPTIONS_TTL) {
       return NextResponse.json(optionsCache.value, { headers: { 'X-Options-Cache': 'hit' } });

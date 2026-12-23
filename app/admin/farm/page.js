@@ -1514,6 +1514,7 @@ export default function FarmPage() {
         <h1>Main Database</h1>
         <div className="f-headright">
           <a className="f-link" href="/admin">← Leads</a>
+          <a className="f-link" href="/admin/map">Map</a>
           <a className="f-link" href="/admin/comps">Comps</a>
           <a className="f-link" href="/admin/market-data">Off Market</a>
           <a className="f-link" href="/admin/realscout">RealScout</a>
@@ -1715,6 +1716,36 @@ function Table({ token }) {
   }, [token, filterParams, page, pageSize]);
 
   useEffect(() => { load(); }, [load]);
+
+  // ---- arriving with a home to open ----
+  //
+  // A pin on the Map view links here as /admin/farm?q=<apn>&open=<apn>: ?q=
+  // narrows to the one home, ?open= opens its panel so the click lands on the
+  // profile rather than on a one-row table the person then has to click again.
+  //
+  // Fires once, on the first page of rows that contains the asked-for home,
+  // and then clears itself off the URL -- otherwise pressing Search or turning
+  // a page would keep reopening the panel. Matched on the row key, the same
+  // way openSuggested matches: "6670 Kenmar" is a prefix of other addresses on
+  // the same street, so taking the first row would open the wrong house.
+  const openedRef = useRef(false);
+  useEffect(() => {
+    if (openedRef.current || loading || typeof window === 'undefined') return;
+    const wanted = new URLSearchParams(window.location.search).get('open');
+    if (!wanted) { openedRef.current = true; return; }
+    const row = rows.find((r) => r.apn === wanted || r.key === wanted);
+    openedRef.current = true;
+    if (!row) {
+      // The search has finished and the home is not in it. Said out loud
+      // rather than leaving the link looking as though it did nothing.
+      setErr('That home was linked to but is not in this search. It may have no APN, or sit outside the farm.');
+      return;
+    }
+    setDetail(row);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('open');
+    window.history.replaceState({}, '', url);
+  }, [rows, loading]);
 
   // The pick-lists are wanted the moment the filter bar is touched, and
   // building them is the slowest thing this page asks for. Started as soon as
