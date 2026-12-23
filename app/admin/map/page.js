@@ -78,6 +78,11 @@ const BUCKET_BY_KEY = Object.fromEntries(BUCKETS.map((b) => [b.key, b]));
 
 // Which bit of the flags integer is which. Must stay in step with flagsOf() in
 // app/api/farm/route.js -- they are two halves of one wire format.
+// The farm is these four ZIPs and has been since it was built. They are a
+// fixed list rather than something read from the data, so the ticks are the
+// same four in the same order however the pins come back.
+const FARM_ZIPS = ['92130', '92067', '92014', '92091'];
+
 const FLAG = {
   has_owner: 1,
   has_phone: 2,
@@ -169,6 +174,10 @@ function MapView({ token, email }) {
   const [scoreBand, setScoreBand] = useState('');
   const [nb, setNb] = useState([]);                     // chosen verdict keys, ORed
   const [opener, setOpener] = useState('');             // '' | 'yes' | 'no'
+  const [menuOpen, setMenuOpen] = useState(false);
+  // 92130 alone to begin with, as Sez asked. The other three are a tick away,
+  // and the pins for all four are already loaded, so ticking one costs nothing.
+  const [zipsOn, setZipsOn] = useState(['92130']);
   const [selected, setSelected] = useState(null);       // the home whose card is open
   // The home profile, opened over the map. The map holds only eight fields a
   // pin needs, so the row the profile wants is fetched when it opens -- the
@@ -197,6 +206,7 @@ function MapView({ token, email }) {
 
   const points = data?.points || null;
   const communityNames = data?.communities || [];
+  const zipNames = data?.zips || [];
 
   // ---- the filters, applied over the loaded array ----
   //
@@ -226,12 +236,24 @@ function MapView({ token, email }) {
         if (i >= 0) commSet.add(i);
       }
     }
+    // The same index trick as communities: the ticked ZIPs become a set of
+    // indexes into the payload's ZIP list, so the test is an integer lookup.
+    // An empty set would hide every pin, which is why none ticked means all.
+    let zipSet = null;
+    if (zipsOn.length && zipsOn.length < FARM_ZIPS.length) {
+      zipSet = new Set();
+      for (const z of zipsOn) {
+        const i = zipNames.indexOf(z);
+        if (i >= 0) zipSet.add(i);
+      }
+    }
     const nbMask = nb.reduce((m, k) => m | (FLAG[k] || 0), 0);
     const wantNoScore = scoreBand === 'none';
     const scoreMin = wantNoScore || !scoreBand ? null : Number(scoreBand);
     return (p) => {
       if (skip !== 'bucket' && !bucketOn[p[3]]) return false;
       if (skip !== 'community' && commSet && !commSet.has(p[5])) return false;
+      if (skip !== 'zip' && zipSet && !zipSet.has(p[8])) return false;
       // A score of 0 is a judgement and no score is the absence of one, so
       // "No score" is its own answer and is never swept into a band.
       if (wantNoScore) { if (p[4] != null) return false; }
@@ -243,7 +265,7 @@ function MapView({ token, email }) {
       if (opener === 'no' && (p[6] & FLAG.has_mailchimp_open)) return false;
       return true;
     };
-  }, [communityNames, on, communities, scoreBand, nb, opener]);
+  }, [communityNames, on, communities, zipsOn, zipNames, scoreBand, nb, opener]);
 
   const filtered = useMemo(() => {
     if (!points) return [];
@@ -312,6 +334,10 @@ function MapView({ token, email }) {
     }
   }, [token]);
 
+  const toggleZip = (z) => setZipsOn((cur) => (
+    cur.includes(z) ? cur.filter((x) => x !== z) : [...cur, z]
+  ));
+
   // Opening a home from the search box or the list: centre on it and show its
   // card. A home with no coordinates cannot be centred on, and says so rather
   // than silently doing nothing.
@@ -325,7 +351,7 @@ function MapView({ token, email }) {
         : { apn, address: null, notHere: true });
       return;
     }
-    setSelected(pointToHome(p, communityNames));
+    setSelected(pointToHome(p, communityNames, zipNames));
     if (flyToRef.current) flyToRef.current(p[1], p[2]);
   }, [points, communityNames, data]);
 
@@ -341,22 +367,50 @@ function MapView({ token, email }) {
     <div className="mp-shell">
       <aside className="mp-side">
         <div className="mp-head">
-          <h1>Map</h1>
+          <button className={'mp-burger' + (menuOpen ? ' on' : '')} id="mp-burger"
+            aria-expanded={menuOpen} aria-controls="mp-menu"
+            aria-label={menuOpen ? 'Close the menu' : 'Open the menu'}
+            onClick={() => setMenuOpen((o) => !o)}>
+            <span /><span /><span />
+          </button>
           <button className="mp-reload" onClick={load} disabled={loading}
             title="Read the pins again. The stored list is rebuilt after every import; this re-reads it.">
             {loading ? '…' : '↻'}
           </button>
         </div>
-        <nav className="mp-nav">
-          <a href="/admin/farm">Main Database</a>
-          <a className="on" aria-current="page" href="/admin/map">MB Map</a>
-          <a href="/admin/market-data">Off Market</a>
-          <a href="/admin/realscout">RealScout</a>
-          <a href="/admin/realgeeks">Real Geeks</a>
-          <a href="/admin/comps">Comps</a>
-          <a href="/admin">Leads</a>
-        </nav>
-        <p className="mp-me">{email}</p>
+
+        {/* The links are the same seven as everywhere else, this page
+            included, so the menu says where you are rather than leaving a
+            gap where this page should be. */}
+        {menuOpen && (
+          <nav className="mp-nav" id="mp-menu">
+            <a href="/admin/farm">Main Database</a>
+            <a className="on" aria-current="page" href="/admin/map">MB Map</a>
+            <a href="/admin/market-data">Off Market</a>
+            <a href="/admin/realscout">RealScout</a>
+            <a href="/admin/realgeeks">Real Geeks</a>
+            <a href="/admin/comps">Comps</a>
+            <a href="/admin">Leads</a>
+            <span className="mp-menume">{email}</span>
+          </nav>
+        )}
+
+        {/* Under the menu button, as asked. The pins for all four ZIPs are
+            already in the browser, so a tick filters rather than refetches. */}
+        <div className="mp-zips">
+          {FARM_ZIPS.map((z) => {
+            const ticked = zipsOn.includes(z);
+            return (
+              <label key={z} className={'mp-ziptick' + (ticked ? ' on' : '')}>
+                <input type="checkbox" checked={ticked} onChange={() => toggleZip(z)} />
+                {z}
+              </label>
+            );
+          })}
+          {zipsOn.length === 0 && (
+            <span className="mp-zipsall" title="No ZIP ticked, so none is being used to narrow the pins.">all four</span>
+          )}
+        </div>
 
         <SearchBox token={token} onPick={openHome} />
 
@@ -494,7 +548,7 @@ function MapView({ token, email }) {
               </label>
             </section>
 
-            <ResultList points={filtered} communityNames={communityNames}
+            <ResultList points={filtered} communityNames={communityNames} zipNames={zipNames}
               selectedApn={selected?.apn} onPick={openHome} />
 
             <p className="mp-built">
@@ -506,7 +560,8 @@ function MapView({ token, email }) {
       </aside>
 
       <main className="mp-mapwrap">
-        <GoogleMap points={filtered} communityNames={communityNames} onOpenProfile={openProfile}
+        <GoogleMap points={filtered} communityNames={communityNames} zipNames={zipNames}
+          onOpenProfile={openProfile}
           selected={selected} onSelect={setSelected} flyToRef={flyToRef} />
       </main>
 
@@ -542,7 +597,7 @@ function MapView({ token, email }) {
 }
 
 // A point array as the card and the list want it.
-function pointToHome(p, communityNames) {
+function pointToHome(p, communityNames, zipNames) {
   return {
     apn: p[0],
     lat: p[1],
@@ -552,6 +607,7 @@ function pointToHome(p, communityNames) {
     community: p[5] >= 0 ? communityNames[p[5]] : null,
     flags: p[6],
     address: p[7],
+    zip: p[8] >= 0 ? (zipNames || [])[p[8]] : null,
   };
 }
 
@@ -630,7 +686,7 @@ function SearchBox({ token, onPick }) {
 // Shows the first 300 of whatever is filtered. Not a scroll of 31,163 rows:
 // the list is for reading what a filter selected and stepping through it, and
 // a browser asked to lay out thirty thousand rows stops being a browser.
-function ResultList({ points, communityNames, selectedApn, onPick }) {
+function ResultList({ points, communityNames, zipNames, selectedApn, onPick }) {
   const CAP = 300;
   const shown = points.slice(0, CAP);
   return (
@@ -639,7 +695,7 @@ function ResultList({ points, communityNames, selectedApn, onPick }) {
       {points.length === 0 && <p className="mp-dim">Nothing matches these filters.</p>}
       <ul className="mp-list">
         {shown.map((p) => {
-          const h = pointToHome(p, communityNames);
+          const h = pointToHome(p, communityNames, zipNames);
           return (
             <li key={h.apn} className={h.apn === selectedApn ? 'on' : ''}>
               <button onClick={() => onPick(h.apn)}>
@@ -723,7 +779,7 @@ function MultiSelect({ label, placeholder, options, selected, onChange, note, by
 }
 
 // ===== the map =====
-function GoogleMap({ points, communityNames, selected, onSelect, flyToRef, onOpenProfile }) {
+function GoogleMap({ points, communityNames, zipNames, selected, onSelect, flyToRef, onOpenProfile }) {
   const hostRef = useRef(null);
   const mapRef = useRef(null);
   const infoRef = useRef(null);
@@ -908,7 +964,7 @@ function GoogleMap({ points, communityNames, selected, onSelect, flyToRef, onOpe
         m.setLabel(null);
         m.setTitle(p[7] || fmtApn(p[0]));
         m.setZIndex(p[3] === 2 ? 3 : 2);   // an opt-out is never hidden under a neighbour
-        m.set('payload', { kind: 'home', home: pointToHome(p, communityNames) });
+        m.set('payload', { kind: 'home', home: pointToHome(p, communityNames, zipNames) });
       } else {
         // The colour of whichever list most of the cell's homes are on. Said
         // in the legend, because a cluster cannot be four colours at once.
@@ -1074,10 +1130,37 @@ const css = `
   .mp-mapfail code { background: #eef2f4; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
 
   .mp-head { display: flex; align-items: center; justify-content: space-between; }
-  .mp-head h1 { font-size: 22px; margin: 0; }
+
+  /* The three-line button. Three spans rather than an icon font or an SVG,
+     so it needs nothing loaded and turns into a cross when the menu is open. */
+  .mp-burger { display: inline-flex; flex-direction: column; justify-content: center; gap: 5px;
+    width: 38px; height: 34px; padding: 0 8px; border: 1px solid #d3dade; border-radius: 8px;
+    background: #fff; cursor: pointer; }
+  .mp-burger span { display: block; height: 2px; background: #42535c; border-radius: 2px;
+    transition: transform .15s ease, opacity .15s ease; }
+  .mp-burger:hover { border-color: #aab6bc; }
+  .mp-burger.on { background: #eef2f4; border-color: #aab6bc; }
+  .mp-burger.on span:nth-child(1) { transform: translateY(7px) rotate(45deg); }
+  .mp-burger.on span:nth-child(2) { opacity: 0; }
+  .mp-burger.on span:nth-child(3) { transform: translateY(-7px) rotate(-45deg); }
+
+  .mp-menume { font-size: 12px; color: #6a7a82; }
+
+  /* The ZIP ticks sit right under the button. They read as one row of four
+     rather than four loose checkboxes. */
+  .mp-zips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0 12px; }
+  .mp-ziptick { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px;
+    border: 1px solid #d3dade; border-radius: 999px; background: #fff; font-size: 13px;
+    color: #42535c; cursor: pointer; user-select: none; }
+  .mp-ziptick:hover { border-color: #aab6bc; }
+  .mp-ziptick.on { border-color: #296190; background: #eef5fa; color: #1a2630; font-weight: 600; }
+  .mp-ziptick input { margin: 0; cursor: pointer; }
+  .mp-zipsall { font-size: 12px; color: #6a7a82; }
   .mp-reload { border: 1px solid #d3dade; background: #fff; border-radius: 7px; width: 30px; height: 30px; font-size: 15px; cursor: pointer; color: #296190; }
   .mp-reload:disabled { opacity: .5; cursor: default; }
-  .mp-nav { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
+  .mp-nav { display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    margin-top: 8px; padding: 10px 12px; border: 1px solid #e3e8ea; border-radius: 10px;
+    background: #fbfcfc; }
   .mp-nav a { color: #296190; text-decoration: none; font-size: 13px; }
   .mp-nav a:hover { text-decoration: underline; }
   .mp-nav a.on { color: #1a2630; font-weight: 700; cursor: default; }
@@ -1095,7 +1178,6 @@ const css = `
   .mp-profilecard p { margin: 0 0 10px; }
   .mp-profileerr { color: #8a2020; }
   .mp-nav a.on:hover { text-decoration: none; }
-  .mp-me { font-size: 12px; color: #6a7a82; margin: 4px 0 12px; }
 
   .mp-dim { color: #6a7a82; font-size: 13px; }
   .mp-err { color: #8a2020; font-size: 13px; background: #fdf0f0; border: 1px solid #e6c4c4; border-radius: 8px; padding: 8px 10px; }

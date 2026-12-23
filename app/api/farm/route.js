@@ -878,6 +878,17 @@ export async function GET(request) {
       return communityIdx.get(name);
     };
 
+    // The ZIP goes out the same way, as an index into a list of four strings.
+    // The map filters by ZIP in the browser, so it needs the ZIP on the pin;
+    // sending the string itself would repeat one of four values 31,163 times.
+    const zips = [];
+    const zipIdx = new Map();
+    const zipOf = (z) => {
+      if (!z) return -1;
+      if (!zipIdx.has(z)) { zipIdx.set(z, zips.length); zips.push(z); }
+      return zipIdx.get(z);
+    };
+
     // One integer per home instead of sixteen booleans. The browser reads it
     // with the same bit names -- see FLAG in app/admin/map/page.js, which must
     // stay in step with this list.
@@ -935,15 +946,17 @@ export async function GET(request) {
         idxOf(r.community),
         flagsOf(r),
         r.address || '',
+        zipOf(r.zip),
       ]);
     }
 
     return NextResponse.json({
       // The order the arrays above are written in, so a reader of the JSON
       // does not have to count commas to work out which field is which.
-      fields: ['apn', 'lat', 'lng', 'bucket', 'seller_score', 'community', 'flags', 'address'],
+      fields: ['apn', 'lat', 'lng', 'bucket', 'seller_score', 'community', 'flags', 'address', 'zip'],
       buckets: BUCKETS,
       communities,
+      zips,
       points,
       counts,
       // Said plainly rather than implied by a shorter list of pins.
