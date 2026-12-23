@@ -33,12 +33,28 @@
 //            address points, then the MLS. Street AND ZIP or nothing: one
 //            street name can exist in two cities, and a wrong pairing puts
 //            the wrong person on a parcel.
-//   email    the member's email found in farm.owner_contacts -- "this member
-//            is on record as an owner of this home". Catches the absentee
-//            owner whose own address is somewhere else entirely.
+//   email    the member's email found against a home in ANY record that ties
+//            an email to an APN -- "this member is on record as an owner of
+//            this home". Catches the absentee owner whose own address is
+//            somewhere else entirely. Four sources, in the order they are
+//            trusted: owner emails from title, owner emails from PropStream,
+//            a RealScout contact or home value alert, a Real Geeks lead.
+//            Reading only the first of those is what made the 22 December run
+//            miss PropStream's 5,376 owner emails -- they landed in the same
+//            table sixteen hours after the match ran.
 //
 // Both rules can fire for one member, and that is a true answer rather than a
 // conflict: they live in one home and own two others.
+//
+// Then the sale check. A tie says where somebody was, and a house outlives
+// that: the seller who moved out in 2024 still has 123 Main St in Mailchimp,
+// and matching on it ties them to a home that is now somebody else's. So
+// every tie carries the last date we have any evidence for it --
+// LAST_CHANGED for an address, the load date of the owner record for an email
+// -- and if the MLS has the home closing a sale AFTER that date, the tie is
+// flagged past_owner. Sez's rule is mark, never delete: the row stays, and
+// whoever picks people to write to leaves the flagged ones out. His MLS data
+// is the authority here, over PropStream's idea of who owns the place.
 //
 // Re-runnable. Everything from the named export date is replaced, so a fresh
 // export corrects what the last one said rather than piling up beside it.
@@ -93,6 +109,18 @@ const chunked = (arr, n = 200) => {
   return out;
 };
 
+// Mailchimp writes "2024-03-05 14:22:01"; anything unparseable is no date at
+// all rather than a guess, because a wrong date here either flags a current
+// owner as gone or lets a past one through.
+function asDate(v) {
+  const s = String(v || '').trim();
+  if (!s) return null;
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return m[0];
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
+}
+
 async function resolveApnsByAddress(addressKeys) {
   const found = new Map();
   const sources = { sangis: 0, mls: 0 };
@@ -111,7 +139,9 @@ async function resolveApnsByAddress(addressKeys) {
     }
     for (const r of data || []) {
       const apn = apnKey(r.apn);
-      if (apn && r.address_key && !found.has(r.address_key)) { found.set(r.address_key, apn); sources.sangis++; }
+      if (apn && r.address_key && !found.has(r.address_key)) {
+        found.set(r.address_key, { apn, via: 'county address points' }); sources.sangis++;
+      }
     }
   }
 
@@ -123,7 +153,9 @@ async function resolveApnsByAddress(addressKeys) {
     if (error) break;
     for (const r of data || []) {
       const apn = apnKey(r.apn_normalized);
-      if (apn && r.address_key && !found.has(r.address_key)) { found.set(r.address_key, apn); sources.mls++; }
+      if (apn && r.address_key && !found.has(r.address_key)) {
+        found.set(r.address_key, { apn, via: 'MLS address' }); sources.mls++;
+      }
     }
   }
   return { found, sources, note };
@@ -148,7 +180,12 @@ async function resolveApnsByAddress(addressKeys) {
       const leid = (r.LEID || r.EUID || '').toString().trim();
       const email = (r['Email Address'] || '').toString().trim().toLowerCase();
       if (!leid && !email) continue;
-      members.push({ leid: leid || 'email:' + email, email, address: r.Address || '', status });
+      // The latest of the three dates Mailchimp keeps. LAST_CHANGED is the
+      // one that matters: it is the most recent sign the member still stands
+      // behind what is on the record, the address included.
+      const seenOn = [r.LAST_CHANGED, r.DATE_ADDED, r.OPTIN_TIME, r.CONFIRM_TIME]
+        .map(asDate).filter(Boolean).sort().pop() || null;
+      members.push({ leid: leid || 'email:' + email, email, address: r.Address || '', status, seenOn });
     }
     console.log(`  ${status.padEnd(12)} ${parsed.data.length} rows from ${file}`);
   }
@@ -170,34 +207,174 @@ async function resolveApnsByAddress(addressKeys) {
 
   const rows = [];
   const statusOf = new Map(members.map((m) => [m.leid, m.status]));
+  const seenOf = new Map(members.map((m) => [m.leid, m.seenOn]));
+  const emailOf = new Map(members.map((m) => [m.leid, m.email || null]));
   for (const [leid, key] of keyByMember) {
-    const apn = found.get(key);
-    if (apn) rows.push({ apn, member_leid: leid, method: 'address', status: statusOf.get(leid), matched_on: key, exported_on: exportedOn });
+    const hit = found.get(key);
+    if (hit) rows.push({ apn: hit.apn, member_leid: leid, method: 'address', status: statusOf.get(leid),
+      matched_on: key, exported_on: exportedOn, member_email: emailOf.get(leid) || null,
+      match_source: hit.via, evidence_on: seenOf.get(leid) || null });
   }
   const addressMatches = rows.length;
 
   // ---- by email ----
+  // Every record that ties an email to an APN, strongest first. A later
+  // source never overwrites an earlier one for the same email+home: the deed
+  // beats a lead form. Each tie keeps the date its evidence is as of, which
+  // is what the sale check below is measured against.
   const byEmail = new Map();
+  const perSource = {};
+  const addTie = (email, apn, src, on) => {
+    const e = (email || '').trim().toLowerCase();
+    const a = apnKey(apn);
+    if (!e || !a) return;
+    if (!byEmail.has(e)) byEmail.set(e, new Map());
+    const homes = byEmail.get(e);
+    if (homes.has(a)) return;
+    homes.set(a, { src, on: on || null });
+    perSource[src] = (perSource[src] || 0) + 1;
+  };
+
+  // 1 + 2. Owner emails, from title and from PropStream. One table, but the
+  // source column tells them apart and Sez treats title as the deed record.
+  for (const want of ['title', 'propstream']) {
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await farm.from('owner_contacts')
+        .select('apn,value,source,created_at')
+        .eq('kind', 'email').eq('source', want)
+        .order('id', { ascending: true }).range(from, from + 999);
+      if (error) { console.error(`Owner email lookup (${want}) failed: ` + error.message); break; }
+      for (const r of data || []) {
+        addTie(r.value, r.apn, 'owner email (' + want + ')', asDate(r.created_at));
+      }
+      if (!data || data.length < 1000) break;
+    }
+  }
+  // Any owner email whose source is neither of those still counts.
   for (let from = 0; ; from += 1000) {
-    const { data, error } = await farm.from('owner_contacts').select('apn,value')
-      .eq('kind', 'email').order('id', { ascending: true }).range(from, from + 999);
-    if (error) { console.error('Owner email lookup failed: ' + error.message); break; }
+    const { data, error } = await farm.from('owner_contacts')
+      .select('apn,value,source,created_at').eq('kind', 'email')
+      .not('source', 'in', '("title","propstream")')
+      .order('id', { ascending: true }).range(from, from + 999);
+    if (error) break;
     for (const r of data || []) {
-      const e = (r.value || '').trim().toLowerCase();
-      const a = apnKey(r.apn);
-      if (!e || !a) continue;
-      if (!byEmail.has(e)) byEmail.set(e, new Set());
-      byEmail.get(e).add(a);
+      addTie(r.value, r.apn, 'owner email (' + (r.source || 'other') + ')', asDate(r.created_at));
     }
     if (!data || data.length < 1000) break;
   }
+
+  // 3. A RealScout contact or a Real Geeks lead already matched to a parcel.
+  const leadEmail = new Map();
+  for (const [tbl, src] of [['realscout_contacts', 'realscout'], ['realgeeks_leads', 'realgeeks']]) {
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await sb.from(tbl).select('id,email')
+        .order('id', { ascending: true }).range(from, from + 999);
+      if (error) { console.error(`${tbl} lookup failed: ` + error.message); break; }
+      for (const r of data || []) if (r.email) leadEmail.set(src + '|' + r.id, r.email);
+      if (!data || data.length < 1000) break;
+    }
+  }
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await sb.from('lead_parcel_matches')
+      .select('source,lead_id,apn,matched_at').order('apn', { ascending: true }).range(from, from + 999);
+    if (error) { console.error('lead_parcel_matches lookup failed: ' + error.message); break; }
+    for (const r of data || []) {
+      const e = leadEmail.get(r.source + '|' + r.lead_id);
+      // matched_at is when WE tied them, not when they signed up -- the
+      // honest date for this evidence, and the cautious one: a recent date
+      // flags fewer people as gone.
+      if (e) addTie(e, r.apn, r.source === 'realgeeks' ? 'Real Geeks lead' : 'RealScout contact', asDate(r.matched_at));
+    }
+    if (!data || data.length < 1000) break;
+  }
+
+  // 4. A RealScout home value alert names the home outright.
+  const rsContactEmail = new Map();
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await sb.from('realscout_contacts').select('id,email')
+      .order('id', { ascending: true }).range(from, from + 999);
+    if (error) break;
+    for (const r of data || []) if (r.email) rsContactEmail.set(String(r.id), r.email);
+    if (!data || data.length < 1000) break;
+  }
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await sb.from('realscout_home_value_alerts')
+      .select('contact_id,resolved_apn,rs_created_at').not('resolved_apn', 'is', null)
+      .order('id', { ascending: true }).range(from, from + 999);
+    if (error) { console.error('home value alert lookup failed: ' + error.message); break; }
+    for (const r of data || []) {
+      const e = rsContactEmail.get(String(r.contact_id));
+      if (e) addTie(e, r.resolved_apn, 'RealScout home value alert', asDate(r.rs_created_at));
+    }
+    if (!data || data.length < 1000) break;
+  }
+
   let emailMatches = 0;
   for (const m of members) {
     if (!m.email) continue;
-    for (const apn of byEmail.get(m.email) || []) {
-      rows.push({ apn, member_leid: m.leid, method: 'email', status: m.status, matched_on: m.email, exported_on: exportedOn });
+    for (const [apn, tie] of byEmail.get(m.email) || []) {
+      rows.push({ apn, member_leid: m.leid, method: 'email', status: m.status,
+        matched_on: m.email, exported_on: exportedOn, member_email: m.email,
+        match_source: tie.src, evidence_on: tie.on });
       emailMatches++;
     }
+  }
+
+  // ---- did the house sell out from under the tie? ----
+  // Sez's MLS is the authority on who sold what and when -- over PropStream,
+  // over title, over the address somebody typed into Mailchimp years ago.
+  const soldByApn = new Map();
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await sb.from('mls_listings')
+      .select('apn_normalized,close_date').eq('status_normalized', 'sold')
+      .not('close_date', 'is', null).not('apn_normalized', 'is', null)
+      .order('close_date', { ascending: true }).range(from, from + 999);
+    if (error) { console.error('MLS sale lookup failed: ' + error.message); break; }
+    for (const r of data || []) {
+      const a = apnKey(r.apn_normalized);
+      const d = asDate(r.close_date);
+      // Ordered ascending, so the last one written per home is the latest
+      // sale -- the only one that can supersede anything.
+      if (a && d) soldByApn.set(a, d);
+    }
+    if (!data || data.length < 1000) break;
+  }
+
+  // Judged per person-and-home, not per row. A member can be tied to one home
+  // twice -- by the address they typed into Mailchimp in 2019, and by being
+  // on the deed in the title load of last month -- and the question "have
+  // they gone?" has one answer for the pair, measured against the LATEST
+  // thing we know. Judging each row alone got this wrong 56 times: it read
+  // the 2019 address, saw a sale after it, and called a current owner a past
+  // one. The sale was them buying the place.
+  const bestEvidence = new Map();
+  for (const r of rows) {
+    if (!r.evidence_on) continue;
+    const k = r.apn + '|' + r.member_leid;
+    const cur = bestEvidence.get(k);
+    if (!cur || r.evidence_on > cur) bestEvidence.set(k, r.evidence_on);
+  }
+
+  let flagged = 0;
+  let noEvidenceDate = 0;
+  let rescued = 0;
+  for (const r of rows) {
+    const sold = soldByApn.get(r.apn);
+    r.sold_on = sold || null;
+    if (!sold) { r.past_owner = false; continue; }
+    const latest = bestEvidence.get(r.apn + '|' + r.member_leid);
+    if (!latest) {
+      // No date to measure against, so no claim either way. Left unflagged
+      // on purpose: flagging on a missing date would quietly drop people we
+      // simply know less about.
+      noEvidenceDate++; r.past_owner = false; continue;
+    }
+    r.past_owner = sold > latest;
+    if (r.past_owner) flagged++;
+    else if (r.evidence_on && sold > r.evidence_on) rescued++;
+  }
+  if (rescued) {
+    console.log(`\n  ties this row's own date called past owners, kept by a later record: ${rescued}`);
   }
 
   // One member can appear in two files only if Mailchimp changed their status
@@ -215,9 +392,16 @@ async function resolveApnsByAddress(addressKeys) {
   const parcels = new Set(unique.map((r) => r.apn));
   console.log(`\n  members with a usable address   ${withAddress}`);
   console.log(`  matched by address              ${addressMatches}  (county points ${sources.sangis}, MLS ${sources.mls})`);
-  console.log(`  matched by email                ${emailMatches}  (owner emails on file ${byEmail.size})`);
+  console.log(`  matched by email                ${emailMatches}  (emails tied to a home ${byEmail.size})`);
+  for (const [src, n] of Object.entries(perSource).sort((a, b) => b[1] - a[1])) {
+    console.log(`      ${src.padEnd(32)} ${n}`);
+  }
   if (dupes) console.log(`  duplicate rows dropped          ${dupes}`);
   console.log(`  parcels with a member           ${parcels.size}`);
+  const flaggedKept = unique.filter((r) => r.past_owner).length;
+  console.log(`\n  homes with a recorded sale      ${soldByApn.size}`);
+  console.log(`  ties flagged as a past owner    ${flaggedKept}  (sold after the last evidence; kept, not deleted)`);
+  if (noEvidenceDate) console.log(`  ties with no date to judge on   ${noEvidenceDate}  (left unflagged)`);
 
   if (dryRun) { console.log('\n--dry-run: nothing written.'); return; }
 

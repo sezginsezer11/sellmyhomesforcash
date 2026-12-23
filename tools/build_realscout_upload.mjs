@@ -212,6 +212,19 @@ const main = async () => {
     (await page(pub, 'realscout_covered_parcels', 'apn', 'apn')).map((r) => r.apn));
   console.log('  ' + rsCovered.size + ' homes already have a RealScout contact or alert');
 
+  // People the MLS says sold the house. parcel_mailchimp_members.past_owner
+  // is set when a home closed a sale AFTER the last date we have any evidence
+  // the person belonged there -- typically a Mailchimp address last touched
+  // in 2019 against a sale in 2026. Writing to them as the owner is writing
+  // to the wrong person about somebody else's home, and it is the kind of
+  // mistake a recipient remembers.
+  const pastOwners = new Set();
+  for (const r of await page(pub, 'parcel_mailchimp_members', 'apn,member_email',
+    'apn', (q) => q.eq('past_owner', true).not('member_email', 'is', null))) {
+    if (r.apn && r.member_email) pastOwners.add(r.apn + '|' + foldEmail(r.member_email));
+  }
+  console.log('  ' + pastOwners.size + ' people the MLS says have sold that home');
+
   console.log('Reading who already said no...');
   const goneByApn = new Map();
   const addGone = (apn, email) => {
@@ -314,6 +327,7 @@ const main = async () => {
   let alreadyGone = 0;
   let alreadyOnRealscout = 0;
   let alreadyUploaded = 0;
+  let soldUp = 0;
   let onDoNotUpload = 0;
   const bySource = {};
 
@@ -390,6 +404,13 @@ const main = async () => {
       onDoNotUpload += 1;
       unnamed.push({ ...row, name_source: (source || 'no dependable name')
         + ' — on the do-not-upload list (' + supp + ')' });
+      continue;
+    }
+
+    if (c.apn && pastOwners.has(c.apn + '|' + foldEmail(c.email))) {
+      soldUp += 1;
+      unnamed.push({ ...row, name_source: (source || 'no dependable name')
+        + ' — the MLS has this home selling after the last sign they lived there' });
       continue;
     }
 
@@ -613,6 +634,7 @@ const main = async () => {
   console.log('\nAlready uploaded to RealScout, held back: ' + alreadyUploaded);
   console.log('On the do-not-upload list, held back: ' + onDoNotUpload);
   console.log('Home already reached by RealScout, held back: ' + alreadyOnRealscout);
+  console.log('Sold the home after we last saw them there, held back: ' + soldUp);
   console.log('Same person as one who already said no, held back: ' + alreadyGone);
   console.log('One person on their home twice, second address held back: ' + dropped.length);
   console.log('\nREADY TO UPLOAD, with a name: ' + named.length);
