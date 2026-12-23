@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment, useState, useEffect, useRef, useCallback } from 'react';
+import { Fragment, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { supabaseBrowser } from '../../../lib/supabase-browser';
 // The home profile lives in its own file because the Map view opens it too.
 import { ParcelDetail, ParcelDetailRow, ParcelProfileStyle } from '../../../components/admin/ParcelProfile';
@@ -100,6 +100,10 @@ const EMPTY = {
 // the filter he named, and it costs nothing.
 // "Clear all" on the chip empties it completely.
 const DEFAULT_FILTERS = { ...EMPTY, zip: '92130', mapped: ['Sterling'] };
+
+// The farm is these four and only these four, so the ZIP filter is four tick
+// boxes. A ZIP typed by hand was a filter that could silently match nothing.
+const FARM_ZIPS = ['92130', '92067', '92014', '92091'];
 
 // "Has a lead" is a fixed little list rather than something fetched: there are
 // only ever these answers, and asking the server for them would be a round trip
@@ -914,6 +918,55 @@ function Table({ token }) {
   // it -- carrying them over is how a mail drop ends up with addresses nobody
   // meant to include.
   const freshSearch = () => { setPage(0); setOpen(null); setPicked(new Map()); setMailNote(''); };
+
+  // ---- live results ----
+  //
+  // There is no Search button. Any change to a filter is applied after a pause,
+  // so typing "1200000" into a price box fires one query and not seven. The
+  // first render is skipped, or the page would search twice on arrival, and a
+  // draft that already matches what is applied is skipped too -- Reset, Show
+  // all and the presets set both at once, and without this each would search a
+  // second time a third of a second later.
+  const liveRef = useRef(false);
+  useEffect(() => {
+    if (!liveRef.current) { liveRef.current = true; return; }
+    if (JSON.stringify(draft) === JSON.stringify(applied)) return;
+    const t = setTimeout(() => { setApplied(draft); freshSearch(); }, 350);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, applied]);
+
+  // ---- the four ZIPs the farm is ----
+  //
+  // Tick boxes rather than a box to type in: there are four, they never change,
+  // and typing one was a chance to typo a filter that silently matches nothing.
+  const zipList = (v) => (v || '').split(/[,\s]+/).map((x) => x.trim()).filter(Boolean);
+  const toggleZip = (z) => setDraft((d) => {
+    const have = zipList(d.zip);
+    return { ...d, zip: (have.includes(z) ? have.filter((x) => x !== z) : [...have, z]).join(', ') };
+  });
+
+  // ---- saved searches ----
+  //
+  // Both are spelled out in the filters they stand for rather than being a
+  // query of their own, so the chips show exactly what they asked for and any
+  // one of them can be taken off afterwards.
+  //
+  // "Batch ready" leans on the three do-not-add blocks being filters here:
+  // not in RealScout yet, and not archived, unsubscribed or bounced. Those read
+  // live, so somebody who opted out this morning is out of this list this
+  // afternoon. 9,858 homes match it today.
+  const PRESETS = [
+    { name: 'RealScout batch ready',
+      title: 'Has an email NeverBounce called valid, is not on RealScout yet, and is not archived, '
+        + 'unsubscribed or bounced. The builder checks the blocks again before a batch goes up.',
+      filters: { ...EMPTY, contacts: ['email'], nb: ['valid'],
+        leads: ['-realscout', '-rs_archived', '-mc_unsubscribed', '-mc_bounced'] } },
+    { name: 'PHR Mailchimp openers',
+      title: 'Pacific Highlands Ranch, where somebody has opened a Mailchimp email at least once. '
+        + '382 homes today.',
+      filters: { ...EMPTY, areas: ['Pacific Highlands Ranch'], leads: ['mailchimp_open'] } },
+  ];
   const submit = (e) => { if (e) e.preventDefault(); setApplied(draft); freshSearch(); };
   const apply = (next) => { setDraft(next); setApplied(next); freshSearch(); };
   const reset = () => apply(DEFAULT_FILTERS);
@@ -930,13 +983,98 @@ function Table({ token }) {
       : []),
   ];
 
-  // scoreMin and scoreMax are left out on purpose: they are the Custom band's
-  // own two boxes, and scoreBand already counts that choice. Counting all
-  // three would report "3 filters on" for one filter.
-  const activeCount = Object.keys(EMPTY).filter((k) => {
+  // ---- one chip per thing that is narrowing the rows ----
+  //
+  // Built from `applied`, not from the draft: a chip has to describe the rows
+  // on screen, not what is half-typed in a box. Taking one off patches the
+  // draft and applies it in the same breath, so the count moves at once.
+  //
+  // A filter that holds a list gets a chip each, because that is how they come
+  // off -- "Sterling and Torrey Hills" is two decisions, not one.
+  const chips = useMemo(() => {
+    const out = [];
+    const drop = (patch) => () => apply({ ...draft, ...patch });
+    const labelOf = (options, v) => {
+      const hit = options.find((o) => (Array.isArray(o) ? o[0] : o.value) === v);
+      return hit ? (Array.isArray(hit) ? hit[1] : hit.label) : v;
+    };
+    const listChip = (key, options, value) => {
+      (applied[key] || []).forEach((v) => out.push({
+        id: key + ':' + v,
+        label: options ? labelOf(options, v) : v,
+        clear: drop({ [key]: (applied[key] || []).filter((x) => x !== v) }),
+      }));
+      void value;
+    };
+
+    if (applied.q) out.push({ id: 'q', label: `“${applied.q}”`, clear: drop({ q: '' }) });
+    if (applied.community) out.push({ id: 'community', label: `MLS text: ${applied.community}`, clear: drop({ community: '' }) });
+    listChip('mapped', null);
+    listChip('areas', null);
+    listChip('elementary', null);
+    listChip('middle', null);
+    listChip('high', null);
+    zipList(applied.zip).forEach((z) => out.push({
+      id: 'zip:' + z, label: z,
+      clear: drop({ zip: zipList(applied.zip).filter((x) => x !== z).join(', ') }),
+    }));
+    zipList(applied.zipNot).forEach((z) => out.push({
+      id: 'zipNot:' + z, label: 'not ' + z,
+      clear: drop({ zipNot: zipList(applied.zipNot).filter((x) => x !== z).join(', ') }),
+    }));
+    listChip('statuses', statusOptions);
+    if (applied.offFrom || applied.offTo) out.push({
+      id: 'off',
+      label: 'Off-market ' + (applied.offFrom || 'any') + ' to ' + (applied.offTo || 'any'),
+      clear: drop({ offFrom: '', offTo: '' }),
+    });
+    const range = (id, label, minKey, maxKey, fmt = (v) => v) => {
+      if (!applied[minKey] && !applied[maxKey]) return;
+      out.push({
+        id,
+        label: label + ' ' + (applied[minKey] ? fmt(applied[minKey]) : 'any')
+          + ' to ' + (applied[maxKey] ? fmt(applied[maxKey]) : 'any'),
+        clear: drop({ [minKey]: '', [maxKey]: '' }),
+      });
+    };
+    range('price', 'Price', 'priceMin', 'priceMax', (v) => '$' + Number(v).toLocaleString());
+    range('sqft', 'Sqft', 'sqftMin', 'sqftMax');
+    range('built', 'Built', 'builtFrom', 'builtTo');
+    if (applied.beds) out.push({ id: 'beds', label: `${applied.beds}+ beds`, clear: drop({ beds: '' }) });
+    if (applied.baths) out.push({ id: 'baths', label: `${applied.baths}+ baths`, clear: drop({ baths: '' }) });
+    listChip('subTypes', null);
+    listChip('lists', opts.lists.map((l) => ({ value: l.id, label: l.name })));
+    listChip('tags', null);
+    if (applied.source && applied.source !== 'all') out.push({
+      id: 'source', label: labelOf(SOURCES, applied.source), clear: drop({ source: 'all' }),
+    });
+    listChip('leads', LEAD_OPTIONS);
+    if (applied.occupancy) out.push({
+      id: 'occupancy', label: labelOf(OCCUPANCY, applied.occupancy), clear: drop({ occupancy: '' }),
+    });
+    listChip('contacts', CONTACT_OPTIONS);
+    listChip('nb', NB_OPTIONS);
+    listChip('emails', EMAIL_OPTIONS);
+    if (applied.scoreBand) out.push({
+      id: 'score',
+      label: applied.scoreBand === 'custom'
+        ? `Score ${applied.scoreMin || 'any'} to ${applied.scoreMax || 'any'}`
+        : labelOf(SCORE_BANDS, applied.scoreBand),
+      clear: drop({ scoreBand: '', scoreMin: '', scoreMax: '' }),
+    });
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [applied, draft, statusOptions, opts.lists]);
+
+  // The badge on "More filters" counts only what is inside it. Counting all of
+  // them would have it read 2 on arrival for Sterling and 92130, which are both
+  // in plain view above it -- a badge pointing at a panel that looks empty.
+  const PANEL_KEYS = ['areas', 'elementary', 'middle', 'high', 'zipNot', 'subTypes',
+    'priceMin', 'priceMax', 'sqftMin', 'sqftMax', 'builtFrom', 'builtTo', 'beds', 'baths',
+    'offFrom', 'offTo', 'occupancy', 'lists', 'tags', 'leads', 'contacts', 'nb', 'emails', 'source'];
+  const panelCount = PANEL_KEYS.filter((k) => {
     const v = applied[k];
     if (k === 'source') return v !== 'all';
-    if (k === 'scoreMin' || k === 'scoreMax') return false;
     return Array.isArray(v) ? v.length > 0 : !!v;
   }).length;
 
@@ -1078,186 +1216,226 @@ function Table({ token }) {
 
       {warnings.map((w, i) => <p className="f-warn" key={i}>{w}</p>)}
 
-      <div className="f-filterhead">
-        <button type="button" className={'f-filtertoggle' + (filtersOpen ? ' on' : '')}
-          aria-expanded={filtersOpen}
-          onClick={() => { if (!filtersOpen) ensureOptions(); setFiltersOpen((o) => !o); }}>
-          <span className="f-caret">{filtersOpen ? '▾' : '▸'}</span>
-          Filters
-          {activeCount > 0 && <span className="f-filtercount">{activeCount}</span>}
-        </button>
+      {/* Searches Sez repeats, spelled out in the filters they stand for so the
+          chips show what they asked for and any one of them can come off. */}
+      <div className="f-presets">
+        <span className="f-presetlabel">Saved</span>
+        {PRESETS.map((p) => (
+          <button key={p.name} type="button" className="f-preset" title={p.title}
+            onClick={() => { apply(p.filters); setFiltersOpen(false); }}>{p.name}</button>
+        ))}
       </div>
 
-      {filtersOpen && (
-      <form className="f-filters" onSubmit={(e) => { submit(e); setFiltersOpen(false); }}
+      <form className="f-filterform" onSubmit={submit}
         onFocusCapture={ensureOptions} onMouseDownCapture={ensureOptions}>
-        <AddressSuggest token={token} value={draft.q} onChange={set('q')} onPick={openSuggested} />
-        <input placeholder="Community (MLS text search)…" value={draft.community}
-          title="Searches the MLS's own subdivision / neighborhood text, kept on the back end. The Community column itself comes from your Google My Maps boundaries."
-          onChange={(e) => set('community')(e.target.value)} />
-        {/* Both of these come from the Google My Maps boundaries — the same
-            source as the Community and Area columns. */}
-        <span className="f-mappick">
-          <MultiSelect placeholder="Any community (your map)"
-            options={opts.communities.map((c) => ({ value: c.name, label: `${c.name} (${c.count})` }))}
-            selected={draft.mapped} onChange={set('mapped')} pending={optsPending} error={optsError} />
-          {/* The dropdown stays: with 161 communities, typing a name you know
-              beats hunting for its shape. The map is for the ones you don't. */}
-          <button type="button" className="f-mapbtn" onClick={() => setMapOpen(true)}
-            title="Pick communities by pointing at them on your My Maps boundaries">Map</button>
-        </span>
-        <MultiSelect placeholder="Any area (your map)"
-          options={opts.areas.map((a) => ({ value: a.name, label: `${a.name} (${a.count})` }))}
-          selected={draft.areas} onChange={set('areas')} pending={optsPending} error={optsError} />
-        <MultiSelect placeholder="Any elementary school"
-          options={opts.schools.elementary.map((s) => ({ value: s, label: s }))}
-          selected={draft.elementary} onChange={set('elementary')} pending={optsPending} error={optsError} />
-        <MultiSelect placeholder="Any middle school"
-          options={opts.schools.middle.map((s) => ({ value: s, label: s }))}
-          selected={draft.middle} onChange={set('middle')} pending={optsPending} error={optsError} />
-        <MultiSelect placeholder="Any high school"
-          options={opts.schools.high.map((s) => ({ value: s, label: s }))}
-          selected={draft.high} onChange={set('high')} pending={optsPending} error={optsError} />
-        <input className="f-zipinput" placeholder="Zip(s)…"
-          title="One or more zip codes, separated by commas or spaces"
-          value={draft.zip} onChange={(e) => set('zip')(e.target.value)} />
-        <input className="f-zipinput" placeholder="Not zip(s)…"
-          title={'Zip codes to leave out, separated by commas or spaces. The farm is '
-            + '92130, 92067, 92014 and 92091, so "not 92130" is often shorter than naming '
-            + 'the other three. A zip in both boxes is left out.'}
-          value={draft.zipNot} onChange={(e) => set('zipNot')(e.target.value)} />
-
-        <MultiSelect placeholder="All statuses" options={statusOptions}
-          selected={draft.statuses} onChange={set('statuses')} pending={optsPending} error={optsError} />
-        <div className="f-datefield">
-          <span className="f-datelabel">Off-market date</span>
-          <div className="f-daterange">
-            <TypedDateInput value={draft.offFrom} onChange={set('offFrom')} title="Off-market from" />
-            <span>to</span>
-            <TypedDateInput value={draft.offTo} onChange={set('offTo')} title="Off-market to" />
-            {(draft.offFrom || draft.offTo) && (
-              <button type="button" className="f-dateclear" title="Clear dates"
-                onClick={() => setDraft((d) => ({ ...d, offFrom: '', offTo: '' }))}>✕</button>
+        {/* The ones he uses every day stay in view. The rest fold away, so 28
+            controls of equal weight no longer bury the five that matter. */}
+        <div className="f-topbar">
+          <AddressSuggest token={token} value={draft.q} onChange={set('q')} onPick={openSuggested} />
+          {/* One community filter, from his My Maps boundaries -- the same
+              source as the Community and Area columns. The MLS's own
+              subdivision text used to sit beside this in a look-alike box; the
+              two were easy to mix up, so the map is the one that stayed. */}
+          <span className="f-mappick">
+            <MultiSelect placeholder="Any community"
+              options={opts.communities.map((c) => ({ value: c.name, label: `${c.name} (${c.count})` }))}
+              selected={draft.mapped} onChange={set('mapped')} pending={optsPending} error={optsError} />
+            <button type="button" className="f-mapbtn" onClick={() => setMapOpen(true)}
+              title="Pick communities by pointing at them on your My Maps boundaries">Map</button>
+          </span>
+          <span className="f-zipticks">
+            {FARM_ZIPS.map((z) => {
+              const on = zipList(draft.zip).includes(z);
+              return (
+                <label key={z} className={'f-ziptick' + (on ? ' on' : '')}>
+                  <input type="checkbox" checked={on} onChange={() => toggleZip(z)} />
+                  {z}
+                </label>
+              );
+            })}
+          </span>
+          <MultiSelect placeholder="All statuses" options={statusOptions}
+            selected={draft.statuses} onChange={set('statuses')} pending={optsPending} error={optsError} />
+          <span className="f-scorefield">
+            <select className={'f-scoreband' + (draft.scoreBand ? ' on' : '')}
+              value={draft.scoreBand}
+              title="Seller score, 0-100. 2,956 parcels have one; the rest have none, which is not a zero."
+              onChange={(e) => {
+                const v = e.target.value;
+                setDraft((d) => ({ ...d, scoreBand: v, ...(v === 'custom' ? {} : { scoreMin: '', scoreMax: '' }) }));
+              }}>
+              {SCORE_BANDS.map(([v, l]) => <option key={v || 'any'} value={v}>{v && v !== 'custom' && v !== 'none' ? `Score ${l}` : l}</option>)}
+            </select>
+            {draft.scoreBand === 'custom' && (
+              <span className="f-scorerange">
+                <input className="f-scorenum" type="number" min="0" max="100" placeholder="Min"
+                  title="Lowest score to include (inclusive). Leave blank for no floor."
+                  value={draft.scoreMin} onChange={(e) => set('scoreMin')(e.target.value)} />
+                <span>to</span>
+                <input className="f-scorenum" type="number" min="0" max="100" placeholder="Max"
+                  title="Highest score to include (inclusive). Leave blank for no ceiling."
+                  value={draft.scoreMax} onChange={(e) => set('scoreMax')(e.target.value)} />
+              </span>
             )}
-          </div>
+          </span>
+
+          <button type="button" className={'f-filtertoggle' + (filtersOpen ? ' on' : '')}
+            aria-expanded={filtersOpen}
+            onClick={() => { if (!filtersOpen) ensureOptions(); setFiltersOpen((o) => !o); }}>
+            <span className="f-caret">{filtersOpen ? '\u25be' : '\u25b8'}</span>
+            More filters
+            {panelCount > 0 && <span className="f-filtercount">{panelCount}</span>}
+          </button>
+          <button className="f-resetbtn" type="button" onClick={reset} disabled={loading}
+            title="Back to the opening view: Sterling, 92130">Reset</button>
+          <button className="f-resetbtn" type="button" onClick={clearAll} disabled={loading}
+            title="Every parcel in all four ZIPs">Show all</button>
         </div>
-        <input type="number" placeholder="Min sale price" title="Last recorded sale price"
-          value={draft.priceMin} onChange={(e) => set('priceMin')(e.target.value)} />
-        <input type="number" placeholder="Max sale price" title="Last recorded sale price"
-          value={draft.priceMax} onChange={(e) => set('priceMax')(e.target.value)} />
-        <input type="number" placeholder="Min sqft" value={draft.sqftMin}
-          onChange={(e) => set('sqftMin')(e.target.value)} />
-        <input type="number" placeholder="Max sqft" value={draft.sqftMax}
-          onChange={(e) => set('sqftMax')(e.target.value)} />
 
-        <input type="number" placeholder="Beds (min)" value={draft.beds}
-          onChange={(e) => set('beds')(e.target.value)} />
-        <input type="number" placeholder="Baths (min)" value={draft.baths}
-          onChange={(e) => set('baths')(e.target.value)} />
-        <input type="number" placeholder="Built from" value={draft.builtFrom}
-          onChange={(e) => set('builtFrom')(e.target.value)} />
-        <input type="number" placeholder="Built to" value={draft.builtTo}
-          onChange={(e) => set('builtTo')(e.target.value)} />
-        <MultiSelect placeholder="Any property type"
-          options={opts.sub_types.map((t) => ({ value: t, label: t }))}
-          selected={draft.subTypes} onChange={set('subTypes')} pending={optsPending} error={optsError} />
-        <MultiSelect placeholder="Any list"
-          options={opts.lists.map((l) => ({ value: l.id, label: `${l.name} (${l.item_count})` }))}
-          selected={draft.lists} onChange={set('lists')} pending={optsPending} error={optsError} />
-        <MultiSelect placeholder="Any tag"
-          options={opts.tags.map((t) => ({ value: t.tag, label: `${t.tag} (${t.count})` }))}
-          selected={draft.tags} onChange={set('tags')} pending={optsPending} error={optsError} />
-        <select value={draft.source} onChange={(e) => set('source')(e.target.value)}>
-          {SOURCES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-        </select>
-        {/* Parcels a lead points at, or the ones none does. The match is made
-            on the RealScout and Real Geeks tabs and stored, so this is a
-            lookup rather than something computed per search. */}
-        <MultiSelect placeholder="Any lead"
-          options={LEAD_OPTIONS}
-          titles={LEAD_TITLES}
-          note="Every box you tick must be true — two ticks means both."
-          selected={draft.leads}
-          onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
-        {/* What you hold for the owner: a name, a number, an address to write
-            to. Filled by the owner imports on the Upload tab. */}
-        <select className={'f-scoreband' + (draft.occupancy ? ' on' : '')}
-          value={draft.occupancy}
-          title={OCCUPANCY_TITLES[draft.occupancy]}
-          onChange={(e) => set('occupancy')(e.target.value)}>
-          {OCCUPANCY.map(([v, l]) => <option key={v || 'any'} value={v}>{l}</option>)}
-        </select>
+        {filtersOpen && (
+          <div className="f-panel">
+            <section className="f-fsection">
+              <h4>Location</h4>
+              <div className="f-fgrid">
+                <MultiSelect placeholder="Any area (your map)"
+                  options={opts.areas.map((a) => ({ value: a.name, label: `${a.name} (${a.count})` }))}
+                  selected={draft.areas} onChange={set('areas')} pending={optsPending} error={optsError} />
+                <MultiSelect placeholder="Any elementary school"
+                  options={opts.schools.elementary.map((x) => ({ value: x, label: x }))}
+                  selected={draft.elementary} onChange={set('elementary')} pending={optsPending} error={optsError} />
+                <MultiSelect placeholder="Any middle school"
+                  options={opts.schools.middle.map((x) => ({ value: x, label: x }))}
+                  selected={draft.middle} onChange={set('middle')} pending={optsPending} error={optsError} />
+                <MultiSelect placeholder="Any high school"
+                  options={opts.schools.high.map((x) => ({ value: x, label: x }))}
+                  selected={draft.high} onChange={set('high')} pending={optsPending} error={optsError} />
+                <input className="f-zipinput" placeholder="Not zip(s)\u2026"
+                  title={'Zip codes to leave out, separated by commas or spaces. A zip ticked above and '
+                    + 'named here is left out -- the narrower instruction wins.'}
+                  value={draft.zipNot} onChange={(e) => set('zipNot')(e.target.value)} />
+              </div>
+            </section>
 
-        <MultiSelect placeholder="Any contact info"
-          options={CONTACT_OPTIONS}
-          titles={CONTACT_TITLES}
-          note="Every box you tick must be true — two ticks means both."
-          selected={draft.contacts}
-          onChange={(v) => set('contacts')(normalizeContacts(draft.contacts, v))} />
-        {/* What NeverBounce said. Beside the contact filter because it narrows
-            the same thing -- not whether an address is on file, but whether
-            anyone is behind it. */}
-        <MultiSelect placeholder="Any NeverBounce result"
-          options={NB_OPTIONS}
-          titles={NB_TITLES}
-          note="Any box you tick will do — a home qualifies if one of its addresses came back that way."
-          selected={draft.nb}
-          onChange={(v) => set('nb')(v)} />
-        {/* The style of the owner's email address, by who runs the mailbox.
-            Next to the contact filter because it narrows the same thing: not
-            whether you have an address, but what kind you have. */}
-        <MultiSelect placeholder="Any email"
-          options={EMAIL_OPTIONS}
-          titles={EMAIL_TITLES}
-          note="Any box you tick counts — Gmail plus AOL means either."
-          selected={draft.emails}
-          onChange={set('emails')} />
-        {/* How likely the owner is to sell, 0-100. Beside the lead and contact
-            filters because it answers the same question they do: who is worth
-            the call. */}
-        <span className="f-scorefield">
-          <select className={'f-scoreband' + (draft.scoreBand ? ' on' : '')}
-            value={draft.scoreBand}
-            title="Seller score, 0-100. 2,956 parcels have one; the rest have none, which is not a zero."
-            onChange={(e) => {
-              const v = e.target.value;
-              // Leaving Custom throws its two boxes away rather than keeping
-              // numbers that are no longer being asked for: a stale 40 in a
-              // hidden box is how a search quietly stops matching.
-              setDraft((d) => ({ ...d, scoreBand: v, ...(v === 'custom' ? {} : { scoreMin: '', scoreMax: '' }) }));
-            }}>
-            {SCORE_BANDS.map(([v, l]) => <option key={v || 'any'} value={v}>{v && v !== 'custom' && v !== 'none' ? `Score ${l}` : l}</option>)}
-          </select>
-          {draft.scoreBand === 'custom' && (
-            <span className="f-scorerange">
-              <input className="f-scorenum" type="number" min="0" max="100" placeholder="Min"
-                title="Lowest score to include (inclusive). Leave blank for no floor."
-                value={draft.scoreMin} onChange={(e) => set('scoreMin')(e.target.value)} />
-              <span>to</span>
-              <input className="f-scorenum" type="number" min="0" max="100" placeholder="Max"
-                title="Highest score to include (inclusive). Leave blank for no ceiling."
-                value={draft.scoreMax} onChange={(e) => set('scoreMax')(e.target.value)} />
-            </span>
-          )}
-        </span>
+            <section className="f-fsection">
+              <h4>Home</h4>
+              <div className="f-fgrid">
+                <MultiSelect placeholder="Any property type"
+                  options={opts.sub_types.map((t) => ({ value: t, label: t }))}
+                  selected={draft.subTypes} onChange={set('subTypes')} pending={optsPending} error={optsError} />
+                <span className="f-range">
+                  <span className="f-rangelabel">Sale price</span>
+                  <input type="number" placeholder="$ from" title="Last recorded sale price"
+                    value={draft.priceMin} onChange={(e) => set('priceMin')(e.target.value)} />
+                  <span>to</span>
+                  <input type="number" placeholder="$ to" title="Last recorded sale price"
+                    value={draft.priceMax} onChange={(e) => set('priceMax')(e.target.value)} />
+                </span>
+                <span className="f-range">
+                  <span className="f-rangelabel">Sqft</span>
+                  <input type="number" placeholder="from" value={draft.sqftMin}
+                    onChange={(e) => set('sqftMin')(e.target.value)} />
+                  <span>to</span>
+                  <input type="number" placeholder="to" value={draft.sqftMax}
+                    onChange={(e) => set('sqftMax')(e.target.value)} />
+                </span>
+                <span className="f-range">
+                  <span className="f-rangelabel">Year built</span>
+                  <input type="number" placeholder="from" value={draft.builtFrom}
+                    onChange={(e) => set('builtFrom')(e.target.value)} />
+                  <span>to</span>
+                  <input type="number" placeholder="to" value={draft.builtTo}
+                    onChange={(e) => set('builtTo')(e.target.value)} />
+                </span>
+                <span className="f-range">
+                  <span className="f-rangelabel">At least</span>
+                  <input type="number" placeholder="beds" value={draft.beds}
+                    onChange={(e) => set('beds')(e.target.value)} />
+                  <input type="number" placeholder="baths" value={draft.baths}
+                    onChange={(e) => set('baths')(e.target.value)} />
+                </span>
+              </div>
+            </section>
 
-        <button className="f-searchbtn" type="submit" disabled={loading}>
-          {loading ? 'Searching…' : 'Search'}
-        </button>
-        <button className="f-resetbtn" type="button" onClick={reset} disabled={loading}
-          title="Back to the opening view: Sterling, 92130">Reset</button>
-        <button className="f-resetbtn" type="button" onClick={clearAll} disabled={loading}
-          title="Every parcel in all four ZIPs">Show all</button>
+            <section className="f-fsection">
+              <h4>Sale history</h4>
+              <div className="f-fgrid">
+                <div className="f-datefield">
+                  <span className="f-datelabel">Off-market date</span>
+                  <div className="f-daterange">
+                    <TypedDateInput value={draft.offFrom} onChange={set('offFrom')} title="Off-market from" />
+                    <span>to</span>
+                    <TypedDateInput value={draft.offTo} onChange={set('offTo')} title="Off-market to" />
+                    {(draft.offFrom || draft.offTo) && (
+                      <button type="button" className="f-dateclear" title="Clear dates"
+                        onClick={() => setDraft((d) => ({ ...d, offFrom: '', offTo: '' }))}>\u2715</button>
+                    )}
+                  </div>
+                </div>
+                <select className={'f-scoreband' + (draft.occupancy ? ' on' : '')}
+                  value={draft.occupancy}
+                  title={OCCUPANCY_TITLES[draft.occupancy]}
+                  onChange={(e) => set('occupancy')(e.target.value)}>
+                  {OCCUPANCY.map(([v, l]) => <option key={v || 'any'} value={v}>{l}</option>)}
+                </select>
+              </div>
+            </section>
+
+            <section className="f-fsection">
+              <h4>Contacts &amp; lists</h4>
+              <div className="f-fgrid">
+                <MultiSelect placeholder="Any list"
+                  options={opts.lists.map((l) => ({ value: l.id, label: `${l.name} (${l.item_count})` }))}
+                  selected={draft.lists} onChange={set('lists')} pending={optsPending} error={optsError} />
+                <MultiSelect placeholder="Any tag"
+                  options={opts.tags.map((t) => ({ value: t.tag, label: `${t.tag} (${t.count})` }))}
+                  selected={draft.tags} onChange={set('tags')} pending={optsPending} error={optsError} />
+                <MultiSelect placeholder="Any lead"
+                  options={LEAD_OPTIONS}
+                  titles={LEAD_TITLES}
+                  note="Every box you tick must be true \u2014 two ticks means both."
+                  selected={draft.leads}
+                  onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
+                <MultiSelect placeholder="Any contact info"
+                  options={CONTACT_OPTIONS}
+                  titles={CONTACT_TITLES}
+                  note="Every box you tick must be true \u2014 two ticks means both."
+                  selected={draft.contacts}
+                  onChange={(v) => set('contacts')(normalizeContacts(draft.contacts, v))} />
+                <MultiSelect placeholder="Any NeverBounce result"
+                  options={NB_OPTIONS}
+                  titles={NB_TITLES}
+                  note="Any box you tick will do \u2014 a home qualifies if one of its addresses came back that way."
+                  selected={draft.nb}
+                  onChange={(v) => set('nb')(v)} />
+                <MultiSelect placeholder="Any email"
+                  options={EMAIL_OPTIONS}
+                  titles={EMAIL_TITLES}
+                  note="Any box you tick counts \u2014 Gmail plus AOL means either."
+                  selected={draft.emails}
+                  onChange={set('emails')} />
+                <select value={draft.source} onChange={(e) => set('source')(e.target.value)}>
+                  {SOURCES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </div>
+            </section>
+          </div>
+        )}
       </form>
-      )}
 
       <div className="f-resultbar">
         <span>{fmtNum(matched)} parcel{matched === 1 ? '' : 's'} match</span>
-        {activeCount > 0 && (
-          <span className="f-filterchip">
-            {activeCount} filter{activeCount === 1 ? '' : 's'} on
-            <button type="button" onClick={clearAll} title="Clear every filter">✕</button>
+        {/* One chip per thing narrowing the rows, each with its own ✕. The
+            count beside them is what they add up to, and "Clear all" is only
+            offered once there is more than one thing to clear. */}
+        {chips.map((c) => (
+          <span className="f-filterchip" key={c.id}>
+            {c.label}
+            <button type="button" onClick={c.clear} title={'Stop filtering by ' + c.label}>✕</button>
           </span>
+        ))}
+        {chips.length > 1 && (
+          <button type="button" className="f-textbtn" onClick={clearAll}
+            title="Every parcel in all four ZIPs">Clear all</button>
         )}
         {pickedRows.length > 0 && (
           <>
@@ -1743,13 +1921,8 @@ const css = `
   .f-stats { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13.5px; color: #46535a; margin-bottom: 16px; }
   .f-stats b { color: #1a2630; font-size: 15px; }
 
-  .f-filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
-  .f-filters input, .f-filters select { padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px; font-size: 14px; font-family: inherit; background: #fff; color: #1a2630; }
-  .f-filters input[type=number] { width: 140px; }
   .f-search { flex: 1 1 240px; min-width: 180px; }
   .f-zipinput { width: 140px; }
-  .f-searchbtn { padding: 8px 18px; border: none; border-radius: 8px; background: #296190; color: #fff; font-size: 14px; font-family: inherit; cursor: pointer; }
-  .f-searchbtn:disabled { opacity: .6; cursor: default; }
   .f-mailnote { margin: 8px 0 0; padding: 8px 12px; border-radius: 8px; background: #eef5fa; color: #28526f; font-size: 13px; }
   .f-pagesize { display: inline-flex; align-items: center; gap: 6px; margin-left: 12px; color: #69757c; font-size: 13px; }
   .f-pagesize select { padding: 4px 6px; border: 1px solid #d3dade; border-radius: 6px; background: #fff; color: #46535a; font-size: 13px; font-family: inherit; }
@@ -1777,7 +1950,7 @@ const css = `
 .f-scorefield { display: inline-flex; align-items: center; gap: 6px; }
   .f-scoreband.on { border-color: #296190; color: #1a2630; font-weight: 600; }
   .f-scorerange { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #6a7a82; }
-  .f-filters .f-scorenum[type=number] { width: 76px; }
+  .f-scorenum[type=number] { width: 76px !important; }
   .f-noscore { color: #b4bdc3; }
 
   /* Multi-select popover */
@@ -1801,7 +1974,49 @@ const css = `
   /* The Filters drop-down. Shut, it is one line, so the table starts straight
      under the title. The count rides on the button because a shut panel
      otherwise says nothing about what is filtering the rows. */
-  .f-filterhead { margin-bottom: 12px; }
+  /* ---- the filter bar ---- */
+  .f-presets { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .f-presetlabel { font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+    color: #6a7a82; }
+  .f-preset { font-family: inherit; font-size: 13px; font-weight: 600; color: #23557f; background: #eaf2fa;
+    border: 1px solid #cfe0ee; border-radius: 999px; padding: 5px 12px; cursor: pointer; }
+  .f-preset:hover { background: #dcebf7; border-color: #296190; }
+
+  .f-filterform { margin-bottom: 12px; }
+  /* The five he uses daily, on one line that wraps. */
+  .f-topbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .f-topbar input, .f-topbar select { padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px;
+    font-size: 14px; font-family: inherit; background: #fff; color: #1a2630; }
+
+  /* Four ZIPs, four boxes. They read as one control, so they are joined up. */
+  .f-zipticks { display: inline-flex; border: 1px solid #d3dade; border-radius: 8px; overflow: hidden; }
+  .f-ziptick { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: #46535a;
+    padding: 8px 10px; cursor: pointer; border-right: 1px solid #e3e8ea; background: #fff; }
+  .f-ziptick:last-child { border-right: 0; }
+  .f-ziptick.on { background: #eaf2fa; color: #23557f; font-weight: 700; }
+  .f-ziptick input { margin: 0; cursor: pointer; }
+
+  /* The drop-down, in four sections. */
+  .f-panel { margin-top: 12px; border: 1px solid #e3e8ea; border-radius: 10px; background: #fafcfd;
+    padding: 4px 16px 16px; }
+  .f-fsection { padding-top: 12px; }
+  .f-fsection h4 { margin: 0 0 8px; font-size: 12px; font-weight: 700; letter-spacing: .04em;
+    text-transform: uppercase; color: #6a7a82; }
+  .f-fgrid { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .f-fgrid input, .f-fgrid select { padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px;
+    font-size: 14px; font-family: inherit; background: #fff; color: #1a2630; }
+  .f-fgrid input[type=number] { width: 110px; }
+
+  /* A range is one thing, so its two boxes sit together under one label
+     instead of being two unrelated boxes called Min and Max. */
+  .f-range { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #d3dade;
+    border-radius: 8px; background: #fff; padding: 0 10px 0 0; }
+  .f-range .f-rangelabel { font-size: 12.5px; color: #46535a; background: #f4f7f8; align-self: stretch;
+    display: flex; align-items: center; padding: 0 10px; border-right: 1px solid #e3e8ea;
+    border-radius: 8px 0 0 8px; white-space: nowrap; }
+  .f-range input { border: 0 !important; padding: 8px 2px !important; width: 92px !important; }
+  .f-range span { font-size: 13px; color: #6a7a82; }
+
   .f-filtertoggle { display: inline-flex; align-items: center; gap: 8px; font-family: inherit; font-size: 14px;
     font-weight: 600; color: #23557f; background: #fff; border: 1px solid #d3dade; border-radius: 8px;
     padding: 8px 14px; cursor: pointer; }
