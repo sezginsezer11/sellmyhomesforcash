@@ -280,7 +280,7 @@ export default function AdminComps() {
     <div className="c-wrap">
       <div className="c-head">
         <h1>Comps</h1>
-        <div><a className="c-link" href="/admin">← Leads</a><a className="c-link" href="/admin/farm">Main Database</a><span className="c-me">{session.user.email}</span></div>
+        <div><a className="c-link" href="/admin/farm">Main Database</a><a className="c-link" href="/admin/map">MB Map</a><a className="c-link" href="/admin/market-data">Off Market</a><a className="c-link" href="/admin/realscout">RealScout</a><a className="c-link" href="/admin/realgeeks">Real Geeks</a><a className="c-link" href="/admin">Leads</a><span className="c-me">{session.user.email}</span></div>
       </div>
 
       {!active ? (

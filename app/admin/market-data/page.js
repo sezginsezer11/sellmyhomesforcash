@@ -54,10 +54,12 @@ export default function MarketDataPage() {
       <div className="m-head">
         <h1>Market Data</h1>
         <div className="m-headright">
-          <a className="m-link" href="/admin">← Leads</a>
           <a className="m-link" href="/admin/farm">Main Database</a>
-          <a className="m-link" href="/admin/map">Map</a>
+          <a className="m-link" href="/admin/map">MB Map</a>
+          <a className="m-link" href="/admin/realscout">RealScout</a>
+          <a className="m-link" href="/admin/realgeeks">Real Geeks</a>
           <a className="m-link" href="/admin/comps">Comps</a>
+          <a className="m-link" href="/admin">Leads</a>
           <span className="m-me">{session.user.email}</span>
           <button className="m-uploadbtn" onClick={() => setTab('upload')}>⬆ Upload CSV</button>
         </div>

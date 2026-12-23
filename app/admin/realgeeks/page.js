@@ -35,12 +35,12 @@ export default function RealGeeksPage() {
       <div className="rg-head">
         <h1>Real Geeks</h1>
         <div className="rg-headright">
-          <a className="rg-link" href="/admin">← Leads</a>
           <a className="rg-link" href="/admin/farm">Main Database</a>
-          <a className="rg-link" href="/admin/map">Map</a>
-          <a className="rg-link" href="/admin/comps">Comps</a>
+          <a className="rg-link" href="/admin/map">MB Map</a>
           <a className="rg-link" href="/admin/market-data">Off Market</a>
           <a className="rg-link" href="/admin/realscout">RealScout</a>
+          <a className="rg-link" href="/admin/comps">Comps</a>
+          <a className="rg-link" href="/admin">Leads</a>
           <span className="rg-me">{session.user.email}</span>
         </div>
       </div>

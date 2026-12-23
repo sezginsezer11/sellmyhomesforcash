@@ -5,8 +5,6 @@ import { supabaseBrowser } from '../../../lib/supabase-browser';
 // The lead lists are mounted here as tabs, and on their own pages, from one
 // copy -- seeing a lead beside the parcel it matches is the point of having
 // them in the Main Database at all.
-import { RealGeeksLeads, RealGeeksStyle } from '../../../components/admin/RealGeeksLeads';
-import { RealScoutLeads } from '../../../components/admin/RealScoutLeads';
 import CommunityMapPicker from '../../../components/admin/CommunityMapPicker';
 // Cutting the file up happens in the browser, next to the parser that reads it,
 // so the two can never disagree about where the header is.
@@ -1513,12 +1511,12 @@ export default function FarmPage() {
       <div className="f-head">
         <h1>Main Database</h1>
         <div className="f-headright">
-          <a className="f-link" href="/admin">← Leads</a>
-          <a className="f-link" href="/admin/map">Map</a>
-          <a className="f-link" href="/admin/comps">Comps</a>
+          <a className="f-link" href="/admin/map">MB Map</a>
           <a className="f-link" href="/admin/market-data">Off Market</a>
           <a className="f-link" href="/admin/realscout">RealScout</a>
           <a className="f-link" href="/admin/realgeeks">Real Geeks</a>
+          <a className="f-link" href="/admin/comps">Comps</a>
+          <a className="f-link" href="/admin">Leads</a>
           <span className="f-me">{session.user.email}</span>
           <button className="f-uploadbtn" onClick={() => setTab('upload')}>⬆ Upload CSV</button>
         </div>
@@ -1526,17 +1524,11 @@ export default function FarmPage() {
 
       <div className="f-tabs">
         <button className={'f-tab' + (tab === 'search' ? ' on' : '')} onClick={() => setTab('search')}>Parcels</button>
-        <button className={'f-tab' + (tab === 'upload' ? ' on' : '')} onClick={() => setTab('upload')}>Upload</button>
-        <button className={'f-tab' + (tab === 'realscout' ? ' on' : '')} onClick={() => setTab('realscout')}>RealScout</button>
-        <button className={'f-tab' + (tab === 'realgeeks' ? ' on' : '')} onClick={() => setTab('realgeeks')}>Real Geeks</button>
       </div>
 
       {tab === 'upload' ? <UploadTab token={session.access_token} />
-        : tab === 'realscout' ? <RealScoutLeads token={() => session.access_token} />
-        : tab === 'realgeeks' ? <RealGeeksLeads token={() => session.access_token} />
         : <Table token={session.access_token} />}
       <style>{css}</style>
-      <RealGeeksStyle />
     </div>
   );
 }

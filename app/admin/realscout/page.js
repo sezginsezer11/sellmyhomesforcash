@@ -203,12 +203,12 @@ export default function RealScoutPage() {
       <div className="r-head">
         <h1>RealScout</h1>
         <div className="r-headright">
-          <a className="r-link" href="/admin">← Leads</a>
           <a className="r-link" href="/admin/farm">Main Database</a>
-          <a className="r-link" href="/admin/map">Map</a>
-          <a className="r-link" href="/admin/comps">Comps</a>
+          <a className="r-link" href="/admin/map">MB Map</a>
           <a className="r-link" href="/admin/market-data">Off Market</a>
           <a className="r-link" href="/admin/realgeeks">Real Geeks</a>
+          <a className="r-link" href="/admin/comps">Comps</a>
+          <a className="r-link" href="/admin">Leads</a>
           <span className="r-me">{session.user.email}</span>
         </div>
       </div>

@@ -316,9 +316,12 @@ function MapView({ token, email }) {
           </button>
         </div>
         <nav className="mp-nav">
-          <a href="/admin">← Leads</a>
           <a href="/admin/farm">Main Database</a>
+          <a href="/admin/market-data">Off Market</a>
           <a href="/admin/realscout">RealScout</a>
+          <a href="/admin/realgeeks">Real Geeks</a>
+          <a href="/admin/comps">Comps</a>
+          <a href="/admin">Leads</a>
         </nav>
         <p className="mp-me">{email}</p>
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { supabaseBrowser } from '../../lib/supabase-browser';
 
 const STAGES = ['Request', 'Discovery call', 'Property visit', 'Investors compete', 'Choose & close'];
@@ -31,6 +31,20 @@ export default function AdminPage() {
   // renders an empty Leads table, which reads as "you have no leads" rather
   // than "this account cannot see them".
   const [notAdmin, setNotAdmin] = useState(false);
+  // ---- where a sign-in lands ----
+  //
+  // Signing in here goes on to the Main Database, which is the screen the work
+  // actually happens on; this page's own Leads table is still reached by the
+  // "Leads" link from every tool, and visiting /admin with a session already in
+  // hand still shows it. Only the sign-in itself moves you on, so the Leads
+  // dashboard never becomes unreachable.
+  //
+  // A ref and not state: it is read inside loadLeads, which is not re-created
+  // per render, and nothing should re-render because it changed.
+  const landOnFarm = useRef(false);
+  // Covers the moment between a sign-in and the page it leads to, so the Leads
+  // table does not flash up for a tenth of a second on the way past.
+  const [leaving, setLeaving] = useState(false);
   const [leads, setLeads] = useState([]);
   const [loading, setLoading] = useState(false);
 
@@ -73,8 +87,17 @@ export default function AdminPage() {
 
   const login = async (e) => {
     e.preventDefault(); setLoginErr('');
+    // Asked for before the call, not after: signInWithPassword fires
+    // onAuthStateChange, and loadLeads can run before this function's own
+    // await has come back.
+    landOnFarm.current = true;
+    setLeaving(true);
     const { error } = await supabaseBrowser.auth.signInWithPassword({ email, password: pw });
-    if (error) setLoginErr(error.message);
+    if (error) {
+      landOnFarm.current = false;
+      setLeaving(false);
+      setLoginErr(error.message);
+    }
   };
   const logout = () => supabaseBrowser.auth.signOut();
 
@@ -136,10 +159,30 @@ export default function AdminPage() {
     setLoading(true);
     try {
       const res = await fetch('/api/lead?admin=1', { headers: { Authorization: 'Bearer ' + token } });
-      setNotAdmin(res.status === 401 || res.status === 403);
+      const blocked = res.status === 401 || res.status === 403;
+      setNotAdmin(blocked);
+      // On to the Main Database -- but only once this same request has shown
+      // the address is on the admin list. Sent on regardless, an account that
+      // was created with the invite code but never added to ADMIN_EMAILS would
+      // land on a Parcels tab that answers 401 and reads as a broken page,
+      // instead of the "No access" card that says what is actually wrong.
+      //
+      // replace, not assign: once you are signed in, Back should not return
+      // you to the sign-in form you just used.
+      if (landOnFarm.current && !blocked) {
+        landOnFarm.current = false;
+        if (typeof window !== 'undefined') { window.location.replace('/admin/farm'); return; }
+      }
+      if (blocked) { landOnFarm.current = false; setLeaving(false); }
       const data = await res.json().catch(() => null);
       if (data?.ok) setLeads(data.leads || []);
-    } catch {}
+    } catch {
+      // The check could not be made, so nothing is known about this account:
+      // staying put shows whatever this page can, which beats sending someone
+      // to a screen that may not load either.
+      landOnFarm.current = false;
+      setLeaving(false);
+    }
     setLoading(false);
   };
 
@@ -305,6 +348,23 @@ export default function AdminPage() {
     );
   }
 
+  // Signed in, and on the way to the Main Database. Checked before the Leads
+  // table is built so the table never renders for the instant before the
+  // browser follows the redirect.
+  if (leaving) {
+    return (
+      <div className="a-wrap a-center">
+        <div className="a-login">
+          <h1>Opening the Main Database…</h1>
+          <p className="a-note">
+            If this stays put, <a href="/admin/farm">open it here</a>.
+          </p>
+        </div>
+        <style>{css}</style>
+      </div>
+    );
+  }
+
   // Signed in, but this address is not on the admin list.
   if (notAdmin) {
     return (
@@ -328,11 +388,11 @@ export default function AdminPage() {
         <h1>Leads <span className="a-count">{view.length}</span></h1>
         <div className="a-head-right">
           <a className="a-tool" href="/admin/farm">Main Database</a>
-          <a className="a-tool" href="/admin/map">Map</a>
-          <a className="a-tool" href="/admin/comps">Comps</a>
+          <a className="a-tool" href="/admin/map">MB Map</a>
           <a className="a-tool" href="/admin/market-data">Off Market</a>
           <a className="a-tool" href="/admin/realscout">RealScout</a>
           <a className="a-tool" href="/admin/realgeeks">Real Geeks</a>
+          <a className="a-tool" href="/admin/comps">Comps</a>
           <a className="a-tool" href="/fix-and-flip-calculator" target="_blank" rel="noopener">Fix &amp; Flip Calculator ↗</a>
           <a className="a-tool" href="/admin/users">Accounts</a>
           <span className="a-me">{session.user.email}</span>
