@@ -5,6 +5,7 @@ import { supabaseBrowser } from '../../../lib/supabase-browser';
 // The same profile the Parcels page opens. Sez asked for a pin's profile to
 // open over the map rather than sending him to Parcels to find the home again.
 import { ParcelDetail, ParcelProfileStyle } from '../../../components/admin/ParcelProfile';
+import CommunityMapPicker, { CommunityPickerStyle } from '../../../components/admin/CommunityMapPicker';
 import { fmtApn } from '../../../lib/admin-format';
 
 // ===== Map view =====
@@ -175,6 +176,10 @@ function MapView({ token, email }) {
   const [nb, setNb] = useState([]);                     // chosen verdict keys, ORed
   const [opener, setOpener] = useState('');             // '' | 'yes' | 'no'
   const [menuOpen, setMenuOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  // The boundary rings, fetched once and kept. Only the chosen communities are
+  // drawn, so this is the whole set and the drawing picks from it.
+  const [shapes, setShapes] = useState(null);
   // 92130 alone to begin with, as Sez asked. The other three are a tick away,
   // and the pins for all four are already loaded, so ticking one costs nothing.
   const [zipsOn, setZipsOn] = useState(['92130']);
@@ -334,6 +339,20 @@ function MapView({ token, email }) {
     }
   }, [token]);
 
+  // Only the chosen communities, and in Google's {lat, lng} rather than the
+  // [lat, lng] the endpoint sends for Leaflet. A community can be several
+  // rings: 11 of the 162 are drawn as two or three polygons in My Maps, split
+  // by a park or a road. So this is a flat list of rings rather than one per
+  // name -- keyed by name, every ring after the first would be dropped, and
+  // those eleven would each lose a piece of themselves.
+  const rings = useMemo(() => {
+    if (!shapes || !communities.length) return [];
+    const want = new Set(communities);
+    return shapes
+      .filter((sh) => want.has(sh.name))
+      .map((sh) => ({ name: sh.name, path: sh.ring.map((p) => ({ lat: p[0], lng: p[1] })) }));
+  }, [shapes, communities]);
+
   // The address of the table view for exactly these homes. Written in the
   // table's spelling, because the two pages encode two of these differently:
   // the map's NeverBounce keys carry an nb_ prefix the table does not use,
@@ -358,6 +377,22 @@ function MapView({ token, email }) {
     else if (scoreBand) p.set('scoreMin', scoreBand);
     return '/admin/farm?' + p.toString();
   }, [zipsOn, communities, nb, opener, scoreBand]);
+
+  // Fetched when they are first wanted rather than on every load: the rings
+  // are a few hundred KB and most of the time nothing is picked.
+  useEffect(() => {
+    if (shapes || (!communities.length && !pickerOpen)) return;
+    let gone = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/farm?boundaries=1',
+          { headers: { Authorization: 'Bearer ' + token } });
+        const body = await res.json().catch(() => null);
+        if (!gone && res.ok) setShapes(body?.shapes || []);
+      } catch { /* the pins still work without the outlines */ }
+    })();
+    return () => { gone = true; };
+  }, [communities.length, pickerOpen, shapes, token]);
 
   const toggleZip = (z) => setZipsOn((cur) => (
     cur.includes(z) ? cur.filter((x) => x !== z) : [...cur, z]
@@ -537,14 +572,23 @@ function MapView({ token, email }) {
             <section className="mp-block">
               <h2>Filters</h2>
 
-              <MultiSelect
-                label="Community"
-                placeholder="Any community"
-                options={communityOptions}
-                selected={communities}
-                onChange={setCommunities}
-                note="From Sez's My Maps boundaries, never from MLS text."
-              />
+              {/* The list and the map picker set the same thing, so a shape
+                  clicked on the picker shows as a tick here and draws its
+                  outline on the map behind it. */}
+              <div className="mp-commpick">
+                <MultiSelect
+                  label="Community"
+                  placeholder="Any community"
+                  options={communityOptions}
+                  selected={communities}
+                  onChange={setCommunities}
+                  note="From Sez's My Maps boundaries, never from MLS text."
+                />
+                <button type="button" className="mp-pickbtn" onClick={() => setPickerOpen(true)}
+                  title="Pick communities by clicking their shapes on a map.">
+                  Pick on map
+                </button>
+              </div>
 
               <label className="mp-field">
                 <span>Seller score</span>
@@ -586,7 +630,7 @@ function MapView({ token, email }) {
 
       <main className="mp-mapwrap">
         <GoogleMap points={filtered} communityNames={communityNames} zipNames={zipNames}
-          onOpenProfile={openProfile}
+          rings={rings} onOpenProfile={openProfile}
           selected={selected} onSelect={setSelected} flyToRef={flyToRef} />
       </main>
 
@@ -616,6 +660,9 @@ function MapView({ token, email }) {
       )}
 
       <style>{css}</style>
+      <CommunityMapPicker open={pickerOpen} onClose={() => setPickerOpen(false)}
+        selected={communities} onChange={setCommunities} token={token} />
+      <CommunityPickerStyle />
       <ParcelProfileStyle />
     </div>
   );
@@ -813,11 +860,12 @@ function MultiSelect({ label, placeholder, options, selected, onChange, note, by
 }
 
 // ===== the map =====
-function GoogleMap({ points, communityNames, zipNames, selected, onSelect, flyToRef, onOpenProfile }) {
+function GoogleMap({ points, communityNames, zipNames, rings, selected, onSelect, flyToRef, onOpenProfile }) {
   const hostRef = useRef(null);
   const mapRef = useRef(null);
   const infoRef = useRef(null);
   const poolRef = useRef([]);          // reused google.maps.Marker objects
+  const ringsRef = useRef([]);         // google.maps.Polygon, one per ring
   const builtRef = useRef(false);
   const pointsRef = useRef(points);
   const [status, setStatus] = useState('loading');   // loading | ok | noauth
@@ -1067,6 +1115,40 @@ function GoogleMap({ points, communityNames, zipNames, selected, onSelect, flyTo
   }, [status, pending]);
 
   // ---- the card on the chosen home ----
+  // The chosen communities' outlines, over the base map and under the pins.
+  // Rebuilt whenever the choice changes rather than restyled, because the set
+  // is small -- a handful of rings, not thousands of markers -- and a polygon
+  // whose path is replaced in place keeps its old bounds for a frame.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !window.google?.maps) return;
+    for (const poly of ringsRef.current) poly.setMap(null);
+    ringsRef.current = [];
+    for (const r of rings || []) {
+      ringsRef.current.push(new window.google.maps.Polygon({
+        map,
+        paths: r.path,
+        // Outline, not a fill: a filled shape over the pins would hide the
+        // thing the outline is meant to put in context. A trace of fill keeps
+        // the inside readable as "this is the area".
+        strokeColor: '#0b5c8a',
+        strokeOpacity: 0.95,
+        strokeWeight: 2,
+        fillColor: '#0b5c8a',
+        fillOpacity: 0.06,
+        // Under the markers, and never swallowing a click meant for a pin.
+        zIndex: 1,
+        clickable: false,
+      }));
+    }
+  }, [rings]);
+
+  // Markers outlive a re-render; polygons must not outlive the component.
+  useEffect(() => () => {
+    for (const poly of ringsRef.current) poly.setMap(null);
+    ringsRef.current = [];
+  }, []);
+
   useEffect(() => {
     const map = mapRef.current;
     const info = infoRef.current;
@@ -1190,6 +1272,13 @@ const css = `
   .mp-ziptick.on { border-color: #296190; background: #eef5fa; color: #1a2630; font-weight: 600; }
   .mp-ziptick input { margin: 0; cursor: pointer; }
   .mp-zipsall { font-size: 12px; color: #6a7a82; }
+
+  .mp-commpick { display: flex; align-items: flex-end; gap: 6px; }
+  .mp-commpick > label, .mp-commpick > .mp-field { flex: 1; min-width: 0; }
+  .mp-pickbtn { margin-bottom: 10px; padding: 8px 10px; border: 1px solid #cfd8dd; border-radius: 8px;
+    background: #fff; color: #296190; font-size: 12.5px; font-family: inherit; cursor: pointer;
+    white-space: nowrap; }
+  .mp-pickbtn:hover { border-color: #296190; background: #f3f8fc; }
 
   .mp-tablelink { display: block; margin-top: 8px; padding: 8px 10px; border: 1px solid #cfd8dd;
     border-radius: 8px; background: #fff; color: #296190; font-size: 13px; text-decoration: none;
