@@ -1322,7 +1322,7 @@ function AddressSuggest({ token, value, onChange, onPick }) {
 
   return (
     <span className="f-suggestwrap" ref={boxRef}>
-      <input className="f-search" placeholder="Address or APN…" value={value}
+      <input className="f-search" placeholder="Address, owner, phone or APN…" value={value}
         autoComplete="off"
         onChange={(e) => onChange(e.target.value)}
         onFocus={() => { if (matches.length) setOpen(true); }}
@@ -1336,6 +1336,18 @@ function AddressSuggest({ token, value, onChange, onPick }) {
               onMouseEnter={() => setActive(i)}
               onMouseDown={(e) => { e.preventDefault(); choose(m); }}>
               <span className="f-suggestaddr">{m.address || '—'}</span>
+              {/* Why this home came up, when it wasn't the address: the
+                  owner or contact whose name matches what is being typed, or
+                  the number. A list of streets in answer to a typed name
+                  tells you nothing. */}
+              {m.matched && (
+                <span className={'f-suggestwho' + (m.matched.kind === 'phone' ? ' f-mono' : '')}>
+                  {m.matched.label}
+                  {m.matched.via?.length
+                    ? <span className="f-suggestvia"> · {m.matched.via.join(', ')}</span>
+                    : null}
+                </span>
+              )}
               <span className="f-suggestmeta">
                 {[m.community, m.zip].filter(Boolean).join(' · ')}
                 {m.apn ? <span className="f-mono"> · {fmtApn(m.apn)}</span> : null}
@@ -2641,6 +2653,10 @@ const css = `
     display: flex; flex-direction: column; gap: 1px; }
   .f-suggest li.on { background: #eaf4ee; }
   .f-suggestaddr { font-weight: 600; font-size: 13px; color: #16321f; }
+  /* The person or number that matched. Green, to read as the answer to what
+     was typed rather than as one more fact about the house. */
+  .f-suggestwho { font-size: 12px; color: #2f6b45; font-weight: 600; }
+  .f-suggestvia { font-weight: 400; color: #5a6672; font-size: 11px; }
   .f-suggestmeta { font-size: 11px; color: #5a6672; }
   .f-suggestnone { color: #5a6672; font-size: 12px; cursor: default; }
   .f-suggestnone:hover { background: none; }

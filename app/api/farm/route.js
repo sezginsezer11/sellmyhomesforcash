@@ -10,6 +10,10 @@ import { parseFarmCsv, summarize, classifyOwner } from '../../../lib/farm/import
 import { mailingRow, mailingCsv, isMailable } from '../../../lib/mailing-csv';
 import { buildNameIndex, buildExpansion, expand, mailingPersonName }
   from '../../../lib/farm/person-name';
+// Finding a home by the person in it or the number that called: two stored
+// lookups keyed by APN, resolved before the parcel query rather than joined
+// into it. See the head of that file for why.
+import { findParcelsByPerson, matchLabel } from '../../../lib/farm/person-search';
 
 // ===== Main Database =====
 // One row per parcel, keyed by APN and address. Two sources:
@@ -389,27 +393,71 @@ export async function GET(request) {
     // 4 digits is where an APN fragment stops matching every house number in
     // the county; below that the address match alone is the useful one.
     if (digits.length >= 4) terms.push(`resolved_apn.like.${digits}*`);
-    const { data, error } = await supabaseAdmin
-      .from('mls_parcels_mapped')
-      .select('group_key,resolved_apn,address,postal_code,map_community,map_area,last_status')
-      .or(zipFilter)
-      .or(terms.join(','))
-      .order('address', { ascending: true })
-      .limit(12);
+
+    // Who, as well as where. Resolved first and in parallel with the address
+    // lookup, because the typed name has to become a list of APNs before the
+    // parcel query can ask for those homes.
+    //
+    // A smaller cap than the search's: the dropdown shows twelve rows, so
+    // there is no sense resolving six hundred homes to throw 588 of them
+    // away. A name that matches more than this is one the person is still
+    // typing.
+    const [addrRes, people] = await Promise.all([
+      supabaseAdmin
+        .from('mls_parcels_mapped')
+        .select('group_key,resolved_apn,address,postal_code,map_community,map_area,last_status')
+        .or(zipFilter)
+        .or(terms.join(','))
+        .order('address', { ascending: true })
+        .limit(12),
+      findParcelsByPerson(supabaseAdmin, suggest, { cap: 40, truncate: true }),
+    ]);
+    const { data, error } = addrRes;
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    return NextResponse.json({
-      matches: (data || []).map((m) => ({
-        // Built exactly as the list builds a row's key, so picking a
-        // suggestion can be matched to the row the table would have shown.
-        key: m.resolved_apn || m.group_key,
-        apn: m.resolved_apn,
-        address: m.address,
-        zip: (m.postal_code || '').slice(0, 5),
-        community: m.map_community || null,
-        area: m.map_area || null,
-        status: m.last_status || null,
-      })),
+
+    // The homes a person or a number matched, fetched as parcels so a
+    // suggestion carries the same address, community and zip as any other.
+    let peopleRows = [];
+    if (people.apns.length) {
+      const { data: pd } = await supabaseAdmin
+        .from('mls_parcels_mapped')
+        .select('group_key,resolved_apn,address,postal_code,map_community,map_area,last_status')
+        .or(zipFilter)
+        .in('resolved_apn', people.apns)
+        .order('address', { ascending: true })
+        .limit(12);
+      peopleRows = pd || [];
+    }
+
+    const row = (m) => ({
+      // Built exactly as the list builds a row's key, so picking a
+      // suggestion can be matched to the row the table would have shown.
+      key: m.resolved_apn || m.group_key,
+      apn: m.resolved_apn,
+      address: m.address,
+      zip: (m.postal_code || '').slice(0, 5),
+      community: m.map_community || null,
+      area: m.map_area || null,
+      status: m.last_status || null,
+      // What found it, when it wasn't the address: the owner's name, or the
+      // number. Without this, typing a name returns a list of streets with
+      // nothing to say why.
+      matched: matchLabel(people.labels.get(m.resolved_apn)) || null,
     });
+
+    // Name and phone hits lead. Someone who typed a name is looking for a
+    // person, and an address match on the same letters ("Lee" in "Leeward
+    // Way") is the coincidence, not the answer.
+    const seen = new Set();
+    const matches = [];
+    for (const m of [...peopleRows, ...(data || [])]) {
+      const k = m.resolved_apn || m.group_key;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      matches.push(row(m));
+      if (matches.length >= 12) break;
+    }
+    return NextResponse.json({ matches, warning: people.warning || undefined });
   }
 
   const detailApn = apnKey(url.searchParams.get('detail') || '');
@@ -939,6 +987,20 @@ export async function GET(request) {
     }
   }
 
+  // ---- who, as well as where ----
+  //
+  // The search box takes a name or a phone number as readily as an address,
+  // and both have to become a list of APNs before the parcel query can ask
+  // for those homes. Resolved once, here, rather than inside the builder
+  // below: `build` runs three times for one request -- the count, the page
+  // and the mailing export each call it -- and this lookup should run once.
+  let personApns = [];
+  if (q) {
+    const found = await findParcelsByPerson(supabaseAdmin, q);
+    personApns = found.apns;
+    if (found.warning && !warnings.includes(found.warning)) warnings.push(found.warning);
+  }
+
   // ---- the parcel page, filtered and counted by the database ----
   //
   // withScore says whether the view in front of us carries the seller score.
@@ -1126,6 +1188,14 @@ export async function GET(request) {
       }
       if (digits.length >= 3) {
         terms.push(`${withMap ? 'resolved_apn' : 'apn_normalized'}.like.*${digits}*`);
+      }
+      // The homes an owner name, a contact name or a phone number matched,
+      // resolved above. One more alternative in the same OR, so a typed
+      // string finds the home whether it is the address, the APN, the
+      // community, the zip, the person or the number -- and so every other
+      // filter on the bar still narrows the result.
+      if (personApns.length) {
+        terms.push(`${withMap ? 'resolved_apn' : 'apn_normalized'}.in.(${personApns.join(',')})`);
       }
       sel = sel.or(terms.join(','));
     }
