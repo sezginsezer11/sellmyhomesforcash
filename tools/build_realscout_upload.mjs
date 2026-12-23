@@ -107,18 +107,37 @@ const main = async () => {
   // send mail to the wrong door, so nothing is stripped here at all.
   const addrByApn = new Map();
   const rowsByApn = new Map();
+  // Single family or attached. farm.properties is the system of record and
+  // covers the homes that have owners, which is all of these; the MLS
+  // sub-type fills in where the county import left it blank. Asked for
+  // because a townhouse owner and a single-family owner want different mail,
+  // and RealScout's search is set up per type.
+  const typeByApn = new Map();
   for (let i = 0; i < apns.length; i += 200) {
     const slice = apns.slice(i, i + 200);
     const { data: irs, error: e1 } = await farm.from('import_rows').select('data').in('data->>_apn10', slice);
     if (e1) throw new Error('import_rows: ' + e1.message);
     for (const r of irs || []) if (!rowsByApn.has(r.data['_apn10'])) rowsByApn.set(r.data['_apn10'], r.data);
     const { data: props, error: e3 } = await farm.from('properties')
-      .select('apn,address_line').in('apn', slice);
+      .select('apn,address_line,property_type').in('apn', slice);
     if (e3) throw new Error('properties: ' + e3.message);
-    for (const pr of props || []) if (pr.address_line) addrByApn.set(pr.apn, pr.address_line);
+    for (const pr of props || []) {
+      if (pr.address_line) addrByApn.set(pr.apn, pr.address_line);
+      if (pr.property_type) typeByApn.set(pr.apn, pr.property_type);
+    }
+    const { data: mls, error: e4 } = await pub.from('mls_parcels_mapped')
+      .select('resolved_apn,property_sub_type').in('resolved_apn', slice);
+    if (e4) throw new Error('mls_parcels_mapped: ' + e4.message);
+    for (const m of mls || []) {
+      if (!m.property_sub_type || typeByApn.has(m.resolved_apn)) continue;
+      typeByApn.set(m.resolved_apn,
+        /single family/i.test(m.property_sub_type) ? 'single_family' : 'attached');
+    }
     process.stdout.write('\r  ' + Math.min(i + 200, apns.length) + '/' + apns.length);
   }
   console.log('');
+  // Said in the two words Sez uses, not the five the MLS uses.
+  const propertyType = (apn) => ({ single_family: 'single family', attached: 'attached' })[typeByApn.get(apn)] || '';
 
   // The name index is built from this database's own owners, so it knows which
   // token is a given name in these neighbourhoods -- which a generic list
@@ -175,6 +194,19 @@ const main = async () => {
     return local + '@' + domain;
   };
 
+  // What we have already handed to RealScout. These people are not refusing
+  // anything -- they are on RealScout now and about to start getting the
+  // drip -- so they are kept out of the suppression list and checked
+  // separately. Needed because a contact only starts excluding itself once a
+  // RealScout contact sync has run, and batch 1 went out before one did.
+  console.log('Reading what has already been uploaded...');
+  const uploaded = new Map();
+  for (const r of await page(pub, 'realscout_uploaded', 'email,batch,uploaded_on', 'email')) {
+    const k = foldEmail(r.email);
+    if (k) uploaded.set(k, r.batch + ' on ' + r.uploaded_on);
+  }
+  console.log('  ' + uploaded.size + ' addresses already uploaded');
+
   console.log('Reading which homes RealScout already reaches...');
   const rsCovered = new Set(
     (await page(pub, 'realscout_covered_parcels', 'apn', 'apn')).map((r) => r.apn));
@@ -216,6 +248,61 @@ const main = async () => {
       && x.slice(0, 3) === y.slice(0, 3) && x.slice(-3) === y.slice(-3);
   };
 
+  // Does the name agree with the address it is going to?
+  //
+  // Not a filter -- a Mailchimp signup is free to use an address that says
+  // nothing about their name, and 'enidwang@' for Wei Wang is a real person
+  // using a real name. It is a flag, so Sez can look down the batch and see
+  // which greetings rest on something and which rest on a Mailchimp field
+  // nobody has checked.
+  //
+  // 'yes' where a name is in the address; 'no' where neither name is and the
+  // address is a word rather than a string of digits; blank where there is
+  // nothing to judge (an address like 'sd92130@' agrees and disagrees with
+  // nothing).
+  const nameMatchesEmail = (first, last, email) => {
+    const local = String(email || '').split('@')[0].toLowerCase().replace(/[^a-z]/g, '');
+    const f = String(first || '').toLowerCase().replace(/[^a-z]/g, '');
+    const l = String(last || '').toLowerCase().replace(/[^a-z]/g, '');
+    if (!local || (!f && !l)) return '';
+
+    // One name is a shortening of the other: "ant" for Anthony, "kim" for
+    // Kimberly, "chris" for Christopher. Three letters, because two would
+    // make "Jo" agree with "Jonathan", "Joseph" and "Joan" alike.
+    const akin = (a, b) => a.length >= 3 && b.length >= 3
+      && (a.startsWith(b.slice(0, 3)) || b.startsWith(a.slice(0, 3)));
+
+    // The given name is in the address somewhere: arundhati_datta for Arun
+    // Datta, natasha_rabe for Natasha Conahan, who married.
+    if (f.length >= 3 && local.includes(f)) return 'yes';
+    if (f.length >= 3 && akin(local, f)) return 'yes';
+
+    if (l.length >= 3) {
+      const at = local.indexOf(l);
+      if (at >= 0) {
+        // What sits between the start of the address and the surname decides
+        // whether this is the same person. Nothing, or one to three letters,
+        // is initials -- scwittman is S.C. Wittman, cxdisimone is C.X.
+        // Disimone. Whole words are not: katywilson2003 is Katy, and the name
+        // on title is Todd.
+        const before = local.slice(0, at);
+        if (before.length <= 3) return 'yes';
+        if (f && akin(before, f)) return 'yes';
+        // The surname is right and the given name belongs to somebody else.
+        // THIS is the one worth Sez's eye: greeting them by the name on title
+        // writes "Hi Todd" into Katy's inbox. Flagged, not dropped -- a
+        // couple sharing a mailbox is normal, and which name to greet is
+        // his call.
+        return 'surname only';
+      }
+    }
+
+    // Nothing in common. Below five letters there is nothing to read either
+    // way -- an address like sd92130@ agrees and disagrees with nothing.
+    if (local.length < 5) return '';
+    return 'no';
+  };
+
   console.log('Building the name index...');
   const idxRows = await page(farm, 'owners', 'owner_name,first_name,last_name,company_name', 'id');
   const index = buildNameIndex(idxRows);
@@ -226,8 +313,20 @@ const main = async () => {
   let nameOrderUnknown = 0;
   let alreadyGone = 0;
   let alreadyOnRealscout = 0;
+  let alreadyUploaded = 0;
   let onDoNotUpload = 0;
   const bySource = {};
+
+  // "Anu & Hari Veeragandham" is two people in one field, which is how Real
+  // Geeks records a couple who signed up together. RealScout's import has
+  // columns for exactly this, so the second person goes there rather than
+  // into the greeting: "Hi Anu & Hari" is not a name, and dropping Hari
+  // would lose a person the household told us about.
+  const splitCouple = (first, last) => {
+    const m = String(first || '').match(/^(.+?)\s*(?:&|\band\b)\s*(.+)$/i);
+    if (!m) return { first, last, second_first: '', second_last: '' };
+    return { first: m[1].trim(), last, second_first: m[2].trim(), second_last: last };
+  };
 
   for (const c of cands) {
     let first = (c.rg_first || '').trim();
@@ -262,14 +361,30 @@ const main = async () => {
       }
     }
 
+    const couple = splitCouple(first, last);
+    first = couple.first;
     const row = {
       first_name: first, last_name: last, email: c.email,
+      second_first_name: couple.second_first, second_last_name: couple.second_last,
       home_address: addrByApn.get(c.apn) || c.address || '', apn: c.apn || '',
       community: c.map_community || c.community_name || '', area: c.map_area || '',
       name_source: source || '', neverbounce: c.nb_result || 'not checked',
       mailchimp_opener: c.is_opener ? 'yes' : '', seller_score: c.seller_score ?? '',
+      property_type: propertyType(c.apn),
+      postal_code: String(c.postal_code || '').slice(0, 5),
+      lead_source: c.from_realgeeks ? 'Real Geeks' : 'Mailchimp',
+      name_matches_email: nameMatchesEmail(first, last, c.email),
       home_on_do_not_mail: c.apn && blocked.has(c.apn) ? 'yes' : '',
     };
+
+    const sent = uploaded.get(foldEmail(c.email));
+    if (sent) {
+      alreadyUploaded += 1;
+      unnamed.push({ ...row, name_source: (source || 'no dependable name')
+        + ' — already uploaded to RealScout (' + sent + ')' });
+      continue;
+    }
+
     const supp = suppressed.get(foldEmail(c.email));
     if (supp) {
       onDoNotUpload += 1;
@@ -350,8 +465,10 @@ const main = async () => {
   named.sort(sorter);
   unnamed.sort(sorter);
 
-  const COLS = ['first_name', 'last_name', 'email', 'home_address', 'apn', 'community', 'area',
-    'name_source', 'neverbounce', 'mailchimp_opener', 'seller_score', 'home_on_do_not_mail'];
+  const COLS = ['first_name', 'last_name', 'second_first_name', 'second_last_name', 'email',
+    'home_address', 'apn', 'community', 'area',
+    'property_type', 'name_source', 'name_matches_email', 'neverbounce', 'mailchimp_opener',
+    'seller_score', 'home_on_do_not_mail'];
   const csv = (rows) => [COLS.join(',')].concat(rows.map((r) => COLS.map((k) => {
     const v = r[k] == null ? '' : String(r[k]);
     return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
@@ -368,17 +485,96 @@ const main = async () => {
   // the unproven ones are in the main file and can follow once the first
   // batches have come back clean.
   const batchArea = process.env.BATCH_AREA;
+  const batchAll = process.env.BATCH_ALL === '1';
   const batchSize = Number(process.env.BATCH_SIZE || 25);
-  if (batchArea) {
-    const pool = named.filter((r) => r.area === batchArea && r.neverbounce === 'valid'
-      && r.home_on_do_not_mail !== 'yes');
+  const batchLabel = process.env.BATCH_LABEL || 'batch';
+  if (batchArea || batchAll) {
+    // `named` is already in Sez's order of attack -- AREA_ORDER, then
+    // NeverBounce verdict, then openers, then seller score -- so a batch
+    // across every area is just the top of it. BATCH_AREA narrows to one.
+    // A batch needs a FULL personal name. "Josh" with no surname is a real
+    // person but not a full name, and a RealScout contact with an empty
+    // last_name is one Sez cannot tell apart from the next Josh. Those stay
+    // in the main file and can go up once a surname is found for them.
+    const noSurname = named.filter((r) => (batchAll || r.area === batchArea)
+      && r.neverbounce === 'valid' && r.home_on_do_not_mail !== 'yes'
+      && (r.first_name || '').trim() && !(r.last_name || '').trim());
+    const pool = named.filter((r) => (batchAll || r.area === batchArea)
+      && r.neverbounce === 'valid' && r.home_on_do_not_mail !== 'yes'
+      && (r.first_name || '').trim() && (r.last_name || '').trim());
     const batch = pool.slice(0, batchSize);
-    const bf = path.join(outdir, 'realscout-batch-'
-      + batchArea.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + stamp + '.csv');
+    const slug = (batchArea || 'all-areas').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const bf = path.join(outdir, 'realscout-batch-' + slug + '-' + stamp + '.csv');
     fs.writeFileSync(bf, csv(batch));
-    console.log('\nBATCH for ' + batchArea + ': ' + batch.length + ' of ' + pool.length
-      + ' valid, named, not at a do-not-mail home');
+
+    // The same file again in RealScout's own import shape, with the headers
+    // and the tier tags batch 1 went up with. Tier 1 is an opener -- somebody
+    // who has already read one of Sez's emails -- and Tier 3 is everybody
+    // else; the second tag is the community, so RealScout can group them.
+    //
+    // phone_number is left empty, as it was in batch 1. These numbers are
+    // skip-traced, DNC governs calling, and nobody asked for a calling list.
+    const CITY_BY_ZIP = { '92014': 'Del Mar', '92067': 'Rancho Santa Fe', '92091': 'Rancho Santa Fe' };
+    const IMPORT_COLS = ['email', 'secondary_email', 'secondary_first_name', 'secondary_last_name',
+      'first_name', 'last_name', 'phone_number', 'source', 'street_address', 'city',
+      'state_abbrev', 'postal_code', 'note', 'tags'];
+    const importRow = (r) => ({
+      email: r.email, secondary_email: '',
+      secondary_first_name: r.second_first_name || '',
+      secondary_last_name: r.second_last_name || '',
+      first_name: r.first_name, last_name: r.last_name, phone_number: '',
+      source: r.lead_source, street_address: r.home_address,
+      city: CITY_BY_ZIP[r.postal_code] || 'San Diego', state_abbrev: 'CA',
+      postal_code: r.postal_code, note: '',
+      tags: [r.mailchimp_opener === 'yes' ? 'RealScout Tier 1' : 'RealScout Tier 3',
+        r.community].filter(Boolean).join(','),
+    });
+    const importCsv = [IMPORT_COLS.join(',')].concat(batch.map((r) => {
+      const ir = importRow(r);
+      return IMPORT_COLS.map((k) => {
+        const v = ir[k] == null ? '' : String(ir[k]);
+        return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+      }).join(',');
+    })).join('\n') + '\n';
+    const imf = path.join(outdir, 'realscout-import-' + batchLabel + '-' + batch.length + '.csv');
+    fs.writeFileSync(imf, importCsv);
+
+    console.log('\nBATCH ' + (batchArea || 'across all areas in order') + ': ' + batch.length
+      + ' of ' + pool.length + ' valid, named, not at a do-not-mail home');
     console.log('  ' + bf);
+    console.log('  ' + imf + '  (RealScout import shape)');
+    console.log('\n  #  name / email / address / community / area / opener / source / type / name=email');
+    batch.forEach((r, i) => {
+      console.log('  ' + String(i + 1).padStart(2) + '  '
+        + (r.first_name + ' ' + r.last_name).padEnd(24) + r.email.padEnd(32)
+        + (r.home_address || '').padEnd(30) + (r.community || '-').padEnd(22)
+        + (r.area || '-').padEnd(26)
+        + (r.mailchimp_opener === 'yes' ? 'opener' : '      ').padEnd(8)
+        + (r.lead_source || '').padEnd(12) + (r.property_type || '?').padEnd(15)
+        + (r.name_matches_email === 'no' ? 'NAME DOES NOT MATCH EMAIL' : r.name_matches_email));
+    });
+    const mismatched = batch.filter((r) => r.name_matches_email === 'no'
+      || r.name_matches_email === 'surname only');
+    console.log('\n  Names that do not match the email: ' + mismatched.length);
+    for (const r of mismatched) {
+      console.log('    ' + (r.first_name + ' ' + r.last_name).padEnd(24) + r.email.padEnd(32)
+        + (r.name_matches_email === 'surname only'
+          ? 'surname matches, the given name does not'
+          : 'neither name is in the address'));
+    }
+    if (noSurname.length) {
+      console.log('\n  Held out of the batch for want of a surname: ' + noSurname.length);
+      for (const r of noSurname) {
+        console.log('    ' + (r.first_name || '?').padEnd(24) + r.email.padEnd(32) + (r.area || '-'));
+      }
+    }
+    console.log('\n  Left in the pool after this batch, by area:');
+    const rest = pool.slice(batch.length);
+    const m = new Map();
+    for (const r of rest) m.set(r.area || '(none)', (m.get(r.area || '(none)') || 0) + 1);
+    for (const a of AREA_ORDER) if (m.get(a)) console.log('    ' + String(m.get(a)).padStart(4) + '  ' + a);
+    for (const [k, v] of m) if (!AREA_ORDER.includes(k)) console.log('    ' + String(v).padStart(4) + '  ' + k);
+    console.log('    ' + String(rest.length).padStart(4) + '  TOTAL');
   }
 
   const tally = (rows, key) => {
@@ -387,7 +583,8 @@ const main = async () => {
     return [...m.entries()].sort((a, b) => b[1] - a[1]);
   };
 
-  console.log('\nOn the do-not-upload list, held back: ' + onDoNotUpload);
+  console.log('\nAlready uploaded to RealScout, held back: ' + alreadyUploaded);
+  console.log('On the do-not-upload list, held back: ' + onDoNotUpload);
   console.log('Home already reached by RealScout, held back: ' + alreadyOnRealscout);
   console.log('Same person as one who already said no, held back: ' + alreadyGone);
   console.log('One person on their home twice, second address held back: ' + dropped.length);
