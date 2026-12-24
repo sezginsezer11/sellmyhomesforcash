@@ -463,7 +463,7 @@ export async function GET(request) {
   const detailApn = apnKey(url.searchParams.get('detail') || '');
   if (detailApn) {
     const db = farmDb();
-    const out = { apn: detailApn, property: null, owners: [], people: [], contacts: { phones: [], emails: [] }, propstream: null, roster: [], warnings: [] };
+    const out = { apn: detailApn, property: null, owners: [], people: [], contacts: { phones: [], emails: [] }, propstream: null, roster: [], history: [], warnings: [] };
     try {
       const [{ data: prop }, { data: links }] = await Promise.all([
         db.from('properties').select('*').eq('apn', detailApn).maybeSingle(),
@@ -712,6 +712,51 @@ export async function GET(request) {
     } catch (e) {
       return NextResponse.json({ error: e.message || 'Could not read the homeowner database.' }, { status: 500 });
     }
+    // ---- what the MLS has watched happen to this home ----
+    // One listing becomes one or two events: it was listed, and then it either
+    // sold or came off the market without selling. Those are different facts
+    // about the same listing and a history that showed only the last of them
+    // would hide how long a home has been trying to sell -- which, for this
+    // CRM, is the whole point of looking.
+    try {
+      const { data: listings } = await supabaseAdmin
+        .from('mls_listings')
+        .select('mls_number,status_normalized,listing_contract_date,off_market_date,'
+          + 'close_date,orig_list_price,current_price,close_price,living_area')
+        .eq('apn_normalized', detailApn);
+
+      const events = [];
+      const money = (v) => (v == null || v === '' ? null : Number(v));
+      const OFF = { expired: 'Expired', canceled: 'Canceled', cancelled: 'Canceled',
+        withdrawn: 'Withdrawn' };
+      for (const l of listings || []) {
+        const sqft = money(l.living_area) || null;
+        const asked = money(l.current_price) ?? money(l.orig_list_price);
+        if (l.close_date) {
+          events.push({ date: l.close_date, event: 'Sold', price: money(l.close_price),
+            sqft, mls: l.mls_number });
+        } else if (l.off_market_date && OFF[l.status_normalized]) {
+          events.push({ date: l.off_market_date, event: OFF[l.status_normalized],
+            price: asked, sqft, mls: l.mls_number });
+        }
+        if (l.listing_contract_date) {
+          events.push({ date: l.listing_contract_date, event: 'Listed',
+            price: money(l.orig_list_price), sqft, mls: l.mls_number });
+        }
+      }
+      // Newest first. Two events can share a date -- listed and withdrawn the
+      // same day happens -- so the tie is broken to read in the order things
+      // actually happen rather than at random.
+      const RANK = { Sold: 0, Expired: 1, Canceled: 1, Withdrawn: 1, Listed: 2 };
+      events.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1
+        : (RANK[a.event] ?? 9) - (RANK[b.event] ?? 9)));
+      out.history = events;
+    } catch {
+      // History is an extra on this screen, not the reason it exists: if the
+      // listings table will not answer, the profile still opens.
+      out.warnings.push('Could not read the listing history.');
+    }
+
     return NextResponse.json(out);
   }
 
@@ -1037,6 +1082,9 @@ export async function GET(request) {
 
   // ---- the filter bar, same vocabulary as the Off Market search ----
   const address = (url.searchParams.get('address') || '').trim();
+  // The two boxes beside the address box on the first filter line.
+  const ownerQ = (url.searchParams.get('owner') || '').trim();
+  const phoneQ = (url.searchParams.get('phone') || '').trim();
   const community = (url.searchParams.get('community') || '').trim();
   const mappedCommunities = splitCsv(url.searchParams.get('mapped_community'));
   const areas = splitCsv(url.searchParams.get('area'));
@@ -1054,6 +1102,10 @@ export async function GET(request) {
   const statuses = splitCsv(url.searchParams.get('status')).filter((s) => s !== 'all');
   const offFrom = url.searchParams.get('off_from') || '';
   const offTo = url.searchParams.get('off_to') || '';
+  // When the home last sold, which is a different question from when it last
+  // came off the market: a listing can expire without a sale.
+  const soldFrom = url.searchParams.get('sold_from') || '';
+  const soldTo = url.searchParams.get('sold_to') || '';
   const priceMin = url.searchParams.get('price_min') || '';
   const priceMax = url.searchParams.get('price_max') || '';
   const sqftMin = url.searchParams.get('sqft_min') || '';
@@ -1254,6 +1306,35 @@ export async function GET(request) {
     if (found.warning && !warnings.includes(found.warning)) warnings.push(found.warning);
   }
 
+  // The owner-name and phone boxes on the first filter line. They are not the
+  // search box: the search box takes one string and asks "is this an address,
+  // a name or a number", so its answer is ORed with the address match. A box
+  // of its own is one more condition the home must meet, so these narrow.
+  //
+  // null means the box is empty and filters nothing. An empty ARRAY means it
+  // was filled in and matched no home, which has to return no rows rather than
+  // every row -- the difference a `.length` test would lose.
+  let ownerApns = null;
+  let phoneApns = null;
+  for (const [term, kind] of [[ownerQ, 'name'], [phoneQ, 'phone']]) {
+    if (!term) continue;
+    const found = await findParcelsByPerson(supabaseAdmin, term, { only: kind });
+    if (found.warning && !warnings.includes(found.warning)) warnings.push(found.warning);
+    // A capped lookup returns NO apns, because the ones it holds are a
+    // fragment of the match and filtering by them would be a wrong answer
+    // wearing a precise face. Leaving the filter unapplied is the honest
+    // reading: every home, and a line saying the term is too broad. Treating
+    // the empty list as "matched nothing" would answer a typed area code with
+    // "no homes match", which is the opposite of the truth.
+    if (found.capped) {
+      warnings.push(kind === 'name'
+        ? `"${term}" is on too many homes to filter by, so the owner name was not applied. Type more of the name.`
+        : `"${term}" is on too many homes to filter by, so the phone number was not applied. Type more digits.`);
+      continue;
+    }
+    if (kind === 'name') ownerApns = found.apns; else phoneApns = found.apns;
+  }
+
   // ---- the parcel page, filtered and counted by the database ----
   //
   // withScore says whether the view in front of us carries the seller score.
@@ -1310,8 +1391,14 @@ export async function GET(request) {
       else if (named.length) sel = sel.in('last_status', named);
     }
 
+    // ANDed, unlike the search box: see where these are resolved above.
+    if (ownerApns) sel = sel.in(withMap ? 'resolved_apn' : 'apn_normalized', ownerApns);
+    if (phoneApns) sel = sel.in(withMap ? 'resolved_apn' : 'apn_normalized', phoneApns);
+
     if (offFrom) sel = sel.gte('last_off_market_date', offFrom);
     if (offTo) sel = sel.lte('last_off_market_date', offTo);
+    if (soldFrom) sel = sel.gte('last_close_date', soldFrom);
+    if (soldTo) sel = sel.lte('last_close_date', soldTo);
     // Price filters run against the last recorded SALE price — the price this
     // table shows. A parcel that has never sold has none, so a price floor
     // excludes it, which is the honest answer rather than a zero.

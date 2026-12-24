@@ -67,8 +67,9 @@ const COLUMNS = [
 // Everything the filter bar can hold, in one place: the Search button copies
 // this shape across to what's actually being queried.
 const EMPTY = {
-  q: '', address: '', community: '', mapped: [], elementary: [], middle: [], high: [],
-  zip: '', zipNot: '', areas: [], statuses: [], offFrom: '', offTo: '', priceMin: '', priceMax: '',
+  q: '', address: '', owner: '', phone: '', community: '', mapped: [], elementary: [], middle: [], high: [],
+  zip: '', zipNot: '', areas: [], statuses: [], offFrom: '', offTo: '',
+  soldFrom: '', soldTo: '', priceMin: '', priceMax: '',
   sqftMin: '', sqftMax: '', beds: '', baths: '', builtFrom: '', builtTo: '',
   subTypes: [], lists: [], tags: [], source: 'all',
   // The seller score. One of '' (any), 'none' (nobody has scored it), a band
@@ -717,7 +718,7 @@ function Table({ token }) {
   // The filter grid is a drop-down, shut on arrival, so the results start near
   // the top of the page instead of below two rows of controls. The draft
   // filters live out here, so closing the panel keeps whatever was typed.
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(true);
   const [rows, setRows] = useState([]);
   const [matched, setMatched] = useState(0);
   // The row whose detail drawer is open, or null. Holding the row itself, not
@@ -805,7 +806,9 @@ function Table({ token }) {
       middle_school: a.middle.join(','),
       high_school: a.high.join(','),
       status: a.statuses.join(','),
+      owner: a.owner, phone: a.phone,
       off_from: a.offFrom, off_to: a.offTo,
+      sold_from: a.soldFrom, sold_to: a.soldTo,
       price_min: a.priceMin, price_max: a.priceMax,
       sqft_min: a.sqftMin, sqft_max: a.sqftMax,
       beds: a.beds, baths: a.baths,
@@ -1045,6 +1048,17 @@ function Table({ token }) {
       clear: drop({ zipNot: zipList(applied.zipNot).filter((x) => x !== z).join(', ') }),
     }));
     listChip('statuses', statusOptions);
+    if (applied.owner) out.push({
+      key: 'owner', label: 'Owner: ' + applied.owner, clear: drop({ owner: '' }),
+    });
+    if (applied.phone) out.push({
+      key: 'phone', label: 'Phone: ' + applied.phone, clear: drop({ phone: '' }),
+    });
+    if (applied.soldFrom || applied.soldTo) out.push({
+      key: 'sold',
+      label: 'Sold ' + (applied.soldFrom || 'any') + ' to ' + (applied.soldTo || 'any'),
+      clear: drop({ soldFrom: '', soldTo: '' }),
+    });
     if (applied.offFrom || applied.offTo) out.push({
       id: 'off',
       label: 'Off-market ' + (applied.offFrom || 'any') + ' to ' + (applied.offTo || 'any'),
@@ -1093,7 +1107,9 @@ function Table({ token }) {
   // in plain view above it -- a badge pointing at a panel that looks empty.
   const PANEL_KEYS = ['areas', 'elementary', 'middle', 'high', 'zipNot', 'subTypes',
     'priceMin', 'priceMax', 'sqftMin', 'sqftMax', 'builtFrom', 'builtTo', 'beds', 'baths',
-    'offFrom', 'offTo', 'occupancy', 'lists', 'tags', 'leads', 'contacts', 'nb', 'emails', 'source'];
+    'owner', 'phone',
+    'offFrom', 'offTo', 'soldFrom', 'soldTo', 'occupancy', 'lists', 'tags', 'leads',
+    'contacts', 'nb', 'emails', 'source'];
   const panelCount = PANEL_KEYS.filter((k) => {
     const v = applied[k];
     if (k === 'source') return v !== 'all';
@@ -1251,60 +1267,16 @@ function Table({ token }) {
         onFocusCapture={ensureOptions} onMouseDownCapture={ensureOptions}>
         {/* The ones he uses every day stay in view. The rest fold away, so 28
             controls of equal weight no longer bury the five that matter. */}
+        {/* Sez's layout: six lines, each one row on a wide screen, wrapping on
+            a narrow one. The panel opens by default because every filter now
+            lives in it -- folded shut by default it would have hidden the
+            address box, which is the control he uses most. */}
         <div className="f-topbar">
-          <AddressSuggest token={token} value={draft.q} onChange={set('q')} onPick={openSuggested} />
-          {/* One community filter, from his My Maps boundaries -- the same
-              source as the Community and Area columns. The MLS's own
-              subdivision text used to sit beside this in a look-alike box; the
-              two were easy to mix up, so the map is the one that stayed. */}
-          <span className="f-mappick">
-            <MultiSelect placeholder="Any community"
-              options={opts.communities.map((c) => ({ value: c.name, label: `${c.name} (${c.count})` }))}
-              selected={draft.mapped} onChange={set('mapped')} pending={optsPending} error={optsError} />
-            <button type="button" className="f-mapbtn" onClick={() => setMapOpen(true)}
-              title="Pick communities by pointing at them on your My Maps boundaries">Map</button>
-          </span>
-          <span className="f-zipticks">
-            {FARM_ZIPS.map((z) => {
-              const on = zipList(draft.zip).includes(z);
-              return (
-                <label key={z} className={'f-ziptick' + (on ? ' on' : '')}>
-                  <input type="checkbox" checked={on} onChange={() => toggleZip(z)} />
-                  {z}
-                </label>
-              );
-            })}
-          </span>
-          <MultiSelect placeholder="All statuses" options={statusOptions}
-            selected={draft.statuses} onChange={set('statuses')} pending={optsPending} error={optsError} />
-          <span className="f-scorefield">
-            <select className={'f-scoreband' + (draft.scoreBand ? ' on' : '')}
-              value={draft.scoreBand}
-              title="Seller score, 0-100. 2,956 parcels have one; the rest have none, which is not a zero."
-              onChange={(e) => {
-                const v = e.target.value;
-                setDraft((d) => ({ ...d, scoreBand: v, ...(v === 'custom' ? {} : { scoreMin: '', scoreMax: '' }) }));
-              }}>
-              {SCORE_BANDS.map(([v, l]) => <option key={v || 'any'} value={v}>{v && v !== 'custom' && v !== 'none' ? `Score ${l}` : l}</option>)}
-            </select>
-            {draft.scoreBand === 'custom' && (
-              <span className="f-scorerange">
-                <input className="f-scorenum" type="number" min="0" max="100" placeholder="Min"
-                  title="Lowest score to include (inclusive). Leave blank for no floor."
-                  value={draft.scoreMin} onChange={(e) => set('scoreMin')(e.target.value)} />
-                <span>to</span>
-                <input className="f-scorenum" type="number" min="0" max="100" placeholder="Max"
-                  title="Highest score to include (inclusive). Leave blank for no ceiling."
-                  value={draft.scoreMax} onChange={(e) => set('scoreMax')(e.target.value)} />
-              </span>
-            )}
-          </span>
-
           <button type="button" className={'f-filtertoggle' + (filtersOpen ? ' on' : '')}
             aria-expanded={filtersOpen}
             onClick={() => { if (!filtersOpen) ensureOptions(); setFiltersOpen((o) => !o); }}>
             <span className="f-caret">{filtersOpen ? '\u25be' : '\u25b8'}</span>
-            More filters
+            Filters
             {panelCount > 0 && <span className="f-filtercount">{panelCount}</span>}
           </button>
           <button className="f-resetbtn" type="button" onClick={reset} disabled={loading}
@@ -1315,9 +1287,53 @@ function Table({ token }) {
 
         {filtersOpen && (
           <div className="f-panel">
-            <section className="f-fsection">
-              <h4>Location</h4>
-              <div className="f-fgrid">
+
+            {/* 1 -- who and where, by name */}
+            <div className="f-fline">
+              <span className="f-flinelabel">Address &amp; people</span>
+              <div className="f-flinefields">
+                <AddressSuggest token={token} value={draft.q} onChange={set('q')} onPick={openSuggested} />
+                <input className="f-ftext" placeholder="Owner name\u2026"
+                  title={'First and last name, or the name on title. Matches the start of any word '
+                    + 'in the name, so "Wu" finds Wu and "Ran Sal" finds Ranjit Salvi. 15,064 homes '
+                    + 'carry a name.'}
+                  value={draft.owner} onChange={(e) => set('owner')(e.target.value)} />
+                <input className="f-ftext" placeholder="Phone number\u2026"
+                  title={'Any phone on the home. Punctuation does not matter, and a few digits '
+                    + 'match the start of a number. 14,848 homes have one.'}
+                  value={draft.phone} onChange={(e) => set('phone')(e.target.value)} />
+              </div>
+            </div>
+
+            {/* 2 -- where on the map */}
+            <div className="f-fline">
+              <span className="f-flinelabel">Place</span>
+              <div className="f-flinefields">
+                <span className="f-zipticks">
+                  {FARM_ZIPS.map((z) => {
+                    const on = zipList(draft.zip).includes(z);
+                    return (
+                      <label key={z} className={'f-ziptick' + (on ? ' on' : '')}>
+                        <input type="checkbox" checked={on} onChange={() => toggleZip(z)} />
+                        {z}
+                      </label>
+                    );
+                  })}
+                </span>
+                <input className="f-zipinput" placeholder="Not zip(s)\u2026"
+                  title={'Zip codes to leave out, separated by commas or spaces. A zip ticked above and '
+                    + 'named here is left out -- the narrower instruction wins.'}
+                  value={draft.zipNot} onChange={(e) => set('zipNot')(e.target.value)} />
+                {/* From his My Maps boundaries, never from the MLS's own
+                    subdivision text -- the two used to sit side by side in
+                    look-alike boxes and were easy to mix up. */}
+                <span className="f-mappick">
+                  <MultiSelect placeholder="Community map"
+                    options={opts.communities.map((c) => ({ value: c.name, label: `${c.name} (${c.count})` }))}
+                    selected={draft.mapped} onChange={set('mapped')} pending={optsPending} error={optsError} />
+                  <button type="button" className="f-mapbtn" onClick={() => setMapOpen(true)}
+                    title="Pick communities by pointing at them on your My Maps boundaries">Map</button>
+                </span>
                 <MultiSelect placeholder="Any area (your map)"
                   options={opts.areas.map((a) => ({ value: a.name, label: `${a.name} (${a.count})` }))}
                   selected={draft.areas} onChange={set('areas')} pending={optsPending} error={optsError} />
@@ -1330,56 +1346,15 @@ function Table({ token }) {
                 <MultiSelect placeholder="Any high school"
                   options={opts.schools.high.map((x) => ({ value: x, label: x }))}
                   selected={draft.high} onChange={set('high')} pending={optsPending} error={optsError} />
-                <input className="f-zipinput" placeholder="Not zip(s)\u2026"
-                  title={'Zip codes to leave out, separated by commas or spaces. A zip ticked above and '
-                    + 'named here is left out -- the narrower instruction wins.'}
-                  value={draft.zipNot} onChange={(e) => set('zipNot')(e.target.value)} />
               </div>
-            </section>
+            </div>
 
-            <section className="f-fsection">
-              <h4>Home</h4>
-              <div className="f-fgrid">
-                <MultiSelect placeholder="Any property type"
-                  options={opts.sub_types.map((t) => ({ value: t, label: t }))}
-                  selected={draft.subTypes} onChange={set('subTypes')} pending={optsPending} error={optsError} />
-                <span className="f-range">
-                  <span className="f-rangelabel">Sale price</span>
-                  <input type="number" placeholder="$ from" title="Last recorded sale price"
-                    value={draft.priceMin} onChange={(e) => set('priceMin')(e.target.value)} />
-                  <span>to</span>
-                  <input type="number" placeholder="$ to" title="Last recorded sale price"
-                    value={draft.priceMax} onChange={(e) => set('priceMax')(e.target.value)} />
-                </span>
-                <span className="f-range">
-                  <span className="f-rangelabel">Sqft</span>
-                  <input type="number" placeholder="from" value={draft.sqftMin}
-                    onChange={(e) => set('sqftMin')(e.target.value)} />
-                  <span>to</span>
-                  <input type="number" placeholder="to" value={draft.sqftMax}
-                    onChange={(e) => set('sqftMax')(e.target.value)} />
-                </span>
-                <span className="f-range">
-                  <span className="f-rangelabel">Year built</span>
-                  <input type="number" placeholder="from" value={draft.builtFrom}
-                    onChange={(e) => set('builtFrom')(e.target.value)} />
-                  <span>to</span>
-                  <input type="number" placeholder="to" value={draft.builtTo}
-                    onChange={(e) => set('builtTo')(e.target.value)} />
-                </span>
-                <span className="f-range">
-                  <span className="f-rangelabel">At least</span>
-                  <input type="number" placeholder="beds" value={draft.beds}
-                    onChange={(e) => set('beds')(e.target.value)} />
-                  <input type="number" placeholder="baths" value={draft.baths}
-                    onChange={(e) => set('baths')(e.target.value)} />
-                </span>
-              </div>
-            </section>
-
-            <section className="f-fsection">
-              <h4>Sale history</h4>
-              <div className="f-fgrid">
+            {/* 3 -- what the MLS has watched happen */}
+            <div className="f-fline">
+              <span className="f-flinelabel">Market history</span>
+              <div className="f-flinefields">
+                <MultiSelect placeholder="All statuses" options={statusOptions}
+                  selected={draft.statuses} onChange={set('statuses')} pending={optsPending} error={optsError} />
                 <div className="f-datefield">
                   <span className="f-datelabel">Off-market date</span>
                   <div className="f-daterange">
@@ -1392,53 +1367,140 @@ function Table({ token }) {
                     )}
                   </div>
                 </div>
+                <div className="f-datefield">
+                  <span className="f-datelabel">Last sold</span>
+                  <div className="f-daterange">
+                    <TypedDateInput value={draft.soldFrom} onChange={set('soldFrom')} title="Sold from" />
+                    <span>to</span>
+                    <TypedDateInput value={draft.soldTo} onChange={set('soldTo')} title="Sold to" />
+                    {(draft.soldFrom || draft.soldTo) && (
+                      <button type="button" className="f-dateclear" title="Clear dates"
+                        onClick={() => setDraft((d) => ({ ...d, soldFrom: '', soldTo: '' }))}>\u2715</button>
+                    )}
+                  </div>
+                  <span className="f-datenote">
+                    A sale date is recorded for 13,700 of 31,163 homes, all from the MLS. A home it
+                    has never listed has none and is left out by either bound.
+                  </span>
+                </div>
+                <span className="f-range">
+                  <span className="f-rangelabel">Sale price</span>
+                  <input type="number" placeholder="$ from" title="Last recorded sale price"
+                    value={draft.priceMin} onChange={(e) => set('priceMin')(e.target.value)} />
+                  <span>to</span>
+                  <input type="number" placeholder="$ to" title="Last recorded sale price"
+                    value={draft.priceMax} onChange={(e) => set('priceMax')(e.target.value)} />
+                </span>
+              </div>
+            </div>
+
+            {/* 4 -- the building itself */}
+            <div className="f-fline">
+              <span className="f-flinelabel">Property</span>
+              <div className="f-flinefields">
+                <MultiSelect placeholder="Any property type"
+                  options={opts.sub_types.map((t) => ({ value: t, label: t }))}
+                  selected={draft.subTypes} onChange={set('subTypes')} pending={optsPending} error={optsError} />
+                <span className="f-range">
+                  <span className="f-rangelabel">Sqft</span>
+                  <input type="number" placeholder="from" value={draft.sqftMin}
+                    onChange={(e) => set('sqftMin')(e.target.value)} />
+                  <span>to</span>
+                  <input type="number" placeholder="to" value={draft.sqftMax}
+                    onChange={(e) => set('sqftMax')(e.target.value)} />
+                </span>
+                <span className="f-range">
+                  <span className="f-rangelabel">At least</span>
+                  <input type="number" placeholder="beds" value={draft.beds}
+                    onChange={(e) => set('beds')(e.target.value)} />
+                  <input type="number" placeholder="baths" value={draft.baths}
+                    onChange={(e) => set('baths')(e.target.value)} />
+                </span>
+                <span className="f-range">
+                  <span className="f-rangelabel">Year built</span>
+                  <input type="number" placeholder="from" value={draft.builtFrom}
+                    onChange={(e) => set('builtFrom')(e.target.value)} />
+                  <span>to</span>
+                  <input type="number" placeholder="to" value={draft.builtTo}
+                    onChange={(e) => set('builtTo')(e.target.value)} />
+                </span>
+              </div>
+            </div>
+
+            {/* 5 -- what you can reach them with */}
+            <div className="f-fline">
+              <span className="f-flinelabel">Reaching them</span>
+              <div className="f-flinefields">
                 <select className={'f-scoreband' + (draft.occupancy ? ' on' : '')}
                   value={draft.occupancy}
                   title={OCCUPANCY_TITLES[draft.occupancy]}
                   onChange={(e) => set('occupancy')(e.target.value)}>
                   {OCCUPANCY.map(([v, l]) => <option key={v || 'any'} value={v}>{l}</option>)}
                 </select>
-              </div>
-            </section>
-
-            <section className="f-fsection">
-              <h4>Contacts &amp; lists</h4>
-              <div className="f-fgrid">
-                <MultiSelect placeholder="Any list"
-                  options={opts.lists.map((l) => ({ value: l.id, label: `${l.name} (${l.item_count})` }))}
-                  selected={draft.lists} onChange={set('lists')} pending={optsPending} error={optsError} />
-                <MultiSelect placeholder="Any tag"
-                  options={opts.tags.map((t) => ({ value: t.tag, label: `${t.tag} (${t.count})` }))}
-                  selected={draft.tags} onChange={set('tags')} pending={optsPending} error={optsError} />
-                <MultiSelect placeholder="Any lead"
-                  options={LEAD_OPTIONS}
-                  titles={LEAD_TITLES}
-                  note="Every box you tick must be true \u2014 two ticks means both."
-                  selected={draft.leads}
-                  onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
                 <MultiSelect placeholder="Any contact info"
                   options={CONTACT_OPTIONS}
                   titles={CONTACT_TITLES}
                   note="Every box you tick must be true \u2014 two ticks means both."
                   selected={draft.contacts}
                   onChange={(v) => set('contacts')(normalizeContacts(draft.contacts, v))} />
-                <MultiSelect placeholder="Any NeverBounce result"
-                  options={NB_OPTIONS}
-                  titles={NB_TITLES}
-                  note="Any box you tick will do \u2014 a home qualifies if one of its addresses came back that way."
-                  selected={draft.nb}
-                  onChange={(v) => set('nb')(v)} />
                 <MultiSelect placeholder="Any email"
                   options={EMAIL_OPTIONS}
                   titles={EMAIL_TITLES}
                   note="Any box you tick counts \u2014 Gmail plus AOL means either."
                   selected={draft.emails}
                   onChange={set('emails')} />
+                <MultiSelect placeholder="Any NeverBounce result"
+                  options={NB_OPTIONS}
+                  titles={NB_TITLES}
+                  note="Any box you tick will do \u2014 a home qualifies if one of its addresses came back that way."
+                  selected={draft.nb}
+                  onChange={(v) => set('nb')(v)} />
+              </div>
+            </div>
+
+            {/* 6 -- how he has worked them */}
+            <div className="f-fline">
+              <span className="f-flinelabel">Our lists</span>
+              <div className="f-flinefields">
+                <MultiSelect placeholder="Any lead"
+                  options={LEAD_OPTIONS}
+                  titles={LEAD_TITLES}
+                  note="Every box you tick must be true \u2014 two ticks means both."
+                  selected={draft.leads}
+                  onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
+                <span className="f-scorefield">
+                  <select className={'f-scoreband' + (draft.scoreBand ? ' on' : '')}
+                    value={draft.scoreBand}
+                    title="Seller score, 0-100. 2,956 parcels have one; the rest have none, which is not a zero."
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setDraft((d) => ({ ...d, scoreBand: v, ...(v === 'custom' ? {} : { scoreMin: '', scoreMax: '' }) }));
+                    }}>
+                    {SCORE_BANDS.map(([v, l]) => <option key={v || 'any'} value={v}>{v && v !== 'custom' && v !== 'none' ? `Score ${l}` : l}</option>)}
+                  </select>
+                  {draft.scoreBand === 'custom' && (
+                    <span className="f-scorerange">
+                      <input className="f-scorenum" type="number" min="0" max="100" placeholder="Min"
+                        title="Lowest score to include (inclusive). Leave blank for no floor."
+                        value={draft.scoreMin} onChange={(e) => set('scoreMin')(e.target.value)} />
+                      <span>to</span>
+                      <input className="f-scorenum" type="number" min="0" max="100" placeholder="Max"
+                        title="Highest score to include (inclusive). Leave blank for no ceiling."
+                        value={draft.scoreMax} onChange={(e) => set('scoreMax')(e.target.value)} />
+                    </span>
+                  )}
+                </span>
+                <MultiSelect placeholder="Any list"
+                  options={opts.lists.map((l) => ({ value: l.id, label: `${l.name} (${l.item_count})` }))}
+                  selected={draft.lists} onChange={set('lists')} pending={optsPending} error={optsError} />
+                <MultiSelect placeholder="Any tag"
+                  options={opts.tags.map((t) => ({ value: t.tag, label: `${t.tag} (${t.count})` }))}
+                  selected={draft.tags} onChange={set('tags')} pending={optsPending} error={optsError} />
                 <select value={draft.source} onChange={(e) => set('source')(e.target.value)}>
                   {SOURCES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
               </div>
-            </section>
+            </div>
           </div>
         )}
       </form>
@@ -1912,6 +1974,7 @@ const css = `
   /* Date range: label above, three typed boxes below, as on Off Market. */
   .f-datefield { display: flex; flex-direction: column; gap: 2px; }
   .f-datelabel { font-size: 10.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #8a97a0; }
+  .f-datenote { display: block; font-size: 11px; color: #9aa4ab; line-height: 1.4; margin-top: 4px; max-width: 280px; }
   .f-daterange { display: flex; align-items: center; gap: 6px; font-size: 13px; color: #6a7a82; }
   .f-typeddate { display: inline-flex; align-items: center; gap: 2px; padding: 5px 8px; border: 1px solid #d3dade; border-radius: 8px; background: #fff; color: #9aa4ab; font-size: 13px; }
   .f-typeddate input { border: 0 !important; padding: 0 !important; border-radius: 0 !important; font-size: 13px !important; text-align: center; background: none; }
@@ -1978,13 +2041,31 @@ const css = `
   /* The drop-down, in four sections. */
   .f-panel { margin-top: 12px; border: 1px solid #e3e8ea; border-radius: 10px; background: #fafcfd;
     padding: 4px 16px 16px; }
-  .f-fsection { padding-top: 12px; }
-  .f-fsection h4 { margin: 0 0 8px; font-size: 12px; font-weight: 700; letter-spacing: .04em;
-    text-transform: uppercase; color: #6a7a82; }
-  .f-fgrid { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  .f-fgrid input, .f-fgrid select { padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px;
-    font-size: 14px; font-family: inherit; background: #fff; color: #1a2630; }
-  .f-fgrid input[type=number] { width: 110px; }
+  /* ---- the six filter lines ----
+     Each line is one row on a wide screen and wraps on a narrow one. The
+     fields flow rather than sitting in a fixed grid, because the lines hold
+     between three and seven controls of very different widths and a column
+     grid would either squeeze the date ranges or strand the short selects. */
+  .f-fline { display: flex; align-items: flex-start; gap: 12px; padding: 10px 0;
+    border-top: 1px solid #edf1f4; }
+  .f-fline:first-child { border-top: none; }
+  .f-flinelabel { flex: 0 0 104px; padding-top: 7px; font-size: 11px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: .04em; color: #8a949c; }
+  .f-flinefields { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 8px;
+    align-items: flex-start; }
+  .f-ftext { padding: 7px 10px; border: 1px solid #d3dade; border-radius: 8px;
+    font-size: 13.5px; font-family: inherit; background: #fff; color: #1c2b33; min-width: 170px; }
+  @media (max-width: 760px) {
+    .f-fline { flex-direction: column; gap: 6px; }
+    .f-flinelabel { flex: none; padding-top: 0; }
+  }
+
+  .f-flinefields input, .f-flinefields select { padding: 8px 10px; border: 1px solid #d3dade;
+    border-radius: 8px; font-size: 14px; font-family: inherit; background: #fff; color: #1a2630; }
+  .f-flinefields input[type=number] { width: 110px; }
+  /* The tick boxes inside the ZIP row are their own control and must not pick
+     up the box styling above. */
+  .f-flinefields .f-ziptick input { padding: 0; border: none; width: auto; }
 
   /* A range is one thing, so its two boxes sit together under one label
      instead of being two unrelated boxes called Min and Max. */

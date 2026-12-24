@@ -791,6 +791,12 @@ export function ParcelDetail({ token, row, onClose, onStep, position }) {
               <ParcelFacts row={row} county={data?.propstream?.fields} />
               {/* Moved here from beside the owners, where Sez asked for it. */}
               <ParcelLeadStatus row={row} />
+
+              <h5 className="f-histhead">
+                History
+                {data?.history?.length ? <span className="f-count">{data.history.length}</span> : null}
+              </h5>
+              <ParcelHistory history={data?.history} loading={loading} />
             </div>
 
             <div className="f-drawersection">
@@ -810,12 +816,79 @@ export function ParcelDetail({ token, row, onClose, onStep, position }) {
   );
 }
 
+// What the MLS has watched happen to this home: date, event, price, and the
+// price per square foot under it. Newest first.
+function ParcelHistory({ history, loading }) {
+  if (loading) return <p className="f-dim">Reading the history…</p>;
+  const events = history || [];
+  if (!events.length) {
+    return (
+      <p className="f-dim">
+        No listing history. The MLS has never listed this home, so there is nothing to show --
+        it is not that the home has never changed hands.
+      </p>
+    );
+  }
+  const money = (v) => (v == null ? '—' : '$' + Math.round(v).toLocaleString());
+  const perSqft = (p, sqft) => (p == null || !sqft ? null
+    : '$' + Math.round(p / sqft).toLocaleString() + '/sqft');
+  return (
+    <>
+      <table className="f-hist">
+        <thead>
+          <tr><th>Date</th><th>Event</th><th className="f-histright">Price</th></tr>
+        </thead>
+        <tbody>
+          {events.map((e, i) => (
+            <tr key={(e.mls || '') + e.date + e.event + i}>
+              <td className="f-mono">{e.date}</td>
+              <td><span className={'f-histtag f-hist-' + e.event.toLowerCase()}>{e.event}</span></td>
+              <td className="f-histright">
+                <span className="f-mono">{money(e.price)}</span>
+                {perSqft(e.price, e.sqft) && (
+                  <span className="f-histsqft f-mono">{perSqft(e.price, e.sqft)}</span>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="f-histnote">
+        From the MLS listings only. A listing shows twice where it was listed and then sold or
+        expired, because those are two things that happened. Rentals are not in this data yet.
+      </p>
+    </>
+  );
+}
+
 // The profile's own styles. Rendered by every screen that opens a profile.
 export function ParcelProfileStyle() {
   return <style>{profileCss}</style>;
 }
 
 const profileCss = `
+
+  /* ---- listing history ---- */
+  .f-histhead { margin: 16px 0 6px; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .05em; color: #5a6672; font-weight: 700;
+    display: flex; align-items: center; gap: 6px; }
+  .f-hist { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .f-hist th { text-align: left; font-size: 10px; text-transform: uppercase;
+    letter-spacing: .05em; color: #8a949c; font-weight: 600; padding: 0 0 5px;
+    border-bottom: 1px solid #e4e9ee; }
+  .f-hist td { padding: 7px 0; border-bottom: 1px solid #f0f3f6; vertical-align: top; }
+  .f-hist tr:last-child td { border-bottom: none; }
+  .f-histright { text-align: right; }
+  /* The price and its per-sqft sit in one cell, the second under the first, so
+     the two numbers for one event never read as two events. */
+  .f-histright span { display: block; }
+  .f-histsqft { font-size: 11px; color: #8a949c; margin-top: 1px; }
+  .f-histtag { display: inline-block; padding: 1px 7px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; }
+  .f-hist-sold { background: #e4f3e9; color: #1c5b34; }
+  .f-hist-listed { background: #e8eff7; color: #27486b; }
+  .f-hist-expired, .f-hist-canceled, .f-hist-withdrawn { background: #f2f0ea; color: #6b5f3e; }
+  .f-histnote { font-size: 11px; color: #9aa4ab; line-height: 1.45; margin: 8px 0 0; }
 
   .f-mono { font-variant-numeric: tabular-nums; }
   .f-psstrip { display: flex; gap: 10px; flex-wrap: wrap; margin: 10px 0 2px; }
