@@ -463,7 +463,7 @@ export async function GET(request) {
   const detailApn = apnKey(url.searchParams.get('detail') || '');
   if (detailApn) {
     const db = farmDb();
-    const out = { apn: detailApn, property: null, owners: [], people: [], contacts: { phones: [], emails: [] }, propstream: null, roster: [], history: [], warnings: [] };
+    const out = { apn: detailApn, property: null, owners: [], people: [], contacts: { phones: [], emails: [] }, propstream: null, roster: [], history: [], realscout: null, warnings: [] };
     try {
       const [{ data: prop }, { data: links }] = await Promise.all([
         db.from('properties').select('*').eq('apn', detailApn).maybeSingle(),
@@ -757,6 +757,29 @@ export async function GET(request) {
       out.warnings.push('Could not read the listing history.');
     }
 
+    // What RealScout has seen this home's contacts do. One home, so these are
+    // read straight rather than paged. Absent stays absent: a home with no
+    // RealScout contact gets null, not a row of noughts.
+    try {
+      const { data: eng } = await supabaseAdmin.from('parcel_realscout_engagement')
+        .select('opens_30d,opens_60d,opens_90d,clicks_30d,clicks_60d,clicks_90d')
+        .eq('apn', detailApn).maybeSingle();
+      const { data: vis } = await supabaseAdmin.from('parcel_realscout_visits')
+        .select('visit_day').eq('apn', detailApn).order('visit_day', { ascending: false });
+      const { data: sc } = await supabaseAdmin.from('parcel_realscout_score')
+        .select('realscout_score').eq('apn', detailApn).maybeSingle();
+      if (eng || (vis && vis.length) || sc) {
+        out.realscout = {
+          opens: eng ? { 30: eng.opens_30d, 60: eng.opens_60d, 90: eng.opens_90d } : null,
+          clicks: eng ? { 30: eng.clicks_30d, 60: eng.clicks_60d, 90: eng.clicks_90d } : null,
+          score: sc ? sc.realscout_score : null,
+          visits: (vis || []).map((v) => v.visit_day),
+        };
+      }
+    } catch {
+      out.warnings.push('Could not read the RealScout activity.');
+    }
+
     return NextResponse.json(out);
   }
 
@@ -992,6 +1015,10 @@ export async function GET(request) {
       // into RealScout, so the fact needs a bit of its own or it would be lost
       // for any home that takes a different colour.
       | (r.status === 'uploaded' ? 8388608 : 0)
+      // Listed AND sold, the counterpart of failed_to_sell. A close DATE is
+      // the test, not a close price: a sale with no price recorded is still a
+      // sale, and 'sold' is the question being asked.
+      | (r.last_close_date ? 16777216 : 0)
     );
 
     // A pin has one colour, and these are the order it is chosen in: opted out
@@ -1039,6 +1066,48 @@ export async function GET(request) {
     } catch {
       // The map is worth more than one column of it: a missing view costs the
       // score and nothing else.
+    }
+
+    // What RealScout has seen these homes' contacts do. Sent as dictionaries
+    // keyed by APN rather than as fields on every pin: 1,477 homes have a
+    // contact out of 29,902, so six more numbers per point would be 28,425
+    // homes carrying nulls.
+    const pageAll = async (table, select) => {
+      const out = [];
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabaseAdmin.from(table).select(select)
+          .order('apn', { ascending: true }).range(from, from + 999);
+        if (error) throw error;
+        out.push(...(data || []));
+        if (!data || data.length < 1000) break;
+      }
+      return out;
+    };
+
+    const engagement = {};
+    const visits = {};
+    try {
+      const rowsE = await pageAll('parcel_realscout_engagement',
+        'apn,opens_30d,opens_60d,opens_90d,clicks_30d,clicks_60d,clicks_90d');
+      for (const r of rowsE) {
+        if (r.apn == null) continue;
+        engagement[r.apn] = [Number(r.opens_30d) || 0, Number(r.opens_60d) || 0,
+          Number(r.opens_90d) || 0, Number(r.clicks_30d) || 0, Number(r.clicks_60d) || 0,
+          Number(r.clicks_90d) || 0];
+      }
+      // Visits come one row per visit, because they are dated and the filter
+      // takes any number of days. Turned into whole days since 1970 here, the
+      // same shape as the off-market date, so the browser compares integers.
+      const rowsV = await pageAll('parcel_realscout_visits', 'apn,visit_day');
+      for (const r of rowsV) {
+        if (r.apn == null || !r.visit_day) continue;
+        const t = Date.parse(r.visit_day + 'T00:00:00Z');
+        if (Number.isNaN(t)) continue;
+        (visits[r.apn] ||= []).push(Math.round(t / 86400000));
+      }
+      for (const k of Object.keys(visits)) visits[k].sort((a, b) => b - a);
+    } catch {
+      // The map is worth more than these columns of it.
     }
 
     const points = [];
@@ -1096,6 +1165,13 @@ export async function GET(request) {
       communities,
       zips,
       sub_types: subTypes,
+      engagement,
+      visits,
+      // The windows RealScout actually gives for opens and clicks. Its API caps
+      // window_days at 90, so there is no longer one to offer and none can be
+      // worked out from what is stored. Visits are dated and need no list.
+      alert_windows: [30, 60, 90],
+      visits_since: '2025-12-16',
       points,
       counts,
       // Said plainly rather than implied by a shorter list of pins.
@@ -1365,6 +1441,58 @@ export async function GET(request) {
   // null means the box is empty and filters nothing. An empty ARRAY means it
   // was filled in and matched no home, which has to return no rows rather than
   // every row -- the difference a `.length` test would lose.
+  // RealScout engagement, resolved to a set of APNs the same way the owner and
+  // phone boxes are. A set is small -- 1,477 homes have a RealScout contact at
+  // all, 670 opened something in 90 days -- and measured against this view WITH
+  // its ZIP filter, which is how the route always queries it, a set of 670 came
+  // back in 1.1 s, faster than the unfiltered page.
+  const num = (v) => { const n = Number(v); return v === '' || v == null || Number.isNaN(n) ? null : n; };
+  const opensMin = num(url.searchParams.get('rs_opens_min'));
+  const clicksMin = num(url.searchParams.get('rs_clicks_min'));
+  const visitsMin = num(url.searchParams.get('rs_visits_min'));
+  const winCol = (p, fallback) => {
+    const w = String(url.searchParams.get(p) || '');
+    return ['30', '60', '90'].includes(w) ? w : fallback;
+  };
+  let engagementApns = null;
+
+  if (opensMin != null || clicksMin != null) {
+    const oCol = 'opens_' + winCol('rs_opens_win', '90') + 'd';
+    const cCol = 'clicks_' + winCol('rs_clicks_win', '90') + 'd';
+    try {
+      let q = supabaseAdmin.from('parcel_realscout_engagement').select('apn');
+      if (opensMin != null) q = q.gte(oCol, opensMin);
+      if (clicksMin != null) q = q.gte(cCol, clicksMin);
+      const { data, error } = await q.limit(5000);
+      if (error) throw error;
+      engagementApns = (data || []).map((r) => r.apn).filter(Boolean);
+    } catch {
+      warnings.push('Could not read the RealScout opens and clicks, so that filter was not applied.');
+    }
+  }
+
+  if (visitsMin != null) {
+    const daysRaw = num(url.searchParams.get('rs_visits_days'));
+    const days = daysRaw == null || daysRaw < 1 ? 90 : Math.min(3650, Math.round(daysRaw));
+    const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+    try {
+      const counts = new Map();
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabaseAdmin.from('parcel_realscout_visits')
+          .select('apn').gte('visit_day', since).range(from, from + 999);
+        if (error) throw error;
+        for (const r of data || []) if (r.apn) counts.set(r.apn, (counts.get(r.apn) || 0) + 1);
+        if (!data || data.length < 1000) break;
+      }
+      const hit = [...counts.entries()].filter(([, n]) => n >= visitsMin).map(([a]) => a);
+      // ANDed with the opens and clicks set, not added to it: asking for both
+      // means a home that did both.
+      engagementApns = engagementApns == null ? hit : engagementApns.filter((a) => hit.includes(a));
+    } catch {
+      warnings.push('Could not read the RealScout visits, so that filter was not applied.');
+    }
+  }
+
   let ownerApns = null;
   let phoneApns = null;
   for (const [term, kind] of [[ownerQ, 'name'], [phoneQ, 'phone']]) {
@@ -1445,6 +1573,15 @@ export async function GET(request) {
     // ANDed, unlike the search box: see where these are resolved above.
     if (ownerApns) sel = sel.in(withMap ? 'resolved_apn' : 'apn_normalized', ownerApns);
     if (phoneApns) sel = sel.in(withMap ? 'resolved_apn' : 'apn_normalized', phoneApns);
+    // An empty set here is a real answer -- no home met the minimum -- unlike a
+    // capped person lookup, which returns nothing because it gave up.
+    if (engagementApns) sel = sel.in(withMap ? 'resolved_apn' : 'apn_normalized', engagementApns);
+
+    // Listed and sold: a close date on record. Its own branch rather than a
+    // SIGNAL_COLUMN, because there is no boolean column for it.
+    if (url.searchParams.getAll('lead').includes('sold')) {
+      sel = sel.not('last_close_date', 'is', null);
+    }
 
     if (offFrom) sel = sel.gte('last_off_market_date', offFrom);
     if (offTo) sel = sel.lte('last_off_market_date', offTo);

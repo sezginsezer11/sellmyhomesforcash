@@ -109,6 +109,7 @@ const LEAD_OPTIONS = [
   ['has_realgeeks_subscribed', 'Subscribed in Real Geeks'],
   ['has_value_interest',       'Asked what it is worth'],
   ['failed_to_sell',           'Listed and did not sell'],
+  ['sold',                     'Listed and sold'],
 ];
 // RealScout's own score, 0 to 80 on 1,417 homes. "No score" is its own answer
 // and is NOT a score of nought -- 719 homes are scored exactly nought, so the
@@ -160,6 +161,7 @@ const FLAG = {
   occ_known: 2097152,
   occ_elsewhere: 4194304,
   in_rs_upload: 8388608,
+  sold: 16777216,
 };
 
 // Which of Sez's systems a home is in. Membership, not colour: a home in both
@@ -278,6 +280,14 @@ function MapView({ token, email }) {
   const [leads, setLeads] = useState([]);
   const [occupancy, setOccupancy] = useState('');
   const [rsScore, setRsScore] = useState('');
+  // Opens and clicks come as a total over a window RealScout chooses, so the
+  // window is a choice. Visits are dated, so their window is typed.
+  const [opensMin, setOpensMin] = useState('');
+  const [opensWin, setOpensWin] = useState('90');
+  const [clicksMin, setClicksMin] = useState('');
+  const [clicksWin, setClicksWin] = useState('90');
+  const [visitsMin, setVisitsMin] = useState('');
+  const [visitsDays, setVisitsDays] = useState('90');
   // 92130 alone to begin with, as Sez asked. The other three are a tick away,
   // and the pins for all four are already loaded, so ticking one costs nothing.
   const [zipsOn, setZipsOn] = useState(['92130']);
@@ -374,6 +384,19 @@ function MapView({ token, email }) {
     const day = (v) => { if (!v) return null; const t = Date.parse(v + 'T00:00:00Z');
       return Number.isNaN(t) ? null : Math.round(t / 86400000); };
     const offLo = day(offFrom), offHi = day(offTo);
+
+    // RealScout engagement. The window picks which of the six numbers to read;
+    // the visit cutoff is worked out once rather than per pin.
+    const engagement = data?.engagement || {};
+    const visits = data?.visits || {};
+    const WIN = { 30: 0, 60: 1, 90: 2 };
+    const opensIdx = WIN[opensWin] ?? 2;
+    const clicksIdx = 3 + (WIN[clicksWin] ?? 2);
+    const oMin = opensMin === '' ? null : Number(opensMin);
+    const cMin = clicksMin === '' ? null : Number(clicksMin);
+    const vMin = visitsMin === '' ? null : Number(visitsMin);
+    const vDays = visitsDays === '' ? 90 : Number(visitsDays);
+    const vCut = Math.floor(Date.now() / 86400000) - vDays;
     const wantNoScore = scoreBand === 'none';
     const scoreMin = wantNoScore || !scoreBand ? null : Number(scoreBand);
     return (p) => {
@@ -408,6 +431,27 @@ function MapView({ token, email }) {
           && (!(p[6] & FLAG.occ_known) || (p[6] & FLAG.occ_elsewhere))) return false;
         if (occupancy === 'unknown' && (p[6] & FLAG.occ_known)) return false;
 
+        // A home with no RealScout contact has no count at all, so a minimum
+        // cannot be met by it. Absent is not nought: 28,425 homes have no
+        // contact, and a contact that has opened nothing is a real nought.
+        if (oMin != null) {
+          const e = engagement[p[0]];
+          if (!e || e[opensIdx] < oMin) return false;
+        }
+        if (cMin != null) {
+          const e = engagement[p[0]];
+          if (!e || e[clicksIdx] < cMin) return false;
+        }
+        if (vMin != null) {
+          const days = visits[p[0]];
+          if (!days) return false;
+          // The list is newest first, so this stops at the first visit older
+          // than the cutoff rather than walking every visit of the home.
+          let n = 0;
+          for (const d of days) { if (d < vCut) break; n += 1; }
+          if (n < vMin) return false;
+        }
+
         if (rsScore) {
           const v = p[16];
           if (rsScore === 'has' && v == null) return false;
@@ -438,6 +482,7 @@ function MapView({ token, email }) {
     };
   }, [communityNames, on, communities, zipsOn, zipNames, scoreBand, nb, opener,
     filtersLive, contacts, leads, occupancy, rsScore, subTypes, subTypeNames,
+    data, opensMin, opensWin, clicksMin, clicksWin, visitsMin, visitsDays,
     sqftMin, sqftMax, builtFrom, builtTo, beds, baths,
     priceMin, priceMax, offFrom, offTo]);
 
@@ -541,7 +586,8 @@ function MapView({ token, email }) {
       + n(beds) + n(baths),
     sale: n(priceMin) + n(priceMax) + n(offFrom) + n(offTo),
     contact: contacts.length + nb.length,
-    lead: leads.length + n(opener) + n(scoreBand) + n(rsScore),
+    lead: leads.length + n(opener) + n(scoreBand) + n(rsScore)
+      + n(opensMin) + n(clicksMin) + n(visitsMin),
     occupancy: n(occupancy),
   };
   const filterCount = Object.values(groupCounts).reduce((a, b) => a + b, 0);
@@ -552,6 +598,8 @@ function MapView({ token, email }) {
     setBeds(''); setBaths(''); setPriceMin(''); setPriceMax('');
     setOffFrom(''); setOffTo(''); setContacts([]); setLeads([]);
     setOccupancy(''); setNb([]); setOpener(''); setScoreBand(''); setRsScore('');
+    setOpensMin(''); setClicksMin(''); setVisitsMin('');
+    setOpensWin('90'); setClicksWin('90'); setVisitsDays('90');
     setFiltersLive(true);
   };
 
@@ -861,6 +909,57 @@ function MapView({ token, email }) {
                   <option value="no">Never opened one</option>
                 </select>
               </label>
+              {/* Opens and clicks take a window from a list, because RealScout
+                  only gives these as totals over 30, 60 or 90 days and caps
+                  its own window_days at 90. Visits take a typed number of days,
+                  because every visit carries a date. */}
+              <div className="mp-engage">
+                <span className="mp-pairlabel">RealScout opens, at least</span>
+                <div className="mp-pairboxes">
+                  <input type="number" min="0" value={opensMin} placeholder="any"
+                    onChange={(e) => setOpensMin(e.target.value)} />
+                  <span className="mp-pairto">in</span>
+                  <select value={opensWin} onChange={(e) => setOpensWin(e.target.value)}>
+                    {(data?.alert_windows || [30, 60, 90]).map((w) => (
+                      <option key={w} value={String(w)}>{w} days</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="mp-engage">
+                <span className="mp-pairlabel">RealScout clicks, at least</span>
+                <div className="mp-pairboxes">
+                  <input type="number" min="0" value={clicksMin} placeholder="any"
+                    onChange={(e) => setClicksMin(e.target.value)} />
+                  <span className="mp-pairto">in</span>
+                  <select value={clicksWin} onChange={(e) => setClicksWin(e.target.value)}>
+                    {(data?.alert_windows || [30, 60, 90]).map((w) => (
+                      <option key={w} value={String(w)}>{w} days</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="mp-engage">
+                <span className="mp-pairlabel">RealScout visits, at least</span>
+                <div className="mp-pairboxes">
+                  <input type="number" min="0" value={visitsMin} placeholder="any"
+                    onChange={(e) => setVisitsMin(e.target.value)} />
+                  <span className="mp-pairto">in the last</span>
+                  <input type="number" min="1" value={visitsDays} placeholder="90"
+                    onChange={(e) => setVisitsDays(e.target.value)} />
+                  <span className="mp-pairto">days</span>
+                </div>
+              </div>
+              <p className="mp-hint">
+                Opens and clicks are RealScout&apos;s own totals and come only for 30, 60 and 90 days
+                &mdash; its API caps the window at 90, so a longer one cannot be asked for or worked
+                out. 670 homes opened an alert in the last 90 days and 189 clicked one.
+                {' '}Visits are listing and home-value-report views, each with a date, so any number
+                of days works; they go back to {data?.visits_since || '2025-12-16'}. 421 homes have
+                one. A home with no RealScout contact has no count at all, which is not a count of
+                nought.
+              </p>
+
               <label className="mp-field">
                 <span>RealScout score</span>
                 <select value={rsScore} onChange={(e) => setRsScore(e.target.value)}>
@@ -1701,6 +1800,11 @@ const css = `
   .mp-chev { color: #9aa4ab; font-size: 20px; line-height: 1; transition: transform .16s ease; }
   .mp-group.open .mp-chev { transform: rotate(90deg); }
   .mp-groupbody { padding: 4px 12px 14px; border-top: 1px solid #e3e5e8; }
+
+  .mp-engage { margin-bottom: 10px; }
+  .mp-engage .mp-pairboxes select { flex: 1; min-width: 0; padding: 9px 10px;
+    border: 1px solid #d8dde1; border-radius: 9px; font-size: 14px; font-family: inherit;
+    background: #fff; color: #1c1c1e; }
 
   .mp-picked { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px; }
   .mp-pickedchip { padding: 5px 10px; border: none; border-radius: 999px; background: #e8eff7;

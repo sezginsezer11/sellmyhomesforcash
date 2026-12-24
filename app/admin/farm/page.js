@@ -72,6 +72,11 @@ const EMPTY = {
   soldFrom: '', soldTo: '', priceMin: '', priceMax: '',
   sqftMin: '', sqftMax: '', beds: '', baths: '', builtFrom: '', builtTo: '',
   subTypes: [], lists: [], tags: [], source: 'all',
+  // What RealScout has seen the home's contacts do. Opens and clicks take a
+  // window from a list because RealScout only gives 30, 60 and 90 day totals;
+  // visits are dated, so their window is typed.
+  rsOpensMin: '', rsOpensWin: '90', rsClicksMin: '', rsClicksWin: '90',
+  rsVisitsMin: '', rsVisitsDays: '90',
   // The seller score. One of '' (any), 'none' (nobody has scored it), a band
   // like '40-49', or 'custom' -- and for 'custom' alone, the two boxes below.
   // The band is kept as the band rather than as the numbers it stands for, so
@@ -357,6 +362,7 @@ const LEAD_OPTIONS = [
   { value: '-mailchimp', label: 'Not in Mailchimp' },
   { value: 'none', label: 'No lead at all' },
   { value: 'failed_listing', label: "Listing that didn't sell" },
+  { value: 'sold', label: 'Listed and sold' },
   { value: 'value_interest', label: 'Home value interest' },
   { value: 'mailchimp_open', label: 'Opened a Mailchimp email at least once' },
   { value: 'mailchimp_subscribed', label: 'Still subscribed in Mailchimp' },
@@ -383,6 +389,7 @@ const LEAD_TITLES = {
   '-realscout': 'No RealScout contact is matched to this parcel.',
   '-realgeeks': 'No Real Geeks lead is matched to this parcel.',
   none: 'No RealScout contact and no Real Geeks lead — the same as ticking both "Not in" boxes. Mailchimp is not counted here, so add "Not in Mailchimp" as well if you want homes on none of the three.',
+  sold: 'Has a recorded closing: the home was listed and it sold. A close date is the test, not a close price, because a sale with no price recorded is still a sale.',
   failed_listing: "Listed and did not sell since the owner bought it: expired, canceled or withdrawn after the last recorded purchase. A listing that failed under a previous owner doesn't count.",
   value_interest: 'Someone matched to this parcel asked what it is worth — a RealScout home report view, or a Real Geeks valuation request.',
   mailchimp_open: 'Someone on this parcel has opened at least one Mailchimp email, from the "Opened at least once" segment of 21 December. Narrows rather than widens: an opener is always in the audience, so this is "In Mailchimp, and they read it". Counts people who have since unsubscribed — they still read one.',
@@ -399,7 +406,7 @@ const LEAD_TITLES = {
 // Which picks are a claim about what the owner DID rather than about which
 // list they are on. Kept apart only because a signal has no "not" form, so
 // nothing can contradict it.
-const LEAD_SIGNALS = ['failed_listing', 'value_interest', 'mailchimp_open', 'mailchimp_subscribed',
+const LEAD_SIGNALS = ['failed_listing', 'sold', 'value_interest', 'mailchimp_open', 'mailchimp_subscribed',
   'realgeeks_subscribed'];
 
 // Under AND the only impossible combinations are the self-contradictory ones,
@@ -817,7 +824,13 @@ function Table({ token }) {
       sub_type: a.subTypes.join(','),
       filter_list_id: a.lists.join(','),
       source: a.source, sort,
+      rs_opens_min: a.rsOpensMin, rs_clicks_min: a.rsClicksMin, rs_visits_min: a.rsVisitsMin,
     });
+    // The windows only mean something next to a minimum, so they are sent only
+    // when one is asked for.
+    if (a.rsOpensMin !== '') p.set('rs_opens_win', a.rsOpensWin || '90');
+    if (a.rsClicksMin !== '') p.set('rs_clicks_win', a.rsClicksWin || '90');
+    if (a.rsVisitsMin !== '') p.set('rs_visits_days', a.rsVisitsDays || '90');
     // The score, as the server asks for it: an inclusive band, or "the ones
     // nobody has scored". A band chosen and then left blank in the Custom
     // boxes sends no bound at all rather than a 0, which would be a filter.
@@ -1050,6 +1063,18 @@ function Table({ token }) {
     listChip('statuses', statusOptions);
     if (applied.owner) out.push({
       key: 'owner', label: 'Owner: ' + applied.owner, clear: drop({ owner: '' }),
+    });
+    if (applied.rsOpensMin !== '') out.push({
+      key: 'rsopens', label: `RealScout opens ${applied.rsOpensMin}+ in ${applied.rsOpensWin}d`,
+      clear: drop({ rsOpensMin: '' }),
+    });
+    if (applied.rsClicksMin !== '') out.push({
+      key: 'rsclicks', label: `RealScout clicks ${applied.rsClicksMin}+ in ${applied.rsClicksWin}d`,
+      clear: drop({ rsClicksMin: '' }),
+    });
+    if (applied.rsVisitsMin !== '') out.push({
+      key: 'rsvisits', label: `RealScout visits ${applied.rsVisitsMin}+ in ${applied.rsVisitsDays}d`,
+      clear: drop({ rsVisitsMin: '' }),
     });
     if (applied.phone) out.push({
       key: 'phone', label: 'Phone: ' + applied.phone, clear: drop({ phone: '' }),
@@ -1479,6 +1504,39 @@ function Table({ token }) {
                   note="Every box you tick must be true \u2014 two ticks means both."
                   selected={draft.leads}
                   onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
+                {/* What RealScout has seen them do. Opens and clicks come only
+                    as 30, 60 and 90 day totals -- RealScout's API caps its
+                    window at 90 -- so those windows are a list. Visits carry a
+                    date each, so the days are typed. */}
+                <span className="f-rsengage"
+                  title="RealScout alert opens. 670 homes opened one in the last 90 days. A home with no RealScout contact has no count, which is not a count of nought.">
+                  <span className="f-rslabel">Opens</span>
+                  <input className="f-rsnum" type="number" min="0" placeholder="any"
+                    value={draft.rsOpensMin} onChange={(e) => set('rsOpensMin')(e.target.value)} />
+                  <select className="f-rswin" value={draft.rsOpensWin}
+                    onChange={(e) => set('rsOpensWin')(e.target.value)}>
+                    <option value="30">30d</option><option value="60">60d</option><option value="90">90d</option>
+                  </select>
+                </span>
+                <span className="f-rsengage"
+                  title="RealScout alert clicks. 189 homes clicked one in the last 90 days.">
+                  <span className="f-rslabel">Clicks</span>
+                  <input className="f-rsnum" type="number" min="0" placeholder="any"
+                    value={draft.rsClicksMin} onChange={(e) => set('rsClicksMin')(e.target.value)} />
+                  <select className="f-rswin" value={draft.rsClicksWin}
+                    onChange={(e) => set('rsClicksWin')(e.target.value)}>
+                    <option value="30">30d</option><option value="60">60d</option><option value="90">90d</option>
+                  </select>
+                </span>
+                <span className="f-rsengage"
+                  title="Listing and home-value-report views on RealScout, each with a date, so any number of days works. They go back to 16 December 2025; 421 homes have one.">
+                  <span className="f-rslabel">Visits</span>
+                  <input className="f-rsnum" type="number" min="0" placeholder="any"
+                    value={draft.rsVisitsMin} onChange={(e) => set('rsVisitsMin')(e.target.value)} />
+                  <input className="f-rsdays" type="number" min="1" placeholder="90"
+                    value={draft.rsVisitsDays} onChange={(e) => set('rsVisitsDays')(e.target.value)} />
+                  <span className="f-rslabel">days</span>
+                </span>
                 <span className="f-scorefield">
                   <select className={'f-scoreband' + (draft.scoreBand ? ' on' : '')}
                     value={draft.scoreBand}
@@ -2006,6 +2064,14 @@ const css = `
   padding: 7px 10px 8px; margin: -4px -4px 4px; border-bottom: 1px solid #e3e9ec;
   background: #f7fafb; color: #5a6a72; font-size: 12px; line-height: 1.35;
 }
+.f-rsengage { display: inline-flex; align-items: center; gap: 5px; padding: 0 8px;
+  border: 1px solid #d3dade; border-radius: 8px; background: #fff; height: 36px; }
+.f-rslabel { font-size: 12.5px; color: #6a7a82; white-space: nowrap; }
+.f-rsnum { width: 56px; }
+.f-rsdays { width: 52px; }
+.f-flinefields .f-rsengage input { padding: 0 6px; border: none; height: 30px; font-size: 13px; }
+.f-flinefields .f-rsengage select { padding: 0 4px; border: none; height: 30px; font-size: 13px;
+  background: transparent; }
 .f-scorefield { display: inline-flex; align-items: center; gap: 6px; }
   .f-scoreband.on { border-color: #296190; color: #1a2630; font-weight: 600; }
   .f-scorerange { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #6a7a82; }

@@ -797,6 +797,7 @@ export function ParcelDetail({ token, row, onClose, onStep, position }) {
                 {data?.history?.length ? <span className="f-count">{data.history.length}</span> : null}
               </h5>
               <ParcelHistory history={data?.history} loading={loading} />
+              <ParcelRealScout rs={data?.realscout} loading={loading} />
             </div>
 
             <div className="f-drawersection">
@@ -818,6 +819,60 @@ export function ParcelDetail({ token, row, onClose, onStep, position }) {
 
 // What the MLS has watched happen to this home: date, event, price, and the
 // price per square foot under it. Newest first.
+// What RealScout has seen this home's contacts do. Absent is not nought: a home
+// with no RealScout contact shows nothing here at all, while a contact who has
+// opened nothing shows a real 0.
+function ParcelRealScout({ rs, loading }) {
+  if (loading || !rs) return null;
+  const visits = rs.visits || [];
+  const since = (days) => {
+    const cut = Date.now() - days * 86400000;
+    return visits.filter((d) => Date.parse(d + 'T00:00:00Z') >= cut).length;
+  };
+  const fmt = (d) => {
+    const t = Date.parse(d + 'T00:00:00Z');
+    return Number.isNaN(t) ? d : new Date(t).toLocaleDateString('en-US',
+      { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  };
+  return (
+    <div className="f-rsbox">
+      <h5 className="f-rshead">RealScout</h5>
+      {rs.score != null && (
+        <p className="f-rsscore">Score <b>{rs.score}</b> <span>of 80, RealScout&apos;s own</span></p>
+      )}
+      {(rs.opens || rs.clicks) && (
+        <table className="f-rstable">
+          <thead><tr><th /><th>30d</th><th>60d</th><th>90d</th></tr></thead>
+          <tbody>
+            {rs.opens && (
+              <tr><th scope="row">Alert opens</th>
+                <td>{rs.opens[30]}</td><td>{rs.opens[60]}</td><td>{rs.opens[90]}</td></tr>
+            )}
+            {rs.clicks && (
+              <tr><th scope="row">Alert clicks</th>
+                <td>{rs.clicks[30]}</td><td>{rs.clicks[60]}</td><td>{rs.clicks[90]}</td></tr>
+            )}
+            <tr><th scope="row">Visits</th>
+              <td>{since(30)}</td><td>{since(60)}</td><td>{since(90)}</td></tr>
+          </tbody>
+        </table>
+      )}
+      {visits.length > 0 && (
+        <p className="f-rsvisits">
+          <b>{visits.length}</b> visit{visits.length === 1 ? '' : 's'} on record,
+          {' '}latest {fmt(visits[0])}
+          {visits.length > 1 && <> &middot; first {fmt(visits[visits.length - 1])}</>}
+        </p>
+      )}
+      <p className="f-rsnote">
+        Opens and clicks are RealScout&apos;s own totals over those windows, with no date behind
+        them, so they cannot be counted over any other length. Visits are listing and
+        home-value-report views, each dated, going back to 16 December 2025.
+      </p>
+    </div>
+  );
+}
+
 function ParcelHistory({ history, loading }) {
   if (loading) return <p className="f-dim">Reading the history…</p>;
   const events = history || [];
@@ -869,6 +924,17 @@ export function ParcelProfileStyle() {
 const profileCss = `
 
   /* ---- listing history ---- */
+  .f-rsbox { margin-top: 14px; padding-top: 12px; border-top: 1px solid #e6eaec; }
+  .f-rshead { margin: 0 0 6px; font-size: 13px; font-weight: 700; color: #2e3b42; }
+  .f-rsscore { margin: 0 0 8px; font-size: 13px; color: #2e3b42; }
+  .f-rsscore span { color: #7d8b92; font-size: 12px; }
+  .f-rstable { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .f-rstable th, .f-rstable td { padding: 4px 6px; text-align: right; }
+  .f-rstable thead th { color: #7d8b92; font-weight: 600; font-size: 11.5px; }
+  .f-rstable tbody th { text-align: left; font-weight: 500; color: #42535c; }
+  .f-rstable tbody tr + tr th, .f-rstable tbody tr + tr td { border-top: 1px solid #eef1f3; }
+  .f-rsvisits { margin: 8px 0 0; font-size: 12.5px; color: #42535c; }
+  .f-rsnote { margin: 6px 0 0; font-size: 11.5px; line-height: 1.45; color: #7d8b92; }
   .f-histhead { margin: 16px 0 6px; font-size: 11px; text-transform: uppercase;
     letter-spacing: .05em; color: #5a6672; font-weight: 700;
     display: flex; align-items: center; gap: 6px; }
