@@ -84,6 +84,22 @@ const BUCKETS = [
 
 const BUCKET_BY_KEY = Object.fromEntries(BUCKETS.map((b) => [b.key, b]));
 
+// The order the panel LISTS them in, which is deliberately not the order of
+// the array above. Each pin carries its bucket as an INDEX into that array,
+// assigned by BUCKETS in app/api/farm/route.js: reordering it would silently
+// recolour and rename every pin on the map. Sez asked on 2026-12-23 for
+// "Opted out or bounced" at the bottom of the list, so the list is reordered
+// here and the wire format is left alone.
+const BUCKET_ROWS = ['realscout', 'realgeeks', 'mailchimp', 'none', 'optout']
+  .map((k) => BUCKET_BY_KEY[k]);
+
+// How the panel opens. Sez asked for the four systems on and "Opted out or
+// bounced" off, so a blocked home is out of the way until it is asked for.
+// This is also what the reset button goes back to -- the page's starting
+// state, not "everything on", which was never a state the page opened in.
+const START_SYSTEMS = { realscout: true, realgeeks: true, mailchimp: true, none: true, optout: false };
+const START_ZIPS = ['92130'];
+
 // Which bit of the flags integer is which. Must stay in step with flagsOf() in
 // app/api/farm/route.js -- they are two halves of one wire format.
 // The farm is these four ZIPs and has been since it was built. They are a
@@ -248,7 +264,7 @@ function MapView({ token, email }) {
   const [err, setErr] = useState('');
 
   // ---- what is switched on ----
-  const [on, setOn] = useState({ home: true, realscout: true, optout: true, uploaded: true });
+  const [on, setOn] = useState(START_SYSTEMS);
   const [communities, setCommunities] = useState([]);   // chosen names
   const [scoreBand, setScoreBand] = useState('');
   const [nb, setNb] = useState([]);                     // chosen verdict keys, ORed
@@ -297,7 +313,7 @@ function MapView({ token, email }) {
   const [mailedTo, setMailedTo] = useState('');
   // 92130 alone to begin with, as Sez asked. The other three are a tick away,
   // and the pins for all four are already loaded, so ticking one costs nothing.
-  const [zipsOn, setZipsOn] = useState(['92130']);
+  const [zipsOn, setZipsOn] = useState(START_ZIPS);
   const [selected, setSelected] = useState(null);       // the home whose card is open
   // The home profile, opened over the map. The map holds only eight fields a
   // pin needs, so the row the profile wants is fetched when it opens -- the
@@ -569,12 +585,14 @@ function MapView({ token, email }) {
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [points, communityNames, test]);
 
-  const anyFilter = communities.length || scoreBand || nb.length || opener
-    || BUCKETS.some((b) => on[b.key] === false);
-  const reset = () => {
-    setOn({ home: true, realscout: true, optout: true, uploaded: true });
-    setCommunities([]); setScoreBand(''); setNb([]); setOpener('');
-  };
+  // Anything standing away from the state the page opens in. Measured against
+  // START_SYSTEMS rather than "every box ticked", because the page no longer
+  // opens with every box ticked: with 'Opted out or bounced' off by default,
+  // a test for "all on" would have called a freshly opened map filtered and
+  // offered to reset it to the state it was already in.
+  const systemsMoved = BUCKETS.some((b) => (on[b.key] !== false) !== (START_SYSTEMS[b.key] !== false));
+  const zipsMoved = zipsOn.length !== START_ZIPS.length
+    || START_ZIPS.some((z) => !zipsOn.includes(z));
 
   // Opening the full profile, over the map, without leaving it.
   //
@@ -641,6 +659,21 @@ function MapView({ token, email }) {
     setOpensWin('90'); setClicksWin('90'); setVisitsDays('90');
     setFiltersLive(true);
   };
+
+  // Sez asked for one reset button at the top of the panel. It puts the page
+  // back where it opens: the four systems on with opted out off, 92130 alone,
+  // and every filter cleared. There is one of these rather than the two there
+  // used to be -- a link by the count that cleared the system boxes and four
+  // lead fields, and a button at the bottom that cleared the filter groups but
+  // not the boxes. Two buttons both saying "clear" that cleared different
+  // things is worse than one that clears everything.
+  const resetAll = () => {
+    clearFilters();
+    setOn(START_SYSTEMS);
+    setZipsOn(START_ZIPS);
+    setSelected(null);
+  };
+  const anyFilter = filterCount > 0 || systemsMoved || zipsMoved;
 
   // The address of the table view for exactly these homes. Written in the
   // table's spelling, because the two pages encode two of these differently:
@@ -722,10 +755,29 @@ function MapView({ token, email }) {
             onClick={() => setMenuOpen((o) => !o)}>
             <span /><span /><span />
           </button>
-          <button className="mp-reload" onClick={load} disabled={loading}
-            title="Read the pins again. The stored list is rebuilt after every import; this re-reads it.">
-            {loading ? '…' : '↻'}
-          </button>
+          {/* Sez asked on 2026-12-23 for the count to sit up here beside the
+              menu button, and for this line to stay in view while the filters
+              scroll. It is the one line that says what the whole panel below
+              it is doing, and it used to scroll away at the first open group. */}
+          {data && (
+            <span className="mp-headcount">
+              <b>{filtered.length.toLocaleString()}</b>
+              <span className="mp-headof"> of {(data.plotted || 0).toLocaleString()} homes</span>
+            </span>
+          )}
+          <span className="mp-headbtns">
+            {data && (
+              <button className={'mp-resetbtn' + (anyFilter ? ' on' : '')} onClick={resetAll}
+                disabled={!anyFilter}
+                title="Back to how the map opens: the four systems on with opted out off, 92130 alone, every filter cleared.">
+                Reset
+              </button>
+            )}
+            <button className="mp-reload" onClick={load} disabled={loading}
+              title="Read the pins again. The stored list is rebuilt after every import; this re-reads it.">
+              {loading ? '…' : '↻'}
+            </button>
+          </span>
         </div>
 
         {/* The links are the same seven as everywhere else, this page
@@ -782,7 +834,7 @@ function MapView({ token, email }) {
             <b>{selected.address || fmtApn(selected.apn)}</b> is hidden by the filters below
             {selected.bucket ? ` (${selected.bucket.label.toLowerCase()})` : ''}, so there is no pin
             under the card.
-            {' '}<button className="mp-clear" onClick={reset}>Clear filters</button>
+            {' '}<button className="mp-clear" onClick={resetAll}>Reset the filters</button>
           </div>
         )}
         {selected?.notHere && (
@@ -798,10 +850,6 @@ function MapView({ token, email }) {
 
         {data && (
           <>
-            <div className="mp-count">
-              <b>{filtered.length.toLocaleString()}</b> of {(data.plotted || 0).toLocaleString()} homes on the map
-              {anyFilter ? <button className="mp-clear" onClick={reset}>Clear filters</button> : null}
-            </div>
 
             {/* The "246 homes have no coordinates" box used to sit here. Sez asked
                 for it off the screen on 2026-12-23: the homes are on his to-do
@@ -822,10 +870,15 @@ function MapView({ token, email }) {
             <SectionHead label="Our systems"
               allOn={BUCKETS.every((b) => on[b.key] !== false)}
               allLabel="Show or hide every pin layer"
+              info={'Tick any of these: a home shows if it matches one of them, and a home in two '
+                + 'systems counts under both \u2014 so the counts do not add up to the farm. A pin '
+                + 'takes one colour: opted out or bounced first, then RealScout, Real Geeks, '
+                + 'Mailchimp, then not in our systems. Untick Opted out or bounced and those homes '
+                + 'go, whichever other box matches them.'}
               onAll={(v) => setOn(Object.fromEntries(BUCKETS.map((b) => [b.key, v])))} />
 
             <div className="mp-card">
-              {BUCKETS.map((b) => (
+              {BUCKET_ROWS.map((b) => (
                 <div key={b.key} className="mp-crow" title={b.hint}>
                   <i className="mp-sq" style={{ background: b.color }} />
                   <span className="mp-crowlabel">{b.label}</span>
@@ -835,12 +888,6 @@ function MapView({ token, email }) {
                 </div>
               ))}
             </div>
-            <p className="mp-hint">
-              Tick any of these: a home shows if it matches one of them, and a home in two systems
-              counts under both — so the counts do not add up to the farm. A pin takes one colour,
-              in the order listed here. Untick <em>Opted out or bounced</em> and those homes go,
-              whichever other box matches them.
-            </p>
 
             {/* ---- the filter groups ---- */}
             <SectionHead label="Filters" allOn={filtersLive}
@@ -883,6 +930,11 @@ function MapView({ token, email }) {
             </div>
 
             <GroupCard name="Property" count={groupCounts.property}
+              info={<>All of this comes from the MLS, which covers about 14,600 of
+                {' '}{(points || []).length.toLocaleString()} pins — a type is recorded for 14,775 homes and a
+                size for 14,772. A home with no figure is left out by any bound here rather than
+                counted as nought, so narrowing by size or type also drops every home the MLS has
+                never listed.</>}
               open={openGroup === 'property'}
               onToggle={() => setOpenGroup((g) => (g === 'property' ? '' : 'property'))}>
               <TickList
@@ -902,13 +954,6 @@ function MapView({ token, email }) {
                   <input type="number" value={baths} onChange={(e) => setBaths(e.target.value)} />
                 </label>
               </div>
-              <p className="mp-hint">
-                All of this comes from the MLS, which covers about 14,600 of
-                {' '}{(points || []).length.toLocaleString()} pins — a type is recorded for 14,775 homes and a
-                size for 14,772. A home with no figure is left out by any bound here rather than
-                counted as nought, so narrowing by size or type also drops every home the MLS has
-                never listed.
-              </p>
             </GroupCard>
 
             <GroupCard name="Sale and off-market" count={groupCounts.sale}
@@ -937,6 +982,12 @@ function MapView({ token, email }) {
             </GroupCard>
 
             <GroupCard name="Mailers" count={groupCounts.mailers}
+              info={<>569 homes have been mailed: 85 once, 25 twice, 31 three times and 428 all four.
+                {' '}Nought is a real answer here and the common one, so leaving the boxes empty is
+                not the same as typing 0 &mdash; 29,333 homes have never been mailed.
+                {' '}The dates come from the mailer itself and are approximate, taken from
+                print-shop emails and invoices; they can be corrected on the{' '}
+                <a href="/admin/mailers">Mailers</a> screen.</>}
               open={openGroup === 'mailers'}
               onToggle={() => setOpenGroup((g) => (g === 'mailers' ? '' : 'mailers'))}>
               <div className="mp-engage">
@@ -966,17 +1017,21 @@ function MapView({ token, email }) {
                   <input type="date" value={mailedTo} onChange={(e) => setMailedTo(e.target.value)} />
                 </div>
               </div>
-              <p className="mp-hint">
-                569 homes have been mailed: 85 once, 25 twice, 31 three times and 428 all four.
-                {' '}Nought is a real answer here and the common one, so leaving the boxes empty is
-                not the same as typing 0 &mdash; 29,333 homes have never been mailed.
-                {' '}The dates come from the mailer itself and are approximate, taken from
-                print-shop emails and invoices; they can be corrected on the{' '}
-                <a href="/admin/mailers">Mailers</a> screen.
-              </p>
             </GroupCard>
 
             <GroupCard name="Lead" count={groupCounts.lead}
+              info={<>Opens and clicks are RealScout&apos;s own totals and come only for 30, 60 and 90
+                days &mdash; its API caps the window at 90, so a longer one cannot be asked for or
+                worked out. 670 homes opened an alert in the last 90 days and 189 clicked one.
+                {' '}Visits are listing and home-value-report views, each with a date, so any number
+                of days works; they go back to {data?.visits_since || '2025-12-16'}. 421 homes have
+                one. A home with no RealScout contact has no count at all, which is not a count of
+                nought.{' '}
+                Two different scores from two different places, so they are asked for separately.
+                RealScout&apos;s own runs 0&ndash;80 and 1,417 homes have one; the seller score is this
+                site&apos;s 0&ndash;100 worked out from Mailchimp contacts, on 2,956. A home with no
+                scored RealScout contact has no RealScout score, which is not a score of nought
+                &mdash; 719 homes are scored exactly nought.</>}
               open={openGroup === 'lead'}
               onToggle={() => setOpenGroup((g) => (g === 'lead' ? '' : 'lead'))}>
               <TickList options={LEAD_OPTIONS} selected={leads} onChange={setLeads}
@@ -1030,15 +1085,6 @@ function MapView({ token, email }) {
                   <span className="mp-pairto">days</span>
                 </div>
               </div>
-              <p className="mp-hint">
-                Opens and clicks are RealScout&apos;s own totals and come only for 30, 60 and 90 days
-                &mdash; its API caps the window at 90, so a longer one cannot be asked for or worked
-                out. 670 homes opened an alert in the last 90 days and 189 clicked one.
-                {' '}Visits are listing and home-value-report views, each with a date, so any number
-                of days works; they go back to {data?.visits_since || '2025-12-16'}. 421 homes have
-                one. A home with no RealScout contact has no count at all, which is not a count of
-                nought.
-              </p>
 
               <label className="mp-field">
                 <span>RealScout score</span>
@@ -1052,16 +1098,11 @@ function MapView({ token, email }) {
                   {SCORE_BANDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
               </label>
-              <p className="mp-hint">
-                Two different scores from two different places, so they are asked for separately.
-                RealScout&apos;s own runs 0&ndash;80 and 1,417 homes have one; the seller score is this
-                site&apos;s 0&ndash;100 worked out from Mailchimp contacts, on 2,956. A home with no
-                scored RealScout contact has no RealScout score, which is not a score of nought
-                &mdash; 719 homes are scored exactly nought.
-              </p>
             </GroupCard>
 
             <GroupCard name="Occupancy" count={groupCounts.occupancy}
+              info={<>Known for 17,496 homes, of which 3,464 live elsewhere. &ldquo;Not known&rdquo; is its
+                own answer and is never counted as the owner living there.</>}
               open={openGroup === 'occupancy'}
               onToggle={() => setOpenGroup((g) => (g === 'occupancy' ? '' : 'occupancy'))}>
               <label className="mp-field">
@@ -1070,10 +1111,6 @@ function MapView({ token, email }) {
                   {OCCUPANCY_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
               </label>
-              <p className="mp-hint">
-                Known for 17,496 homes, of which 3,464 live elsewhere. "Not known" is its own answer
-                and is never counted as the owner living there.
-              </p>
             </GroupCard>
 
             <GroupCard name="Homes" count={0}
@@ -1085,9 +1122,10 @@ function MapView({ token, email }) {
             </GroupCard>
 
             <div className="mp-actions">
-              <button type="button" className="mp-clearbtn" onClick={clearFilters}
-                disabled={!filterCount}>
-                Clear filters
+              <button type="button" className="mp-clearbtn" onClick={resetAll}
+                disabled={!anyFilter}
+                title="Back to how the map opens: the four systems on with opted out off, 92130 alone, every filter cleared.">
+                Reset the filters
               </button>
               <a className="mp-tablebtn" href={tableHref} target="_blank" rel="noopener noreferrer"
                 title="Opens the Main Database in a new tab, filtered to these homes. The pin layers and 'never opened one' do not carry over — the table has no equivalent.">
@@ -1294,10 +1332,35 @@ function Toggle({ on, onChange, label }) {
   );
 }
 
-function SectionHead({ label, allOn, onAll, allLabel }) {
+// The small info sign Sez asked for on 2026-12-23: the standing explanations
+// move off the panel and show when the sign is hovered.
+//
+// It answers to a click and the keyboard as well as the pointer. Hover alone
+// would have put the explanation out of reach of anyone on a tablet, where
+// there is no hovering, and of anyone moving through the panel by keyboard --
+// and the panel is a column of switches and numbers whose explanations are
+// the only thing saying what they count.
+function Info({ text, label }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span className="mp-infowrap"
+      onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button type="button" className="mp-info" aria-expanded={open}
+        aria-label={'What ' + label + ' counts'}
+        onClick={() => setOpen((v) => !v)}
+        onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}>
+        i
+      </button>
+      {open && <span className="mp-infobox" role="note">{text}</span>}
+    </span>
+  );
+}
+
+function SectionHead({ label, allOn, onAll, allLabel, info }) {
   return (
     <div className="mp-sechead">
       <span className="mp-seclabel">{label}</span>
+      {info ? <Info text={info} label={label} /> : null}
       <span className="mp-secall">All</span>
       <Toggle on={allOn} onChange={onAll} label={allLabel} />
     </div>
@@ -1306,14 +1369,20 @@ function SectionHead({ label, allOn, onAll, allLabel }) {
 
 // One line that opens in place. The count is how many filters inside it are
 // doing something, so a shut card still says whether it is narrowing the map.
-function GroupCard({ name, count, open, onToggle, children }) {
+function GroupCard({ name, count, open, onToggle, children, info }) {
   return (
     <div className={'mp-group' + (open ? ' open' : '')}>
-      <button type="button" className="mp-grouphead" onClick={onToggle} aria-expanded={open}>
-        <span className="mp-groupname">{name}</span>
-        {count > 0 && <span className="mp-groupcount">{count}</span>}
-        <span className="mp-chev" aria-hidden="true">›</span>
-      </button>
+      {/* The sign sits beside the button, not inside it: a button within a
+          button is not something a browser or a screen reader can make sense
+          of, and the row has to stay one thing you can click to open. */}
+      <div className="mp-grouprow">
+        <button type="button" className="mp-grouphead" onClick={onToggle} aria-expanded={open}>
+          <span className="mp-groupname">{name}</span>
+          {count > 0 && <span className="mp-groupcount">{count}</span>}
+          <span className="mp-chev" aria-hidden="true">›</span>
+        </button>
+        {info ? <Info text={info} label={name} /> : null}
+      </div>
       {open && <div className="mp-groupbody">{children}</div>}
     </div>
   );
@@ -1324,7 +1393,10 @@ function GroupCard({ name, count, open, onToggle, children }) {
 function Pair({ label, type, a, setA, b, setB, hint }) {
   return (
     <div className="mp-pair">
-      <span className="mp-pairlabel">{label}</span>
+      <span className="mp-pairlabel">
+        {label}
+        {hint ? <Info text={hint} label={label} /> : null}
+      </span>
       <div className="mp-pairboxes">
         <input type={type || 'number'} value={a} onChange={(e) => setA(e.target.value)}
           placeholder={type === 'date' ? '' : 'from'} />
@@ -1332,7 +1404,6 @@ function Pair({ label, type, a, setA, b, setB, hint }) {
         <input type={type || 'number'} value={b} onChange={(e) => setB(e.target.value)}
           placeholder={type === 'date' ? '' : 'to'} />
       </div>
-      {hint && <p className="mp-hint">{hint}</p>}
     </div>
   );
 }
@@ -1351,8 +1422,8 @@ function TickList({ options, selected, onChange, hint }) {
             {label}
           </label>
         ))}
+        {hint ? <Info text={hint} label="these ticks" /> : null}
       </div>
-      {hint && <p className="mp-hint">{hint}</p>}
     </>
   );
 }
@@ -1378,7 +1449,7 @@ function MultiSelect({ label, placeholder, options, selected, onChange, note, by
   });
   return (
     <div className="mp-field mp-multi" ref={ref}>
-      <span>{label}</span>
+      <span>{label}{note ? <Info text={note} label={label} /> : null}</span>
       <button type="button" className={'mp-multibtn' + (selected.length ? ' on' : '')}
         onClick={() => setOpen((v) => !v)}>
         <span className="mp-multitext">
@@ -1410,7 +1481,6 @@ function MultiSelect({ label, placeholder, options, selected, onChange, note, by
           {list.length === 0 && <p className="mp-dim mp-multinone">No match.</p>}
         </div>
       )}
-      {note && <p className="mp-note">{note}</p>}
     </div>
   );
 }
@@ -1605,7 +1675,11 @@ function GoogleMap({ points, communityNames, zipNames, subTypeNames, rings, sele
         });
         m.setLabel(null);
         m.setTitle(p[7] || fmtApn(p[0]));
-        m.setZIndex(p[3] === 2 ? 3 : 2);   // an opt-out is never hidden under a neighbour
+        // Opted out is bucket 0, not 2. This read `=== 2`, which is Real Geeks,
+      // so for every pin drawn since the buckets were introduced it was a Real
+      // Geeks pin that was raised and a blocked home that could sit hidden
+      // under a neighbour -- the one thing this map must not do.
+      m.setZIndex(p[3] === 0 ? 3 : 2);   // an opt-out is never hidden under a neighbour
         m.set('payload', { kind: 'home', home: pointToHome(p, communityNames, zipNames, subTypeNames) });
       } else {
         // The colour of whichever list most of the cell's homes are on. Said
@@ -1932,7 +2006,46 @@ const css = `
   .mp-mapfail { position: absolute; z-index: 5; inset: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 6px; background: #fff; padding: 24px; text-align: center; }
   .mp-mapfail code { background: #eef2f4; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
 
-  .mp-head { display: flex; align-items: center; justify-content: space-between; }
+  /* Sticky, as Sez asked, so the count and the reset stay in view while the
+     filters scroll under them. top is -12px and the margins are pulled out by
+     the same 12px, because the panel's own padding would otherwise leave a
+     band above this row for the filters to scroll through in full view. */
+  .mp-head { display: flex; align-items: center; gap: 8px;
+    position: sticky; top: -12px; z-index: 6;
+    margin: -12px -12px 0; padding: 12px; background: #d9f3fc;
+    border-radius: 16px 16px 0 0; }
+  .mp-headcount { font-size: 13.5px; color: #42535c; margin-left: 2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mp-headcount b { font-size: 15px; color: #1c1c1e; }
+  .mp-headof { color: #6a7a82; }
+  .mp-headbtns { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+  .mp-resetbtn { height: 34px; padding: 0 12px; border: 1px solid #cdd8dd; border-radius: 8px;
+    background: #eef6fa; color: #8a98a0; font-size: 12.5px; font-weight: 600;
+    font-family: inherit; cursor: pointer; white-space: nowrap; }
+  .mp-resetbtn.on { background: #c2e4fa; border-color: #a8d4f2; color: #3478f6; }
+  .mp-resetbtn:disabled { cursor: default; }
+
+  /* The info sign and what it shows. The box is positioned against the sign
+     and kept inside the panel's width, so a long explanation wraps rather
+     than running off the side of a 364px column. */
+  .mp-infowrap { position: relative; display: inline-flex; align-items: center;
+    margin-left: 5px; vertical-align: middle; }
+  .mp-info { width: 17px; height: 17px; padding: 0; border: 0; border-radius: 50%;
+    background: #b4ccd6; color: #fff; font-size: 11.5px; font-weight: 700;
+    font-family: Georgia, 'Times New Roman', serif; font-style: italic; line-height: 17px;
+    cursor: pointer; flex: none; }
+  .mp-info:hover, .mp-info[aria-expanded="true"] { background: #3478f6; }
+  .mp-info:focus-visible { outline: 2px solid #3478f6; outline-offset: 2px; }
+  .mp-infobox { position: absolute; top: 24px; left: -8px; z-index: 20; width: 290px;
+    max-width: calc(100vw - 48px); padding: 9px 11px; background: #fff;
+    border: 1px solid #d7e0e5; border-radius: 10px;
+    box-shadow: 0 8px 22px rgba(16, 46, 62, .20);
+    font-size: 12px; line-height: 1.5; color: #42535c; font-weight: 400; text-align: left; }
+  .mp-infobox a { color: #296190; }
+
+  /* The group's row: the button fills it and the sign sits at the end. */
+  .mp-grouprow { display: flex; align-items: center; gap: 6px; padding-right: 10px; }
+  .mp-grouprow .mp-grouphead { flex: 1; min-width: 0; }
 
   /* The three-line button. Three spans rather than an icon font or an SVG,
      so it needs nothing loaded and turns into a cross when the menu is open. */
@@ -2070,7 +2183,6 @@ const css = `
   .mp-dim { color: #6a7a82; font-size: 13px; }
   .mp-err { color: #8a2020; font-size: 13px; background: #fdf0f0; border: 1px solid #e6c4c4; border-radius: 8px; padding: 8px 10px; }
   .mp-warn { color: #7a5200; font-size: 12.5px; background: #fdf8e8; border: 1px solid #e6d8a8; border-radius: 8px; padding: 8px 10px; }
-  .mp-note { font-size: 11.5px; color: #78868d; line-height: 1.45; margin: 6px 0 0; }
 
   .mp-search { position: relative; margin-bottom: 12px; }
   .mp-search input { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid #d3dade; border-radius: 8px; font-size: 14px; font-family: inherit; }
@@ -2083,7 +2195,6 @@ const css = `
   .mp-suggestmeta { display: block; font-size: 11.5px; color: #6a7a82; }
   .mp-suggestnone { padding: 8px; }
 
-  .mp-count { font-size: 14px; margin: 4px 0 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .mp-clear { border: 0; background: none; color: #296190; font-size: 12.5px; cursor: pointer; padding: 0; text-decoration: underline; font-family: inherit; }
 
 
