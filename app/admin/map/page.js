@@ -84,6 +84,32 @@ const BUCKET_BY_KEY = Object.fromEntries(BUCKETS.map((b) => [b.key, b]));
 // same four in the same order however the pins come back.
 const FARM_ZIPS = ['92130', '92067', '92014', '92091'];
 
+// Our own labels. The property types are the three the pin list actually
+// holds, read from the data rather than guessed, and they arrive as a
+// dictionary index.
+const CONTACT_OPTIONS = [
+  ['has_owner',          'A name on title'],
+  ['has_phone',          'A phone number'],
+  ['has_callable_phone', 'A number you may call'],
+  ['has_email',          'An email address'],
+];
+const LEAD_OPTIONS = [
+  ['has_realscout',            'A RealScout contact'],
+  ['has_realgeeks',            'In Real Geeks'],
+  ['has_mailchimp',            'In Mailchimp'],
+  ['has_mailchimp_open',       'Opened a Mailchimp email'],
+  ['has_mailchimp_subscribed', 'Subscribed in Mailchimp'],
+  ['has_realgeeks_subscribed', 'Subscribed in Real Geeks'],
+  ['has_value_interest',       'Asked what it is worth'],
+  ['failed_to_sell',           'Listed and did not sell'],
+];
+const OCCUPANCY_OPTIONS = [
+  ['',          'Any'],
+  ['elsewhere', 'Owner lives elsewhere'],
+  ['here',      'Owner lives there'],
+  ['unknown',   'Not known'],
+];
+
 const FLAG = {
   has_owner: 1,
   has_phone: 2,
@@ -101,6 +127,17 @@ const FLAG = {
   nb_unknown: 8192,
   nb_disposable: 16384,
   nb_unchecked: 32768,
+  has_callable_phone: 65536,
+  has_mailchimp_subscribed: 131072,
+  has_realgeeks_subscribed: 262144,
+  has_value_interest: 524288,
+  failed_to_sell: 1048576,
+  // Occupancy needs two bits because it has three answers. occ_known says the
+  // MLS has one, occ_elsewhere says what it is. Neither set means nobody
+  // knows, which is not the same as "the owner lives there" -- 12,406 of
+  // 29,902 homes are in that state and must not filter as owner-occupied.
+  occ_known: 2097152,
+  occ_elsewhere: 4194304,
 };
 
 // The same words NeverBounce's verdicts go by everywhere else in the admin, in
@@ -180,6 +217,27 @@ function MapView({ token, email }) {
   // The boundary rings, fetched once and kept. Only the chosen communities are
   // drawn, so this is the whole set and the drawing picks from it.
   const [shapes, setShapes] = useState(null);
+  // Which group card is open: one at a time, since a column of everything at
+  // once is the thing this panel is fixing.
+  const [openGroup, setOpenGroup] = useState('');
+  // The Filters switch. Off suspends every filter below it WITHOUT clearing
+  // them, so "show me everything for a moment" is one tap and one tap back.
+  // Clearing is the button at the bottom, and is a different intention.
+  const [filtersLive, setFiltersLive] = useState(true);
+  const [subTypes, setSubTypes] = useState([]);
+  const [sqftMin, setSqftMin] = useState('');
+  const [sqftMax, setSqftMax] = useState('');
+  const [builtFrom, setBuiltFrom] = useState('');
+  const [builtTo, setBuiltTo] = useState('');
+  const [beds, setBeds] = useState('');
+  const [baths, setBaths] = useState('');
+  const [priceMin, setPriceMin] = useState('');
+  const [priceMax, setPriceMax] = useState('');
+  const [offFrom, setOffFrom] = useState('');
+  const [offTo, setOffTo] = useState('');
+  const [contacts, setContacts] = useState([]);
+  const [leads, setLeads] = useState([]);
+  const [occupancy, setOccupancy] = useState('');
   // 92130 alone to begin with, as Sez asked. The other three are a tick away,
   // and the pins for all four are already loaded, so ticking one costs nothing.
   const [zipsOn, setZipsOn] = useState(['92130']);
@@ -212,6 +270,7 @@ function MapView({ token, email }) {
   const points = data?.points || null;
   const communityNames = data?.communities || [];
   const zipNames = data?.zips || [];
+  const subTypeNames = data?.sub_types || [];
 
   // ---- the filters, applied over the loaded array ----
   //
@@ -230,6 +289,7 @@ function MapView({ token, email }) {
   // millisecond -- which is why every control on this page is instant and
   // nothing here goes back to the server.
   const test = useCallback((skip) => {
+    const live = filtersLive;
     const bucketOn = BUCKETS.map((b) => on[b.key] !== false);
     let commSet = null;
     if (communities.length) {
@@ -253,6 +313,22 @@ function MapView({ token, email }) {
       }
     }
     const nbMask = nb.reduce((m, k) => m | (FLAG[k] || 0), 0);
+    // Contacts and leads are masks too. Contacts are ANDed -- "a phone AND an
+    // email" is the list you can both ring and write to -- and leads are ORed,
+    // matching how the Main Database treats each.
+    const contactMask = contacts.reduce((m, k) => m | (FLAG[k] || 0), 0);
+    const leadMask = leads.reduce((m, k) => m | (FLAG[k] || 0), 0);
+    const subSet = subTypes.length ? new Set(subTypes.map((t) => subTypeNames.indexOf(t))) : null;
+    const num = (v) => (v === '' || v == null ? null : Number(v));
+    const sqLo = num(sqftMin), sqHi = num(sqftMax);
+    const ybLo = num(builtFrom), ybHi = num(builtTo);
+    const bdLo = num(beds), baLo = num(baths);
+    const prLo = num(priceMin), prHi = num(priceMax);
+    // The dates come over as whole days since 1970, so the box's date is
+    // turned the same way once here rather than per pin.
+    const day = (v) => { if (!v) return null; const t = Date.parse(v + 'T00:00:00Z');
+      return Number.isNaN(t) ? null : Math.round(t / 86400000); };
+    const offLo = day(offFrom), offHi = day(offTo);
     const wantNoScore = scoreBand === 'none';
     const scoreMin = wantNoScore || !scoreBand ? null : Number(scoreBand);
     return (p) => {
@@ -268,9 +344,42 @@ function MapView({ token, email }) {
       if (nbMask && !(p[6] & nbMask)) return false;
       if (opener === 'yes' && !(p[6] & FLAG.has_mailchimp_open)) return false;
       if (opener === 'no' && (p[6] & FLAG.has_mailchimp_open)) return false;
+
+      // Everything below the Filters switch. Off, they are skipped rather than
+      // cleared, so the boxes still hold what was typed.
+      if (live) {
+        if (contactMask && (p[6] & contactMask) !== contactMask) return false;
+        if (leadMask && !(p[6] & leadMask)) return false;
+
+        if (occupancy === 'elsewhere' && !(p[6] & FLAG.occ_elsewhere)) return false;
+        if (occupancy === 'here'
+          && (!(p[6] & FLAG.occ_known) || (p[6] & FLAG.occ_elsewhere))) return false;
+        if (occupancy === 'unknown' && (p[6] & FLAG.occ_known)) return false;
+
+        if (subSet && !subSet.has(p[9])) return false;
+
+        // A home with no figure is not nought. Asking for 2,000 sqft and up
+        // cannot answer with a home whose size nobody has recorded, so a null
+        // is excluded by a bound rather than counted as under it. Most of the
+        // farm is in that position: these come from the MLS, which has sizes
+        // for 14,565 of 29,656 pins.
+        if (sqLo != null && (p[10] == null || p[10] < sqLo)) return false;
+        if (sqHi != null && (p[10] == null || p[10] > sqHi)) return false;
+        if (ybLo != null && (p[11] == null || p[11] < ybLo)) return false;
+        if (ybHi != null && (p[11] == null || p[11] > ybHi)) return false;
+        if (bdLo != null && (p[12] == null || p[12] < bdLo)) return false;
+        if (baLo != null && (p[13] == null || p[13] < baLo)) return false;
+        if (prLo != null && (p[14] == null || p[14] < prLo)) return false;
+        if (prHi != null && (p[14] == null || p[14] > prHi)) return false;
+        if (offLo != null && (p[15] == null || p[15] < offLo)) return false;
+        if (offHi != null && (p[15] == null || p[15] > offHi)) return false;
+      }
       return true;
     };
-  }, [communityNames, on, communities, zipsOn, zipNames, scoreBand, nb, opener]);
+  }, [communityNames, on, communities, zipsOn, zipNames, scoreBand, nb, opener,
+    filtersLive, contacts, leads, occupancy, subTypes, subTypeNames,
+    sqftMin, sqftMax, builtFrom, builtTo, beds, baths,
+    priceMin, priceMax, offFrom, offTo]);
 
   const filtered = useMemo(() => {
     if (!points) return [];
@@ -352,6 +461,27 @@ function MapView({ token, email }) {
       .filter((sh) => want.has(sh.name))
       .map((sh) => ({ name: sh.name, path: sh.ring.map((p) => ({ lat: p[0], lng: p[1] })) }));
   }, [shapes, communities]);
+
+  const n = (v) => (v === '' || v == null ? 0 : 1);
+  const groupCounts = {
+    community: communities.length,
+    property: subTypes.length + n(sqftMin) + n(sqftMax) + n(builtFrom) + n(builtTo)
+      + n(beds) + n(baths),
+    sale: n(priceMin) + n(priceMax) + n(offFrom) + n(offTo),
+    contact: contacts.length + nb.length,
+    lead: leads.length + n(opener) + n(scoreBand),
+    occupancy: n(occupancy),
+  };
+  const filterCount = Object.values(groupCounts).reduce((a, b) => a + b, 0);
+
+  const clearFilters = () => {
+    setCommunities([]); setSubTypes([]);
+    setSqftMin(''); setSqftMax(''); setBuiltFrom(''); setBuiltTo('');
+    setBeds(''); setBaths(''); setPriceMin(''); setPriceMax('');
+    setOffFrom(''); setOffTo(''); setContacts([]); setLeads([]);
+    setOccupancy(''); setNb([]); setOpener(''); setScoreBand('');
+    setFiltersLive(true);
+  };
 
   // The address of the table view for exactly these homes. Written in the
   // table's spelling, because the two pages encode two of these differently:
@@ -457,18 +587,19 @@ function MapView({ token, email }) {
 
         {/* Under the menu button, as asked. The pins for all four ZIPs are
             already in the browser, so a tick filters rather than refetches. */}
-        <div className="mp-zips">
+        <div className="mp-chips">
           {FARM_ZIPS.map((z) => {
             const ticked = zipsOn.includes(z);
             return (
-              <label key={z} className={'mp-ziptick' + (ticked ? ' on' : '')}>
-                <input type="checkbox" checked={ticked} onChange={() => toggleZip(z)} />
+              <button key={z} type="button" aria-pressed={ticked}
+                className={'mp-chip' + (ticked ? ' on' : '')}
+                onClick={() => toggleZip(z)}>
                 {z}
-              </label>
+              </button>
             );
           })}
           {zipsOn.length === 0 && (
-            <span className="mp-zipsall" title="No ZIP ticked, so none is being used to narrow the pins.">all four</span>
+            <span className="mp-chipnote" title="No ZIP chosen, so none is narrowing the pins.">all four</span>
           )}
         </div>
 
@@ -551,52 +682,98 @@ function MapView({ token, email }) {
               </p>
             )}
 
-            <section className="mp-block">
-              <h2>Pins</h2>
+            {/* ---- the pin layers ---- */}
+            <SectionHead label="Pin statuses"
+              allOn={BUCKETS.every((b) => on[b.key] !== false)}
+              allLabel="Show or hide every pin layer"
+              onAll={(v) => setOn(Object.fromEntries(BUCKETS.map((b) => [b.key, v])))} />
+
+            <div className="mp-card">
               {BUCKETS.map((b) => (
-                <label key={b.key} className="mp-switch" title={b.hint}>
-                  <input type="checkbox" checked={on[b.key] !== false}
-                    onChange={(e) => setOn((prev) => ({ ...prev, [b.key]: e.target.checked }))} />
-                  <i className="mp-dot" style={{ background: b.color }} />
-                  <span className="mp-switchlabel">{b.label}</span>
-                  <span className="mp-switchcount">{bucketCounts[b.key].toLocaleString()}</span>
-                </label>
+                <div key={b.key} className="mp-crow" title={b.hint}>
+                  <i className="mp-sq" style={{ background: b.color }} />
+                  <span className="mp-crowlabel">{b.label}</span>
+                  <span className="mp-crowcount">{bucketCounts[b.key].toLocaleString()}</span>
+                  <Toggle on={on[b.key] !== false} label={'Show ' + b.label}
+                    onChange={(v) => setOn((prev) => ({ ...prev, [b.key]: v }))} />
+                </div>
               ))}
-              <p className="mp-note">
-                Each home gets one colour — the topmost list it is on, reading opt-outs first — so these
-                four add up to the farm. A cluster takes the colour of whichever list most of its homes
-                are on; zoom in to see them apart.
+            </div>
+            <p className="mp-hint">
+              One colour per home — the topmost list it is on, opt-outs first — so these four add up
+              to the farm. A cluster takes the colour most of its homes are on.
+            </p>
+
+            {/* ---- the filter groups ---- */}
+            <SectionHead label="Filters" allOn={filtersLive}
+              allLabel="Apply the filters below, or suspend them without clearing"
+              onAll={setFiltersLive} />
+            {!filtersLive && filterCount > 0 && (
+              <p className="mp-hint">
+                {filterCount} filter{filterCount === 1 ? '' : 's'} suspended, not cleared. Turn
+                Filters back on to use them again.
               </p>
-            </section>
+            )}
 
-            <section className="mp-block">
-              <h2>Filters</h2>
+            <GroupCard name="Community" count={groupCounts.community}
+              open={openGroup === 'community'}
+              onToggle={() => setOpenGroup((g) => (g === 'community' ? '' : 'community'))}>
+              <button type="button" className="mp-mainbtn" onClick={() => setPickerOpen(true)}>
+                Pick communities on the map
+              </button>
+              <MultiSelect
+                label="Community"
+                placeholder="Any community"
+                options={communityOptions}
+                selected={communities}
+                onChange={setCommunities}
+                note="From Sez's My Maps boundaries, never from MLS text. Picked communities are outlined on the map."
+              />
+            </GroupCard>
 
-              {/* The list and the map picker set the same thing, so a shape
-                  clicked on the picker shows as a tick here and draws its
-                  outline on the map behind it. */}
-              <div className="mp-commpick">
-                <MultiSelect
-                  label="Community"
-                  placeholder="Any community"
-                  options={communityOptions}
-                  selected={communities}
-                  onChange={setCommunities}
-                  note="From Sez's My Maps boundaries, never from MLS text."
-                />
-                <button type="button" className="mp-pickbtn" onClick={() => setPickerOpen(true)}
-                  title="Pick communities by clicking their shapes on a map.">
-                  Pick on map
-                </button>
+            <GroupCard name="Property" count={groupCounts.property}
+              open={openGroup === 'property'}
+              onToggle={() => setOpenGroup((g) => (g === 'property' ? '' : 'property'))}>
+              <TickList
+                options={subTypeNames.map((t) => [t, t])}
+                selected={subTypes}
+                onChange={setSubTypes}
+              />
+              <Pair label="Size, sqft" a={sqftMin} setA={setSqftMin} b={sqftMax} setB={setSqftMax} />
+              <Pair label="Year built" a={builtFrom} setA={setBuiltFrom} b={builtTo} setB={setBuiltTo} />
+              <div className="mp-least">
+                <label className="mp-field">
+                  <span>Beds, at least</span>
+                  <input type="number" value={beds} onChange={(e) => setBeds(e.target.value)} />
+                </label>
+                <label className="mp-field">
+                  <span>Baths, at least</span>
+                  <input type="number" value={baths} onChange={(e) => setBaths(e.target.value)} />
+                </label>
               </div>
+              <p className="mp-hint">
+                All of this comes from the MLS, which covers about 14,600 of
+                {' '}{(points || []).length.toLocaleString()} pins — a type is recorded for 14,775 homes and a
+                size for 14,772. A home with no figure is left out by any bound here rather than
+                counted as nought, so narrowing by size or type also drops every home the MLS has
+                never listed.
+              </p>
+            </GroupCard>
 
-              <label className="mp-field">
-                <span>Seller score</span>
-                <select value={scoreBand} onChange={(e) => setScoreBand(e.target.value)}>
-                  {SCORE_BANDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                </select>
-              </label>
+            <GroupCard name="Sale and off-market" count={groupCounts.sale}
+              open={openGroup === 'sale'}
+              onToggle={() => setOpenGroup((g) => (g === 'sale' ? '' : 'sale'))}>
+              <Pair label="Sale price" a={priceMin} setA={setPriceMin} b={priceMax} setB={setPriceMax} />
+              <Pair label="Off-market date" type="date" a={offFrom} setA={setOffFrom}
+                b={offTo} setB={setOffTo}
+                hint="14,397 pins carry one. A home that never went off market through the MLS has none and is left out by either bound." />
+            </GroupCard>
 
+            <GroupCard name="Contact info" count={groupCounts.contact}
+              open={openGroup === 'contact'}
+              onToggle={() => setOpenGroup((g) => (g === 'contact' ? '' : 'contact'))}>
+              <TickList options={CONTACT_OPTIONS} selected={contacts} onChange={setContacts}
+                hint="Added together: a phone and an email is the list you can both ring and write to." />
               <MultiSelect
                 label="NeverBounce result"
                 placeholder="Any result"
@@ -606,7 +783,13 @@ function MapView({ token, email }) {
                 byValue
                 note="Any address on the home that came back one of these."
               />
+            </GroupCard>
 
+            <GroupCard name="Lead" count={groupCounts.lead}
+              open={openGroup === 'lead'}
+              onToggle={() => setOpenGroup((g) => (g === 'lead' ? '' : 'lead'))}>
+              <TickList options={LEAD_OPTIONS} selected={leads} onChange={setLeads}
+                hint="Any of these counts, so ticking more widens the answer." />
               <label className="mp-field">
                 <span>Mailchimp</span>
                 <select value={opener} onChange={(e) => setOpener(e.target.value)}>
@@ -615,10 +798,46 @@ function MapView({ token, email }) {
                   <option value="no">Never opened one</option>
                 </select>
               </label>
-            </section>
+              <label className="mp-field">
+                <span>Seller score</span>
+                <select value={scoreBand} onChange={(e) => setScoreBand(e.target.value)}>
+                  {SCORE_BANDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </label>
+            </GroupCard>
 
-            <ResultList points={filtered} communityNames={communityNames} zipNames={zipNames}
-              selectedApn={selected?.apn} onPick={openHome} tableHref={tableHref} />
+            <GroupCard name="Occupancy" count={groupCounts.occupancy}
+              open={openGroup === 'occupancy'}
+              onToggle={() => setOpenGroup((g) => (g === 'occupancy' ? '' : 'occupancy'))}>
+              <label className="mp-field">
+                <span>Who lives there</span>
+                <select value={occupancy} onChange={(e) => setOccupancy(e.target.value)}>
+                  {OCCUPANCY_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </label>
+              <p className="mp-hint">
+                Known for 17,496 homes, of which 3,464 live elsewhere. "Not known" is its own answer
+                and is never counted as the owner living there.
+              </p>
+            </GroupCard>
+
+            <GroupCard name="Homes" count={0}
+              open={openGroup === 'homes'}
+              onToggle={() => setOpenGroup((g) => (g === 'homes' ? '' : 'homes'))}>
+              <ResultList points={filtered} communityNames={communityNames} zipNames={zipNames}
+                selectedApn={selected?.apn} onPick={openHome} />
+            </GroupCard>
+
+            <div className="mp-actions">
+              <button type="button" className="mp-clearbtn" onClick={clearFilters}
+                disabled={!filterCount}>
+                Clear filters
+              </button>
+              <a className="mp-tablebtn" href={tableHref} target="_blank" rel="noopener noreferrer"
+                title="Opens the Main Database in a new tab, filtered to these homes. The pin layers and 'never opened one' do not carry over — the table has no equivalent.">
+                Open in table view
+              </a>
+            </div>
 
             <p className="mp-built">
               Pins built {data.built_at ? new Date(data.built_at).toLocaleString() : 'unknown'}.
@@ -758,12 +977,11 @@ function SearchBox({ token, onPick }) {
 // Shows the first 300 of whatever is filtered. Not a scroll of 31,163 rows:
 // the list is for reading what a filter selected and stepping through it, and
 // a browser asked to lay out thirty thousand rows stops being a browser.
-function ResultList({ points, communityNames, zipNames, selectedApn, onPick, tableHref }) {
+function ResultList({ points, communityNames, zipNames, selectedApn, onPick }) {
   const CAP = 10;
   const shown = points.slice(0, CAP);
   return (
-    <section className="mp-block">
-      <h2>Homes</h2>
+    <>
       {points.length === 0 && <p className="mp-dim">Nothing matches these filters.</p>}
       <ul className="mp-list">
         {shown.map((p) => {
@@ -788,16 +1006,85 @@ function ResultList({ points, communityNames, zipNames, selectedApn, onPick, tab
           or read them all in the table.
         </p>
       )}
-      {points.length > 0 && (
-        /* A new tab, so the map keeps its view, its filters and whatever is
-           open on it. noreferrer with noopener because the new tab has no
-           business reaching back into this one. */
-        <a className="mp-tablelink" href={tableHref} target="_blank" rel="noopener noreferrer"
-          title="Opens the Main Database in a new tab, filtered to these homes. The pin layers and 'opener: no' do not carry over -- the table has no equivalent.">
-          Open these {points.length.toLocaleString()} in table view ↗
-        </a>
-      )}
-    </section>
+    </>
+  );
+}
+
+// ===== the panel's furniture =====
+
+// An iOS-style switch. A real button with role="switch", not a styled
+// checkbox, so a screen reader says "on"/"off" and the whole 48x28 is the
+// target rather than a 13px box beside a label.
+function Toggle({ on, onChange, label }) {
+  return (
+    <button type="button" role="switch" aria-checked={on} aria-label={label}
+      className={'mp-toggle' + (on ? ' on' : '')}
+      onClick={() => onChange(!on)}>
+      <i />
+    </button>
+  );
+}
+
+function SectionHead({ label, allOn, onAll, allLabel }) {
+  return (
+    <div className="mp-sechead">
+      <span className="mp-seclabel">{label}</span>
+      <span className="mp-secall">All</span>
+      <Toggle on={allOn} onChange={onAll} label={allLabel} />
+    </div>
+  );
+}
+
+// One line that opens in place. The count is how many filters inside it are
+// doing something, so a shut card still says whether it is narrowing the map.
+function GroupCard({ name, count, open, onToggle, children }) {
+  return (
+    <div className={'mp-group' + (open ? ' open' : '')}>
+      <button type="button" className="mp-grouphead" onClick={onToggle} aria-expanded={open}>
+        <span className="mp-groupname">{name}</span>
+        {count > 0 && <span className="mp-groupcount">{count}</span>}
+        <span className="mp-chev" aria-hidden="true">›</span>
+      </button>
+      {open && <div className="mp-groupbody">{children}</div>}
+    </div>
+  );
+}
+
+// Two boxes that read as one range, rather than two numbers with nothing
+// saying they belong together.
+function Pair({ label, type, a, setA, b, setB, hint }) {
+  return (
+    <div className="mp-pair">
+      <span className="mp-pairlabel">{label}</span>
+      <div className="mp-pairboxes">
+        <input type={type || 'number'} value={a} onChange={(e) => setA(e.target.value)}
+          placeholder={type === 'date' ? '' : 'from'} />
+        <span className="mp-pairto">to</span>
+        <input type={type || 'number'} value={b} onChange={(e) => setB(e.target.value)}
+          placeholder={type === 'date' ? '' : 'to'} />
+      </div>
+      {hint && <p className="mp-hint">{hint}</p>}
+    </div>
+  );
+}
+
+// A row of tick boxes that reads as a list of conditions.
+function TickList({ options, selected, onChange, hint }) {
+  const flip = (k) => onChange(selected.includes(k)
+    ? selected.filter((x) => x !== k)
+    : [...selected, k]);
+  return (
+    <>
+      <div className="mp-ticks">
+        {options.map(([key, label]) => (
+          <label key={key} className={'mp-tick' + (selected.includes(key) ? ' on' : '')}>
+            <input type="checkbox" checked={selected.includes(key)} onChange={() => flip(key)} />
+            {label}
+          </label>
+        ))}
+      </div>
+      {hint && <p className="mp-hint">{hint}</p>}
+    </>
   );
 }
 
@@ -1239,7 +1526,14 @@ const css = `
   .mp-boot a { color: #296190; }
 
   .mp-shell { display: flex; height: 100vh; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #1a2630; }
-  .mp-side { width: 340px; flex: none; border-right: 1px solid #dde4e8; background: #fbfcfd; overflow-y: auto; padding: 16px 16px 40px; }
+  /* The panel sits over the map rather than beside it, so the map runs the
+     full width behind it and the panel's own corners show. */
+  .mp-side { position: absolute; top: 12px; left: 12px; bottom: 12px; width: 364px; z-index: 5;
+    background: #d9f3fc; border-radius: 16px; padding: 12px; overflow-y: auto;
+    color: #1c1c1e; box-shadow: 0 10px 34px rgba(16, 46, 62, .18);
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+  .mp-side::-webkit-scrollbar { width: 8px; }
+  .mp-side::-webkit-scrollbar-thumb { background: rgba(32, 72, 92, .22); border-radius: 8px; }
   .mp-mapwrap { flex: 1; position: relative; min-width: 0; }
   .mp-map { position: absolute; inset: 0; }
   .mp-mapfail { position: absolute; z-index: 5; inset: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 6px; background: #fff; padding: 24px; text-align: center; }
@@ -1264,26 +1558,83 @@ const css = `
 
   /* The ZIP ticks sit right under the button. They read as one row of four
      rather than four loose checkboxes. */
-  .mp-zips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0 12px; }
-  .mp-ziptick { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px;
-    border: 1px solid #d3dade; border-radius: 999px; background: #fff; font-size: 13px;
-    color: #42535c; cursor: pointer; user-select: none; }
-  .mp-ziptick:hover { border-color: #aab6bc; }
-  .mp-ziptick.on { border-color: #296190; background: #eef5fa; color: #1a2630; font-weight: 600; }
-  .mp-ziptick input { margin: 0; cursor: pointer; }
-  .mp-zipsall { font-size: 12px; color: #6a7a82; }
+  .mp-chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 12px; }
+  .mp-chip { height: 34px; padding: 0 16px; border: none; border-radius: 999px;
+    background: #cde4ed; color: #1c1c1e; font-size: 14px; font-weight: 600; font-family: inherit;
+    cursor: pointer; }
+  .mp-chip:hover { background: #bfdce7; }
+  /* Chosen has to be unmistakable, not a shade apart: these four decide what
+     the whole map is showing. */
+  .mp-chip.on { background: #2a497d; color: #fff; }
+  .mp-chipnote { font-size: 12.5px; color: #7d8b92; }
 
-  .mp-commpick { display: flex; align-items: flex-end; gap: 6px; }
-  .mp-commpick > label, .mp-commpick > .mp-field { flex: 1; min-width: 0; }
-  .mp-pickbtn { margin-bottom: 10px; padding: 8px 10px; border: 1px solid #cfd8dd; border-radius: 8px;
-    background: #fff; color: #296190; font-size: 12.5px; font-family: inherit; cursor: pointer;
-    white-space: nowrap; }
-  .mp-pickbtn:hover { border-color: #296190; background: #f3f8fc; }
+  .mp-mainbtn { display: block; width: 100%; height: 50px; border: none; border-radius: 12px;
+    background: #2a497d; color: #fff; font-size: 15px; font-weight: 700; font-family: inherit;
+    cursor: pointer; margin-bottom: 10px; }
+  .mp-mainbtn:hover { background: #24406e; }
 
-  .mp-tablelink { display: block; margin-top: 8px; padding: 8px 10px; border: 1px solid #cfd8dd;
-    border-radius: 8px; background: #fff; color: #296190; font-size: 13px; text-decoration: none;
+  /* ---- section headers ---- */
+  .mp-sechead { display: flex; align-items: center; gap: 8px; margin: 16px 2px 8px; }
+  .mp-seclabel { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; color: #7d8b92; }
+  .mp-secall { font-size: 13px; color: #7d8b92; }
+
+  /* ---- the iOS-style switch ---- */
+  .mp-toggle { width: 48px; height: 28px; flex: none; padding: 0; border: none; border-radius: 999px;
+    background: #e2e5e8; cursor: pointer; position: relative; transition: background .16s ease; }
+  .mp-toggle i { position: absolute; top: 2px; left: 2px; width: 24px; height: 24px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.28); transition: transform .16s ease; }
+  .mp-toggle.on { background: #3478f6; }
+  .mp-toggle.on i { transform: translateX(20px); }
+
+  /* ---- the pin-status card ---- */
+  .mp-card { background: #fafdff; border-radius: 14px; overflow: hidden; }
+  .mp-crow { display: flex; align-items: center; gap: 10px; height: 54px; padding: 0 12px;
+    border-bottom: 1px solid #e3e5e8; }
+  .mp-crow:last-child { border-bottom: none; }
+  .mp-sq { width: 14px; height: 14px; flex: none; border-radius: 4px; }
+  .mp-crowlabel { flex: 1; min-width: 0; font-size: 17px; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  .mp-crowcount { color: #7d8b92; font-size: 14px; font-variant-numeric: tabular-nums; }
+
+  /* ---- the filter group cards ---- */
+  .mp-group { background: #fafdff; border-radius: 14px; margin-bottom: 12px; overflow: hidden; }
+  .mp-grouphead { display: flex; align-items: center; gap: 8px; width: 100%; height: 50px;
+    padding: 0 12px; border: none; background: none; font-family: inherit; font-size: 17px;
+    color: #1c1c1e; cursor: pointer; text-align: left; }
+  .mp-groupname { flex: 1; min-width: 0; }
+  .mp-groupcount { min-width: 22px; height: 22px; padding: 0 7px; border-radius: 999px;
+    background: #3478f6; color: #fff; font-size: 12.5px; font-weight: 700; line-height: 22px;
     text-align: center; }
-  .mp-tablelink:hover { border-color: #296190; background: #f3f8fc; }
+  .mp-chev { color: #9aa4ab; font-size: 20px; line-height: 1; transition: transform .16s ease; }
+  .mp-group.open .mp-chev { transform: rotate(90deg); }
+  .mp-groupbody { padding: 4px 12px 14px; border-top: 1px solid #e3e5e8; }
+
+  .mp-pair { margin-bottom: 12px; }
+  .mp-pairlabel { display: block; font-size: 13px; color: #7d8b92; margin-bottom: 5px; }
+  .mp-pairboxes { display: flex; align-items: center; gap: 7px; }
+  .mp-pairboxes input { flex: 1; min-width: 0; padding: 9px 10px; border: 1px solid #d8dde1;
+    border-radius: 9px; font-size: 14px; font-family: inherit; background: #fff; color: #1c1c1e; }
+  .mp-pairto { font-size: 13px; color: #7d8b92; }
+  .mp-least { display: flex; gap: 10px; }
+  .mp-least > label { flex: 1; min-width: 0; }
+
+  .mp-ticks { display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; }
+  .mp-tick { display: flex; align-items: center; gap: 9px; padding: 7px 2px; font-size: 14.5px;
+    cursor: pointer; }
+  .mp-tick.on { font-weight: 600; }
+  .mp-tick input { margin: 0; width: 17px; height: 17px; cursor: pointer; accent-color: #3478f6; }
+
+  .mp-hint { font-size: 12.5px; color: #7d8b92; line-height: 1.45; margin: 6px 2px 10px; }
+
+  /* ---- the two buttons at the foot ---- */
+  .mp-actions { display: flex; gap: 10px; margin: 18px 0 8px; }
+  .mp-clearbtn, .mp-tablebtn { flex: 1; min-width: 0; height: 50px; border: none; border-radius: 14px;
+    font-size: 15px; font-weight: 600; font-family: inherit; cursor: pointer; text-align: center;
+    display: flex; align-items: center; justify-content: center; text-decoration: none; }
+  .mp-clearbtn { background: #c2e4fa; color: #3478f6; }
+  .mp-clearbtn:disabled { opacity: .55; cursor: default; }
+  .mp-tablebtn { background: #3478f6; color: #fff; }
+  .mp-tablebtn:hover { background: #2767dd; }
   .mp-reload { border: 1px solid #d3dade; background: #fff; border-radius: 7px; width: 30px; height: 30px; font-size: 15px; cursor: pointer; color: #296190; }
   .mp-reload:disabled { opacity: .5; cursor: default; }
   .mp-nav { display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
@@ -1335,18 +1686,15 @@ const css = `
   .mp-missinglist a:hover { text-decoration: underline; }
   .mp-missingmeta { font-size: 11px; color: #8a7340; }
 
-  .mp-block { border-top: 1px solid #e4eaee; padding-top: 12px; margin-top: 12px; }
-  .mp-block h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: #6a7a82; margin: 0 0 8px; }
 
-  .mp-switch { display: flex; align-items: center; gap: 7px; padding: 5px 0; cursor: pointer; font-size: 13.5px; }
-  .mp-switch input { margin: 0; cursor: pointer; }
-  .mp-switchlabel { flex: 1; min-width: 0; }
-  .mp-switchcount { color: #6a7a82; font-size: 12px; font-variant-numeric: tabular-nums; }
+
   .mp-dot { width: 11px; height: 11px; border-radius: 50%; flex: none; box-shadow: 0 0 0 1.5px #fff inset; }
 
   .mp-field { display: block; margin-bottom: 10px; position: relative; }
-  .mp-field > span { display: block; font-size: 12px; color: #6a7a82; margin-bottom: 3px; }
-  .mp-field select { width: 100%; padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px; font-size: 13.5px; font-family: inherit; background: #fff; color: #1c2b33; }
+  .mp-field > span { display: block; font-size: 13px; color: #7d8b92; margin-bottom: 5px; }
+  .mp-field select, .mp-field input[type=number] { width: 100%; padding: 9px 10px;
+    border: 1px solid #d8dde1; border-radius: 9px; font-size: 14px; font-family: inherit;
+    background: #fff; color: #1c1c1e; }
 
   .mp-multibtn { display: flex; align-items: center; width: 100%; gap: 6px; padding: 8px 10px; border: 1px solid #d3dade; border-radius: 8px; font-family: inherit; font-size: 13.5px; background: #fff; color: #1c2b33; cursor: pointer; text-align: left; }
   .mp-multibtn.on { border-color: #296190; color: #296190; background: #eaf2fa; }
@@ -1372,9 +1720,11 @@ const css = `
 
   .mp-built { font-size: 11px; color: #9aa4ab; margin-top: 16px; line-height: 1.45; }
 
+  /* A floating panel over a phone-width map would cover the map it is
+     filtering, so below 860px it stops floating and stacks above it. */
   @media (max-width: 860px) {
     .mp-shell { flex-direction: column; height: auto; }
-    .mp-side { width: auto; border-right: 0; border-bottom: 1px solid #dde4e8; max-height: none; }
+    .mp-side { position: static; width: auto; inset: auto; margin: 10px; box-shadow: none; }
     .mp-mapwrap { height: 70vh; }
   }
 `;

@@ -848,9 +848,13 @@ export async function GET(request) {
     // free to return a row twice and skip another, which on a map is a pin in
     // the wrong place and a home missing from it.
     const FIELDS = 'group_key,apn,address,zip,lat,lng,community,area,status,'
-      + 'seller_score,has_owner,has_phone,has_email,has_realscout,has_realgeeks,'
-      + 'has_mailchimp,has_mailchimp_open,rs_archived,mc_unsubscribed,mc_bounced,'
-      + 'nb_valid,nb_invalid,nb_catchall,nb_unknown,nb_disposable,nb_unchecked';
+      + 'seller_score,has_owner,has_phone,has_email,has_callable_phone,has_realscout,'
+      + 'has_realgeeks,has_mailchimp,has_mailchimp_open,has_mailchimp_subscribed,'
+      + 'has_realgeeks_subscribed,has_value_interest,failed_to_sell,'
+      + 'rs_archived,mc_unsubscribed,mc_bounced,'
+      + 'nb_valid,nb_invalid,nb_catchall,nb_unknown,nb_disposable,nb_unchecked,'
+      + 'property_sub_type,living_area,year_built,beds_total,baths_total,'
+      + 'last_close_price,last_off_market_date,owner_lives_elsewhere';
     const rows = [];
     for (let i = 0; i < starts.length; i += 8) {
       const pages = await Promise.all(starts.slice(i, i + 8).map((from) => narrow(supabaseAdmin
@@ -889,6 +893,24 @@ export async function GET(request) {
       return zipIdx.get(z);
     };
 
+    // And the property type, which is a handful of strings over 31,163 rows.
+    const subTypes = [];
+    const subTypeIdx = new Map();
+    const subTypeOf = (t) => {
+      if (!t) return -1;
+      if (!subTypeIdx.has(t)) { subTypeIdx.set(t, subTypes.length); subTypes.push(t); }
+      return subTypeIdx.get(t);
+    };
+
+    // A date costs 11 bytes as a string on every one of 31,163 pins. As whole
+    // days since 1970 it is a small integer, and the browser only ever
+    // compares it with another date turned the same way.
+    const dayOf = (d) => {
+      if (!d) return null;
+      const t = Date.parse(d + 'T00:00:00Z');
+      return Number.isNaN(t) ? null : Math.round(t / 86400000);
+    };
+
     // One integer per home instead of sixteen booleans. The browser reads it
     // with the same bit names -- see FLAG in app/admin/map/page.js, which must
     // stay in step with this list.
@@ -909,6 +931,17 @@ export async function GET(request) {
       | (r.nb_unknown ? 8192 : 0)
       | (r.nb_disposable ? 16384 : 0)
       | (r.nb_unchecked ? 32768 : 0)
+      | (r.has_callable_phone ? 65536 : 0)
+      | (r.has_mailchimp_subscribed ? 131072 : 0)
+      | (r.has_realgeeks_subscribed ? 262144 : 0)
+      | (r.has_value_interest ? 524288 : 0)
+      | (r.failed_to_sell ? 1048576 : 0)
+      // Occupancy is three-valued. occ_known says the MLS has an answer;
+      // occ_elsewhere says what it is. Both off means nobody knows, which is
+      // not the same as the owner living there and must not filter as if it
+      // were -- 12,398 of 29,902 homes are in that state.
+      | (r.owner_lives_elsewhere == null ? 0 : 2097152)
+      | (r.owner_lives_elsewhere ? 4194304 : 0)
     );
 
     const BUCKETS = ['home', 'realscout', 'optout', 'uploaded'];
@@ -947,16 +980,26 @@ export async function GET(request) {
         flagsOf(r),
         r.address || '',
         zipOf(r.zip),
+        subTypeOf(r.property_sub_type),
+        r.living_area == null ? null : Math.round(Number(r.living_area)),
+        r.year_built == null ? null : Number(r.year_built),
+        r.beds_total == null ? null : Number(r.beds_total),
+        r.baths_total == null ? null : Number(r.baths_total),
+        r.last_close_price == null ? null : Math.round(Number(r.last_close_price)),
+        dayOf(r.last_off_market_date),
       ]);
     }
 
     return NextResponse.json({
       // The order the arrays above are written in, so a reader of the JSON
       // does not have to count commas to work out which field is which.
-      fields: ['apn', 'lat', 'lng', 'bucket', 'seller_score', 'community', 'flags', 'address', 'zip'],
+      fields: ['apn', 'lat', 'lng', 'bucket', 'seller_score', 'community', 'flags', 'address',
+        'zip', 'sub_type', 'living_area', 'year_built', 'beds', 'baths', 'close_price',
+        'off_market_day'],
       buckets: BUCKETS,
       communities,
       zips,
+      sub_types: subTypes,
       points,
       counts,
       // Said plainly rather than implied by a shorter list of pins.
