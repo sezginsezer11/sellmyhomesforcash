@@ -247,6 +247,19 @@ async function readTaggedCommunities() {
 }
 
 async function filterOptions() {
+  // The mailers Sez has sent, newest first, for the "which mailer" pick-list.
+  // Four rows today; read on its own rather than in the overlap below so a
+  // missing table costs the pick-list and nothing else.
+  let campaigns = [];
+  try {
+    const { data } = await supabaseAdmin.schema('farm')
+      .from('campaigns').select('id,name,channel,send_date')
+      .order('send_date', { ascending: false });
+    campaigns = (data || []).map((c) => ({
+      id: c.id, name: c.name, channel: c.channel, send_date: c.send_date,
+    }));
+  } catch { /* the rest of the filters still work */ }
+
   // Five independent reads. Run one after another they are about four seconds,
   // which is long enough to watch; overlapped they cost whatever the slowest
   // one costs.
@@ -335,6 +348,7 @@ async function filterOptions() {
     },
     statuses: uniq('last_status'),
     never_listed: neverListed,
+    campaigns,
     tags: Array.from(tagCounts.entries())
       .map(([tag, count]) => ({ tag, count }))
       .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag)),
@@ -463,7 +477,7 @@ export async function GET(request) {
   const detailApn = apnKey(url.searchParams.get('detail') || '');
   if (detailApn) {
     const db = farmDb();
-    const out = { apn: detailApn, property: null, owners: [], people: [], contacts: { phones: [], emails: [] }, propstream: null, roster: [], history: [], realscout: null, warnings: [] };
+    const out = { apn: detailApn, property: null, owners: [], people: [], contacts: { phones: [], emails: [] }, propstream: null, roster: [], history: [], realscout: null, mailers: [], warnings: [] };
     try {
       const [{ data: prop }, { data: links }] = await Promise.all([
         db.from('properties').select('*').eq('apn', detailApn).maybeSingle(),
@@ -820,6 +834,21 @@ export async function GET(request) {
       out.warnings.push('Could not read the RealScout activity.');
     }
 
+    // Every mailer this home has had, newest first. Dates come from the
+    // campaign, and those are approximate: taken from print-shop emails and
+    // invoices, and editable on the mailers screen.
+    try {
+      const { data: mail } = await supabaseAdmin.from('parcel_mailer_rows')
+        .select('campaign_id,campaign_name,channel,sent_on,segment,status')
+        .eq('apn', detailApn).order('sent_on', { ascending: false });
+      out.mailers = (mail || []).map((m) => ({
+        campaign_id: m.campaign_id, name: m.campaign_name, channel: m.channel,
+        sent_on: m.sent_on, segment: m.segment, status: m.status,
+      }));
+    } catch {
+      out.warnings.push('Could not read the mailer history.');
+    }
+
     return NextResponse.json(out);
   }
 
@@ -1124,6 +1153,37 @@ export async function GET(request) {
       return out;
     };
 
+    // How many mailers each home has had, and when it was last touched. 569
+    // homes of 29,902, so a dictionary rather than two more fields per pin.
+    const mailers = {};
+    let campaigns = [];
+    try {
+      const { data: camps } = await supabaseAdmin.schema('farm')
+        .from('campaigns').select('id,name,channel,send_date').order('send_date', { ascending: false });
+      campaigns = (camps || []).map((c) => ({ id: c.id, name: c.name, channel: c.channel, send_date: c.send_date }));
+      const campIdx = new Map(campaigns.map((c, i) => [c.id, i]));
+
+      const rowsM = await pageAll('parcel_mailers', 'apn,mailer_count,last_mailed');
+      for (const r of rowsM) {
+        if (r.apn == null) continue;
+        const t = r.last_mailed ? Date.parse(r.last_mailed + 'T00:00:00Z') : NaN;
+        mailers[r.apn] = [Number(r.mailer_count) || 0,
+          Number.isNaN(t) ? null : Math.round(t / 86400000), []];
+      }
+      // Which mailers each home was on, as indexes into the list above, so the
+      // map can filter by one mailer without another request. 1,941 rows.
+      const rowsR = await pageAll('parcel_mailer_rows', 'apn,campaign_id,status');
+      for (const r of rowsR) {
+        if (r.apn == null || r.status !== 'sent') continue;
+        const i = campIdx.get(r.campaign_id);
+        const slot = mailers[r.apn];
+        if (i == null || !slot) continue;
+        if (!slot[2].includes(i)) slot[2].push(i);
+      }
+    } catch {
+      // The map is worth more than this column of it.
+    }
+
     const engagement = {};
     const visits = {};
     try {
@@ -1207,6 +1267,8 @@ export async function GET(request) {
       sub_types: subTypes,
       engagement,
       visits,
+      mailers,
+      campaigns,
       // The windows RealScout actually gives for opens and clicks. Its API caps
       // window_days at 90, so there is no longer one to offer and none can be
       // worked out from what is stored. Visits are dated and need no list.
@@ -1533,6 +1595,61 @@ export async function GET(request) {
     }
   }
 
+  // Mailers. A count range has to cope with nought, and nought is the common
+  // case: 29,333 homes have never been mailed and so are absent from
+  // parcel_mailers altogether. Expressed as two set tests rather than one:
+  // "at least N" is the homes with a count of N or more, and "at most N" is
+  // every home EXCEPT those with more than N -- which lets the never-mailed
+  // through without a special case, because they are in no set at all.
+  let mailInApns = null;
+  let mailOutApns = null;
+  const mailMin = num(url.searchParams.get('mail_min'));
+  const mailMax = num(url.searchParams.get('mail_max'));
+  const mailCampaign = url.searchParams.get('mail_campaign') || '';
+  const mailedFrom = url.searchParams.get('mailed_from') || '';
+  const mailedTo = url.searchParams.get('mailed_to') || '';
+  const addMailIn = (list) => {
+    mailInApns = mailInApns == null ? list : mailInApns.filter((a) => list.includes(a));
+  };
+
+  if (mailMin != null || mailMax != null || mailedFrom || mailedTo) {
+    try {
+      if (mailMin != null && mailMin >= 1) {
+        const { data, error } = await supabaseAdmin.from('parcel_mailers')
+          .select('apn').gte('mailer_count', mailMin).limit(5000);
+        if (error) throw error;
+        addMailIn((data || []).map((r) => r.apn).filter(Boolean));
+      }
+      if (mailMax != null) {
+        const { data, error } = await supabaseAdmin.from('parcel_mailers')
+          .select('apn').gt('mailer_count', mailMax).limit(5000);
+        if (error) throw error;
+        mailOutApns = (data || []).map((r) => r.apn).filter(Boolean);
+      }
+      if (mailedFrom || mailedTo) {
+        let q = supabaseAdmin.from('parcel_mailers').select('apn');
+        if (mailedFrom) q = q.gte('last_mailed', mailedFrom);
+        if (mailedTo) q = q.lte('last_mailed', mailedTo);
+        const { data, error } = await q.limit(5000);
+        if (error) throw error;
+        addMailIn((data || []).map((r) => r.apn).filter(Boolean));
+      }
+    } catch {
+      warnings.push('Could not read the mailer history, so those filters were not applied.');
+    }
+  }
+
+  if (mailCampaign) {
+    try {
+      const { data, error } = await supabaseAdmin.from('parcel_mailer_rows')
+        .select('apn').eq('campaign_id', mailCampaign).eq('status', 'sent').limit(5000);
+      if (error) throw error;
+      addMailIn([...new Set((data || []).map((r) => r.apn).filter(Boolean))]);
+    } catch {
+      warnings.push('Could not read that mailer, so the filter was not applied.');
+    }
+  }
+
   let ownerApns = null;
   let phoneApns = null;
   for (const [term, kind] of [[ownerQ, 'name'], [phoneQ, 'phone']]) {
@@ -1616,6 +1733,13 @@ export async function GET(request) {
     // An empty set here is a real answer -- no home met the minimum -- unlike a
     // capped person lookup, which returns nothing because it gave up.
     if (engagementApns) sel = sel.in(withMap ? 'resolved_apn' : 'apn_normalized', engagementApns);
+    if (mailInApns) sel = sel.in(withMap ? 'resolved_apn' : 'apn_normalized', mailInApns);
+    // "At most N mailers" as an exclusion, so a home that has had none -- and
+    // is therefore in no mailer row at all -- still counts as nought.
+    if (mailOutApns && mailOutApns.length) {
+      sel = sel.not(withMap ? 'resolved_apn' : 'apn_normalized', 'in',
+        '(' + mailOutApns.join(',') + ')');
+    }
 
     // Listed and sold: a close date on record. Its own branch rather than a
     // SIGNAL_COLUMN, because there is no boolean column for it.

@@ -798,6 +798,7 @@ export function ParcelDetail({ token, row, onClose, onStep, position }) {
               </h5>
               <ParcelHistory history={data?.history} loading={loading} />
               <ParcelRealScout rs={data?.realscout} loading={loading} />
+              <ParcelMailers mailers={data?.mailers} loading={loading} />
             </div>
 
             <div className="f-drawersection">
@@ -819,6 +820,46 @@ export function ParcelDetail({ token, row, onClose, onStep, position }) {
 
 // What the MLS has watched happen to this home: date, event, price, and the
 // price per square foot under it. Newest first.
+// Every mailer this home has had, newest first. A touch is a mailer that went
+// out: a row that failed is shown but not counted, because it reached nobody.
+function ParcelMailers({ mailers, loading }) {
+  if (loading) return null;
+  const rows = mailers || [];
+  const sent = rows.filter((m) => m.status === 'sent');
+  return (
+    <div className="f-rsbox">
+      <h5 className="f-rshead">
+        Mailers{' '}
+        <span className="f-count">{sent.length}</span>
+      </h5>
+      {rows.length === 0 ? (
+        <p className="f-rsnote">Never mailed. 569 homes of the farm have been.</p>
+      ) : (
+        <>
+          <table className="f-rstable f-mailtable">
+            <tbody>
+              {rows.map((m, i) => (
+                <tr key={m.campaign_id + ':' + i}>
+                  <th scope="row">
+                    {m.name}
+                    {m.status !== 'sent' && <span className="f-mailfail"> not sent</span>}
+                  </th>
+                  <td>{m.sent_on || 'no date'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="f-rsnote">
+            Dates come from the mailer, not from this home&apos;s row, and they are approximate
+            &mdash; taken from print-shop emails and invoices. They can be corrected on the{' '}
+            <a href="/admin/mailers">Mailers</a> screen.
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
 // What RealScout has seen this home's contacts do. Absent is not nought: a home
 // with no RealScout contact shows nothing here at all, while a contact who has
 // opened nothing shows a real 0.
@@ -924,6 +965,9 @@ export function ParcelProfileStyle() {
 const profileCss = `
 
   /* ---- listing history ---- */
+  .f-mailtable tbody th { font-weight: 500; }
+  .f-mailtable tbody td { color: #6a7a82; white-space: nowrap; }
+  .f-mailfail { color: #8a2020; font-size: 11.5px; }
   .f-rsbox { margin-top: 14px; padding-top: 12px; border-top: 1px solid #e6eaec; }
   .f-rshead { margin: 0 0 6px; font-size: 13px; font-weight: 700; color: #2e3b42; }
   .f-rsscore { margin: 0 0 8px; font-size: 13px; color: #2e3b42; }

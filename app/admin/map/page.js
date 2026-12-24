@@ -288,6 +288,13 @@ function MapView({ token, email }) {
   const [clicksWin, setClicksWin] = useState('90');
   const [visitsMin, setVisitsMin] = useState('');
   const [visitsDays, setVisitsDays] = useState('90');
+  // Mailers. 0 is a real answer and the common one, so an empty box and a
+  // typed 0 are not the same thing.
+  const [mailMin, setMailMin] = useState('');
+  const [mailMax, setMailMax] = useState('');
+  const [mailCampaign, setMailCampaign] = useState('');
+  const [mailedFrom, setMailedFrom] = useState('');
+  const [mailedTo, setMailedTo] = useState('');
   // 92130 alone to begin with, as Sez asked. The other three are a tick away,
   // and the pins for all four are already loaded, so ticking one costs nothing.
   const [zipsOn, setZipsOn] = useState(['92130']);
@@ -397,6 +404,18 @@ function MapView({ token, email }) {
     const vMin = visitsMin === '' ? null : Number(visitsMin);
     const vDays = visitsDays === '' ? 90 : Number(visitsDays);
     const vCut = Math.floor(Date.now() / 86400000) - vDays;
+
+    // Mailers. A home that has never been mailed is absent from the dictionary
+    // entirely, and that absence IS a count of nought here -- unlike a missing
+    // RealScout score, which is "not scored" and not a zero. The difference is
+    // that a mailer either went out or it did not.
+    const mailers = data?.mailers || {};
+    const mMin = mailMin === '' ? null : Number(mailMin);
+    const mMax = mailMax === '' ? null : Number(mailMax);
+    const mailedLo = day(mailedFrom), mailedHi = day(mailedTo);
+    // Which mailer, as its index in the list the payload carries.
+    const campList = data?.campaigns || [];
+    const campIdx = mailCampaign ? campList.findIndex((c) => c.id === mailCampaign) : -1;
     const wantNoScore = scoreBand === 'none';
     const scoreMin = wantNoScore || !scoreBand ? null : Number(scoreBand);
     return (p) => {
@@ -452,6 +471,23 @@ function MapView({ token, email }) {
           if (n < vMin) return false;
         }
 
+        if (campIdx >= 0) {
+          const m = mailers[p[0]];
+          if (!m || !m[2] || !m[2].includes(campIdx)) return false;
+        }
+        if (mMin != null || mMax != null || mailedLo != null || mailedHi != null) {
+          const m = mailers[p[0]];
+          const n = m ? m[0] : 0;
+          if (mMin != null && n < mMin) return false;
+          if (mMax != null && n > mMax) return false;
+          if (mailedLo != null || mailedHi != null) {
+            const last = m ? m[1] : null;
+            if (last == null) return false;
+            if (mailedLo != null && last < mailedLo) return false;
+            if (mailedHi != null && last > mailedHi) return false;
+          }
+        }
+
         if (rsScore) {
           const v = p[16];
           if (rsScore === 'has' && v == null) return false;
@@ -483,6 +519,7 @@ function MapView({ token, email }) {
   }, [communityNames, on, communities, zipsOn, zipNames, scoreBand, nb, opener,
     filtersLive, contacts, leads, occupancy, rsScore, subTypes, subTypeNames,
     data, opensMin, opensWin, clicksMin, clicksWin, visitsMin, visitsDays,
+    mailMin, mailMax, mailCampaign, mailedFrom, mailedTo,
     sqftMin, sqftMax, builtFrom, builtTo, beds, baths,
     priceMin, priceMax, offFrom, offTo]);
 
@@ -588,6 +625,7 @@ function MapView({ token, email }) {
     contact: contacts.length + nb.length,
     lead: leads.length + n(opener) + n(scoreBand) + n(rsScore)
       + n(opensMin) + n(clicksMin) + n(visitsMin),
+    mailers: n(mailMin) + n(mailMax) + n(mailCampaign) + n(mailedFrom) + n(mailedTo),
     occupancy: n(occupancy),
   };
   const filterCount = Object.values(groupCounts).reduce((a, b) => a + b, 0);
@@ -599,6 +637,7 @@ function MapView({ token, email }) {
     setOffFrom(''); setOffTo(''); setContacts([]); setLeads([]);
     setOccupancy(''); setNb([]); setOpener(''); setScoreBand(''); setRsScore('');
     setOpensMin(''); setClicksMin(''); setVisitsMin('');
+    setMailMin(''); setMailMax(''); setMailCampaign(''); setMailedFrom(''); setMailedTo('');
     setOpensWin('90'); setClicksWin('90'); setVisitsDays('90');
     setFiltersLive(true);
   };
@@ -696,6 +735,7 @@ function MapView({ token, email }) {
           <nav className="mp-nav" id="mp-menu">
             <a href="/admin/farm">Main Database</a>
             <a className="on" aria-current="page" href="/admin/map">MB Map</a>
+            <a href="/admin/mailers">Mailers</a>
             <a href="/admin/market-data">Off Market</a>
             <a href="/admin/realscout">RealScout</a>
             <a href="/admin/realgeeks">Real Geeks</a>
@@ -894,6 +934,46 @@ function MapView({ token, email }) {
                 byValue
                 note="Any address on the home that came back one of these."
               />
+            </GroupCard>
+
+            <GroupCard name="Mailers" count={groupCounts.mailers}
+              open={openGroup === 'mailers'}
+              onToggle={() => setOpenGroup((g) => (g === 'mailers' ? '' : 'mailers'))}>
+              <div className="mp-engage">
+                <span className="mp-pairlabel">Mailers sent</span>
+                <div className="mp-pairboxes">
+                  <input type="number" min="0" value={mailMin} placeholder="min"
+                    onChange={(e) => setMailMin(e.target.value)} />
+                  <span className="mp-pairto">to</span>
+                  <input type="number" min="0" value={mailMax} placeholder="max"
+                    onChange={(e) => setMailMax(e.target.value)} />
+                </div>
+              </div>
+              <label className="mp-field">
+                <span>Which mailer</span>
+                <select value={mailCampaign} onChange={(e) => setMailCampaign(e.target.value)}>
+                  <option value="">Any mailer</option>
+                  {(data?.campaigns || []).map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="mp-engage">
+                <span className="mp-pairlabel">Last mailed</span>
+                <div className="mp-pairboxes">
+                  <input type="date" value={mailedFrom} onChange={(e) => setMailedFrom(e.target.value)} />
+                  <span className="mp-pairto">to</span>
+                  <input type="date" value={mailedTo} onChange={(e) => setMailedTo(e.target.value)} />
+                </div>
+              </div>
+              <p className="mp-hint">
+                569 homes have been mailed: 85 once, 25 twice, 31 three times and 428 all four.
+                {' '}Nought is a real answer here and the common one, so leaving the boxes empty is
+                not the same as typing 0 &mdash; 29,333 homes have never been mailed.
+                {' '}The dates come from the mailer itself and are approximate, taken from
+                print-shop emails and invoices; they can be corrected on the{' '}
+                <a href="/admin/mailers">Mailers</a> screen.
+              </p>
             </GroupCard>
 
             <GroupCard name="Lead" count={groupCounts.lead}

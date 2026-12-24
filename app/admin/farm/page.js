@@ -77,6 +77,9 @@ const EMPTY = {
   // visits are dated, so their window is typed.
   rsOpensMin: '', rsOpensWin: '90', rsClicksMin: '', rsClicksWin: '90',
   rsVisitsMin: '', rsVisitsDays: '90',
+  // Mailers. 0 is a real answer here and the common one: 29,333 homes have
+  // never been mailed.
+  mailMin: '', mailMax: '', mailCampaign: '', mailedFrom: '', mailedTo: '',
   // The seller score. One of '' (any), 'none' (nobody has scored it), a band
   // like '40-49', or 'custom' -- and for 'custom' alone, the two boxes below.
   // The band is kept as the band rather than as the numbers it stands for, so
@@ -697,6 +700,7 @@ export default function FarmPage() {
         <div className="f-headright">
           <a className="f-link on" aria-current="page" href="/admin/farm">Main Database</a>
           <a className="f-link" href="/admin/map">MB Map</a>
+          <a className="f-link" href="/admin/mailers">Mailers</a>
           <a className="f-link" href="/admin/market-data">Off Market</a>
           <a className="f-link" href="/admin/realscout">RealScout</a>
           <a className="f-link" href="/admin/realgeeks">Real Geeks</a>
@@ -825,6 +829,8 @@ function Table({ token }) {
       filter_list_id: a.lists.join(','),
       source: a.source, sort,
       rs_opens_min: a.rsOpensMin, rs_clicks_min: a.rsClicksMin, rs_visits_min: a.rsVisitsMin,
+      mail_min: a.mailMin, mail_max: a.mailMax, mail_campaign: a.mailCampaign,
+      mailed_from: a.mailedFrom, mailed_to: a.mailedTo,
     });
     // The windows only mean something next to a minimum, so they are sent only
     // when one is asked for.
@@ -1064,6 +1070,24 @@ function Table({ token }) {
     if (applied.owner) out.push({
       key: 'owner', label: 'Owner: ' + applied.owner, clear: drop({ owner: '' }),
     });
+    if (applied.mailMin !== '' || applied.mailMax !== '') out.push({
+      key: 'mailn',
+      label: 'Mailers ' + (applied.mailMin !== '' && applied.mailMax !== ''
+        ? applied.mailMin + '\u2013' + applied.mailMax
+        : applied.mailMin !== '' ? applied.mailMin + '+' : 'up to ' + applied.mailMax),
+      clear: drop({ mailMin: '', mailMax: '' }),
+    });
+    if (applied.mailCampaign) out.push({
+      key: 'mailc',
+      label: 'Mailer: ' + (opts.campaigns || []).find((c) => c.id === applied.mailCampaign)?.name
+        || 'one mailer',
+      clear: drop({ mailCampaign: '' }),
+    });
+    if (applied.mailedFrom || applied.mailedTo) out.push({
+      key: 'mailed',
+      label: 'Last mailed ' + (applied.mailedFrom || 'any') + ' to ' + (applied.mailedTo || 'any'),
+      clear: drop({ mailedFrom: '', mailedTo: '' }),
+    });
     if (applied.rsOpensMin !== '') out.push({
       key: 'rsopens', label: `RealScout opens ${applied.rsOpensMin}+ in ${applied.rsOpensWin}d`,
       clear: drop({ rsOpensMin: '' }),
@@ -1125,7 +1149,7 @@ function Table({ token }) {
     });
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [applied, draft, statusOptions, opts.lists]);
+  }, [applied, draft, statusOptions, opts.lists, opts.campaigns]);
 
   // The badge on "More filters" counts only what is inside it. Counting all of
   // them would have it read 2 on arrival for Sterling and 92130, which are both
@@ -1568,6 +1592,43 @@ function Table({ token }) {
                 <select value={draft.source} onChange={(e) => set('source')(e.target.value)}>
                   {SOURCES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
+              </div>
+            </div>
+
+            {/* 7 -- what has been put in the post. Kept for this line from the
+                start, as Sez asked. */}
+            <div className="f-fline">
+              <span className="f-flinelabel">Mailers</span>
+              <div className="f-flinefields">
+                <span className="f-rsengage"
+                  title="How many mailers this home has had. 0 is a real answer and the common one: 569 homes of 29,902 have ever been mailed, so leaving both boxes blank is not the same as asking for 0.">
+                  <span className="f-rslabel">Sent</span>
+                  <input className="f-rsnum" type="number" min="0" placeholder="min"
+                    value={draft.mailMin} onChange={(e) => set('mailMin')(e.target.value)} />
+                  <span className="f-rslabel">to</span>
+                  <input className="f-rsnum" type="number" min="0" placeholder="max"
+                    value={draft.mailMax} onChange={(e) => set('mailMax')(e.target.value)} />
+                </span>
+                <select value={draft.mailCampaign}
+                  title="Homes that were on one particular mailing list."
+                  onChange={(e) => set('mailCampaign')(e.target.value)}>
+                  <option value="">Any mailer</option>
+                  {(opts.campaigns || []).map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}{c.send_date ? ' \u00b7 ' + c.send_date : ''}
+                    </option>
+                  ))}
+                </select>
+                <span className="f-datefield"
+                  title="When the home was last mailed. The dates come from the mailer, and those are approximate -- taken from print-shop emails and invoices -- so they can be edited on the Mailers screen.">
+                  <span className="f-datelabel">Last mailed</span>
+                  <input type="date" value={draft.mailedFrom}
+                    onChange={(e) => set('mailedFrom')(e.target.value)} />
+                  <span>to</span>
+                  <input type="date" value={draft.mailedTo}
+                    onChange={(e) => set('mailedTo')(e.target.value)} />
+                </span>
+                <a className="f-mailerlink" href="/admin/mailers">Record a mailer &rarr;</a>
               </div>
             </div>
           </div>
@@ -2064,6 +2125,9 @@ const css = `
   padding: 7px 10px 8px; margin: -4px -4px 4px; border-bottom: 1px solid #e3e9ec;
   background: #f7fafb; color: #5a6a72; font-size: 12px; line-height: 1.35;
 }
+.f-mailerlink { align-self: center; font-size: 13px; color: #296190; text-decoration: none;
+  border-bottom: 1px solid rgba(41, 97, 144, .3); }
+.f-mailerlink:hover { border-bottom-color: #296190; }
 .f-rsengage { display: inline-flex; align-items: center; gap: 5px; padding: 0 8px;
   border: 1px solid #d3dade; border-radius: 8px; background: #fff; height: 36px; }
 .f-rslabel { font-size: 12.5px; color: #6a7a82; white-space: nowrap; }
