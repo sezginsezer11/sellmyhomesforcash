@@ -1324,15 +1324,26 @@ function Table({ token }) {
                   title={'Zip codes to leave out, separated by commas or spaces. A zip ticked above and '
                     + 'named here is left out -- the narrower instruction wins.'}
                   value={draft.zipNot} onChange={(e) => set('zipNot')(e.target.value)} />
-                {/* From his My Maps boundaries, never from the MLS's own
-                    subdivision text -- the two used to sit side by side in
-                    look-alike boxes and were easy to mix up. */}
+                {/* One button that opens the map, as Sez asked: no drop-down in
+                    between. The boundaries are his own from My Maps, never the
+                    MLS's subdivision text -- the two used to sit side by side in
+                    look-alike boxes and were easy to mix up. The picked ones
+                    stay beside it so they can be seen and taken off without
+                    opening the map again. */}
                 <span className="f-mappick">
-                  <MultiSelect placeholder="Community map"
-                    options={opts.communities.map((c) => ({ value: c.name, label: `${c.name} (${c.count})` }))}
-                    selected={draft.mapped} onChange={set('mapped')} pending={optsPending} error={optsError} />
-                  <button type="button" className="f-mapbtn" onClick={() => setMapOpen(true)}
-                    title="Pick communities by pointing at them on your My Maps boundaries">Map</button>
+                  <button type="button" className="f-mapopen" onClick={() => setMapOpen(true)}
+                    title="Pick communities by pointing at them on your My Maps boundaries">
+                    Community map
+                    {draft.mapped.length > 0 && (
+                      <span className="f-mapcount">{draft.mapped.length}</span>
+                    )}
+                  </button>
+                  {draft.mapped.map((c) => (
+                    <button key={c} type="button" className="f-mapchip" title={'Stop filtering by ' + c}
+                      onClick={() => set('mapped')(draft.mapped.filter((x) => x !== c))}>
+                      {c} <span aria-hidden="true">&#10005;</span>
+                    </button>
+                  ))}
                 </span>
                 <MultiSelect placeholder="Any area (your map)"
                   options={opts.areas.map((a) => ({ value: a.name, label: `${a.name} (${a.count})` }))}
@@ -1949,9 +1960,15 @@ const css = `
 
   /* The community dropdown and its map button travel together. */
   .f-mappick { display: inline-flex; align-items: stretch; gap: 0; }
-  .f-mapbtn { border: 1px solid #ccd6dd; border-left: none; background: #f7f9fa; color: #2c4a5e;
-    border-radius: 0 7px 7px 0; padding: 0 11px; font-size: 13px; font-weight: 600; cursor: pointer; }
-  .f-mapbtn:hover { background: #eef3f6; color: #0b5c8a; }
+  .f-mapopen { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px;
+    border: 1px solid #296190; border-radius: 8px; background: #f3f8fc; color: #296190;
+    font-size: 13.5px; font-family: inherit; font-weight: 600; cursor: pointer; }
+  .f-mapopen:hover { background: #e8f1f9; }
+  .f-mapcount { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+    background: #296190; color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
+  .f-mapchip { padding: 6px 10px; border: 1px solid #d3dade; border-radius: 999px;
+    background: #fff; color: #42535c; font-size: 12.5px; font-family: inherit; cursor: pointer; }
+  .f-mapchip:hover { border-color: #aab6bc; }
   .f-mappick > :first-child > * { border-radius: 7px 0 0 7px; }
 
   /* A quiet line. These three numbers barely change from day to day, so the

@@ -110,6 +110,20 @@ const LEAD_OPTIONS = [
   ['has_value_interest',       'Asked what it is worth'],
   ['failed_to_sell',           'Listed and did not sell'],
 ];
+// RealScout's own score, 0 to 80 on 1,417 homes. "No score" is its own answer
+// and is NOT a score of nought -- 719 homes are scored exactly nought, so the
+// two have to be asked for separately or half the scored homes get lost in the
+// unscored ones.
+const RS_SCORE_BANDS = [
+  ['', 'Any RealScout score'],
+  ['has', 'Has a RealScout score'],
+  ['none', 'No RealScout score'],
+  ['1', 'RealScout 1 or more'],
+  ['20', 'RealScout 20 or more'],
+  ['40', 'RealScout 40 or more'],
+  ['60', 'RealScout 60 or more'],
+];
+
 const OCCUPANCY_OPTIONS = [
   ['',          'Any'],
   ['elsewhere', 'Owner lives elsewhere'],
@@ -263,6 +277,7 @@ function MapView({ token, email }) {
   const [contacts, setContacts] = useState([]);
   const [leads, setLeads] = useState([]);
   const [occupancy, setOccupancy] = useState('');
+  const [rsScore, setRsScore] = useState('');
   // 92130 alone to begin with, as Sez asked. The other three are a tick away,
   // and the pins for all four are already loaded, so ticking one costs nothing.
   const [zipsOn, setZipsOn] = useState(['92130']);
@@ -271,7 +286,6 @@ function MapView({ token, email }) {
   // pin needs, so the row the profile wants is fetched when it opens -- the
   // same row the Parcels page would have handed it, from the same endpoint.
   const [profile, setProfile] = useState(null);         // { key, address, row, loading, err }
-  const [showMissing, setShowMissing] = useState(false);
 
   const flyToRef = useRef(null);   // set by the map, called by the search and the list
 
@@ -394,6 +408,14 @@ function MapView({ token, email }) {
           && (!(p[6] & FLAG.occ_known) || (p[6] & FLAG.occ_elsewhere))) return false;
         if (occupancy === 'unknown' && (p[6] & FLAG.occ_known)) return false;
 
+        if (rsScore) {
+          const v = p[16];
+          if (rsScore === 'has' && v == null) return false;
+          if (rsScore === 'none' && v != null) return false;
+          if (rsScore !== 'has' && rsScore !== 'none'
+            && (v == null || v < Number(rsScore))) return false;
+        }
+
         if (subSet && !subSet.has(p[9])) return false;
 
         // A home with no figure is not nought. Asking for 2,000 sqft and up
@@ -415,7 +437,7 @@ function MapView({ token, email }) {
       return true;
     };
   }, [communityNames, on, communities, zipsOn, zipNames, scoreBand, nb, opener,
-    filtersLive, contacts, leads, occupancy, subTypes, subTypeNames,
+    filtersLive, contacts, leads, occupancy, rsScore, subTypes, subTypeNames,
     sqftMin, sqftMax, builtFrom, builtTo, beds, baths,
     priceMin, priceMax, offFrom, offTo]);
 
@@ -519,7 +541,7 @@ function MapView({ token, email }) {
       + n(beds) + n(baths),
     sale: n(priceMin) + n(priceMax) + n(offFrom) + n(offTo),
     contact: contacts.length + nb.length,
-    lead: leads.length + n(opener) + n(scoreBand),
+    lead: leads.length + n(opener) + n(scoreBand) + n(rsScore),
     occupancy: n(occupancy),
   };
   const filterCount = Object.values(groupCounts).reduce((a, b) => a + b, 0);
@@ -529,7 +551,7 @@ function MapView({ token, email }) {
     setSqftMin(''); setSqftMax(''); setBuiltFrom(''); setBuiltTo('');
     setBeds(''); setBaths(''); setPriceMin(''); setPriceMax('');
     setOffFrom(''); setOffTo(''); setContacts([]); setLeads([]);
-    setOccupancy(''); setNb([]); setOpener(''); setScoreBand('');
+    setOccupancy(''); setNb([]); setOpener(''); setScoreBand(''); setRsScore('');
     setFiltersLive(true);
   };
 
@@ -693,37 +715,13 @@ function MapView({ token, email }) {
               {anyFilter ? <button className="mp-clear" onClick={reset}>Clear filters</button> : null}
             </div>
 
-            {/* Said out loud, not hidden by a shorter list of pins. */}
-            {data.missing_count > 0 && (
-              <div className="mp-missing">
-                <button className="mp-missingbtn" onClick={() => setShowMissing((v) => !v)}>
-                  {showMissing ? '▾' : '▸'} {data.missing_count.toLocaleString()} homes have no coordinates
-                </button>
-                <p className="mp-missingnote">
-                  They are in the database and in every count on the Parcels tab, but nothing knows where
-                  to put them, so they are not pins. Open one to see it; they need geocoding.
-                </p>
-                {showMissing && (
-                  <ul className="mp-missinglist">
-                    {(data.missing || []).map((m) => (
-                      <li key={m.key}>
-                        <button className="mp-linkbtn" onClick={() => openProfile(m.apn || m.key, m.address)}>
-                          {m.address || fmtApn(m.apn)}
-                        </button>
-                        <span className="mp-missingmeta">
-                          {[m.community, m.zip].filter(Boolean).join(' · ') || 'no community'}
-                        </span>
-                      </li>
-                    ))}
-                    {data.missing_count > (data.missing || []).length && (
-                      <li className="mp-dim">
-                        …and {(data.missing_count - (data.missing || []).length).toLocaleString()} more.
-                      </li>
-                    )}
-                  </ul>
-                )}
-              </div>
-            )}
+            {/* The "246 homes have no coordinates" box used to sit here. Sez asked
+                for it off the screen on 2026-12-23: the homes are on his to-do
+                list and he does not want to be told about them every time he
+                opens the map. Taken off the SCREEN only -- the endpoint still
+                returns missing and missing_count, nothing has been geocoded or
+                changed, and a search for one of those homes still says the home
+                has no pin. */}
 
             {data.capped && (
               <p className="mp-warn">
@@ -767,21 +765,34 @@ function MapView({ token, email }) {
               </p>
             )}
 
-            <GroupCard name="Community" count={groupCounts.community}
-              open={openGroup === 'community'}
-              onToggle={() => setOpenGroup((g) => (g === 'community' ? '' : 'community'))}>
+            {/* Not a group that opens: Sez asked for one line that says
+                "Community map" and opens the map screen on a click, with no
+                list in between. The picked ones stay listed under it so they
+                can be seen and taken off without opening the map again. */}
+            <div className="mp-commbox">
+              {/* This is the panel's main button: it is the one action on the
+                  screen rather than a filter among filters, and now that a
+                  click opens the map straight away it reads as one. */}
               <button type="button" className="mp-mainbtn" onClick={() => setPickerOpen(true)}>
-                Pick communities on the map
+                Community map
+                {groupCounts.community > 0 && (
+                  <span className="mp-mainbtncount">{groupCounts.community}</span>
+                )}
               </button>
-              <MultiSelect
-                label="Community"
-                placeholder="Any community"
-                options={communityOptions}
-                selected={communities}
-                onChange={setCommunities}
-                note="From Sez's My Maps boundaries, never from MLS text. Picked communities are outlined on the map."
-              />
-            </GroupCard>
+              {communities.length > 0 && (
+                <div className="mp-picked">
+                  {communities.map((c) => (
+                    <button key={c} type="button" className="mp-pickedchip"
+                      title={'Stop filtering by ' + c}
+                      onClick={() => setCommunities(communities.filter((x) => x !== c))}>
+                      {c} <span aria-hidden="true">&#10005;</span>
+                    </button>
+                  ))}
+                  <button type="button" className="mp-pickedclear"
+                    onClick={() => setCommunities([])}>Clear all</button>
+                </div>
+              )}
+            </div>
 
             <GroupCard name="Property" count={groupCounts.property}
               open={openGroup === 'property'}
@@ -851,11 +862,24 @@ function MapView({ token, email }) {
                 </select>
               </label>
               <label className="mp-field">
+                <span>RealScout score</span>
+                <select value={rsScore} onChange={(e) => setRsScore(e.target.value)}>
+                  {RS_SCORE_BANDS.map(([v, l]) => <option key={v || 'any'} value={v}>{l}</option>)}
+                </select>
+              </label>
+              <label className="mp-field">
                 <span>Seller score</span>
                 <select value={scoreBand} onChange={(e) => setScoreBand(e.target.value)}>
                   {SCORE_BANDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
               </label>
+              <p className="mp-hint">
+                Two different scores from two different places, so they are asked for separately.
+                RealScout&apos;s own runs 0&ndash;80 and 1,417 homes have one; the seller score is this
+                site&apos;s 0&ndash;100 worked out from Mailchimp contacts, on 2,956. A home with no
+                scored RealScout contact has no RealScout score, which is not a score of nought
+                &mdash; 719 homes are scored exactly nought.
+              </p>
             </GroupCard>
 
             <GroupCard name="Occupancy" count={groupCounts.occupancy}
@@ -951,6 +975,10 @@ function pointToHome(p, communityNames, zipNames) {
     flags: p[6],
     address: p[7],
     zip: p[8] >= 0 ? (zipNames || [])[p[8]] : null,
+    // RealScout's own 0-80, not the site's 0-100 seller score above. null is
+    // "no scored contact" and is not the same as a score of 0, which 719 homes
+    // genuinely have.
+    realscout_score: p[16] == null ? null : p[16],
   };
 }
 
@@ -1045,7 +1073,8 @@ function ResultList({ points, communityNames, zipNames, selectedApn, onPick }) {
                 <span className="mp-listaddr">{h.address || fmtApn(h.apn)}</span>
                 <span className="mp-listmeta">
                   {h.community || 'no community'}
-                  {h.seller_score != null ? ' · score ' + h.seller_score : ''}
+                  {h.realscout_score != null ? ' · RS ' + h.realscout_score : ''}
+                  {h.seller_score != null ? ' · seller ' + h.seller_score : ''}
                 </span>
               </button>
             </li>
@@ -1559,8 +1588,16 @@ function cardHtml(h) {
     '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#1a2630;max-width:280px">'
     + `<div style="font-weight:700;font-size:14px;line-height:1.3">${esc(h.address || fmtApn(h.apn))}</div>`
     + `<div style="font-size:12px;color:#6a7a82;margin-top:2px">${esc([h.community || 'no community', fmtApn(h.apn)].join(' · '))}</div>`
-    + (h.seller_score != null
-      ? `<div style="font-size:12.5px;margin-top:6px">Seller score <b>${h.seller_score}</b></div>`
+    // Both scores, each said by name. They come from different places and run
+    // on different scales, so an unlabelled number would be unreadable -- and
+    // "Not scored" is only true when NEITHER has a figure.
+    + (h.realscout_score != null || h.seller_score != null
+      ? '<div style="font-size:12.5px;margin-top:6px">'
+        + (h.realscout_score != null
+          ? `RealScout score <b>${h.realscout_score}</b>` : '')
+        + (h.realscout_score != null && h.seller_score != null ? '<br>' : '')
+        + (h.seller_score != null ? `Seller score <b>${h.seller_score}</b>` : '')
+        + '</div>'
       : '<div style="font-size:12.5px;margin-top:6px;color:#6a7a82">Not scored</div>')
     + (reach.length
       ? `<div style="font-size:12px;color:#6a7a82;margin-top:3px">Have: ${esc(reach.join(', '))}</div>`
@@ -1620,10 +1657,14 @@ const css = `
   .mp-chip.on { background: #2a497d; color: #fff; }
   .mp-chipnote { font-size: 12.5px; color: #7d8b92; }
 
-  .mp-mainbtn { display: block; width: 100%; height: 50px; border: none; border-radius: 12px;
+  .mp-commbox { margin-bottom: 12px; }
+  .mp-mainbtn { display: flex; align-items: center; justify-content: center; gap: 8px;
+    width: 100%; height: 50px; border: none; border-radius: 12px;
     background: #2a497d; color: #fff; font-size: 15px; font-weight: 700; font-family: inherit;
-    cursor: pointer; margin-bottom: 10px; }
+    cursor: pointer; }
   .mp-mainbtn:hover { background: #24406e; }
+  .mp-mainbtncount { min-width: 22px; height: 22px; padding: 0 7px; border-radius: 999px;
+    background: rgba(255, 255, 255, .22); font-size: 12.5px; line-height: 22px; text-align: center; }
 
   /* ---- section headers ---- */
   .mp-sechead { display: flex; align-items: center; gap: 8px; margin: 16px 2px 8px; }
@@ -1660,6 +1701,13 @@ const css = `
   .mp-chev { color: #9aa4ab; font-size: 20px; line-height: 1; transition: transform .16s ease; }
   .mp-group.open .mp-chev { transform: rotate(90deg); }
   .mp-groupbody { padding: 4px 12px 14px; border-top: 1px solid #e3e5e8; }
+
+  .mp-picked { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px; }
+  .mp-pickedchip { padding: 5px 10px; border: none; border-radius: 999px; background: #e8eff7;
+    color: #27486b; font-size: 12.5px; font-family: inherit; cursor: pointer; }
+  .mp-pickedchip:hover { background: #d9e6f3; }
+  .mp-pickedclear { padding: 5px 8px; border: none; background: none; color: #7d8b92;
+    font-size: 12.5px; font-family: inherit; cursor: pointer; text-decoration: underline; }
 
   .mp-pair { margin-bottom: 12px; }
   .mp-pairlabel { display: block; font-size: 13px; color: #7d8b92; margin-bottom: 5px; }
@@ -1729,14 +1777,6 @@ const css = `
   .mp-count { font-size: 14px; margin: 4px 0 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .mp-clear { border: 0; background: none; color: #296190; font-size: 12.5px; cursor: pointer; padding: 0; text-decoration: underline; font-family: inherit; }
 
-  .mp-missing { background: #fdf8e8; border: 1px solid #e6d8a8; border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; }
-  .mp-missingbtn { border: 0; background: none; padding: 0; font-family: inherit; font-size: 13px; font-weight: 600; color: #7a5200; cursor: pointer; text-align: left; }
-  .mp-missingnote { font-size: 11.5px; color: #7a5200; line-height: 1.45; margin: 4px 0 0; }
-  .mp-missinglist { list-style: none; margin: 8px 0 0; padding: 0; max-height: 220px; overflow-y: auto; }
-  .mp-missinglist li { padding: 3px 0; border-top: 1px solid #ece0bb; }
-  .mp-missinglist a { color: #296190; font-size: 12.5px; text-decoration: none; display: block; }
-  .mp-missinglist a:hover { text-decoration: underline; }
-  .mp-missingmeta { font-size: 11px; color: #8a7340; }
 
 
 

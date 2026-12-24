@@ -1011,6 +1011,36 @@ export async function GET(request) {
     // and the sixth decimal costs 31,163 bytes to say nothing.
     const round5 = (v) => Math.round(Number(v) * 1e5) / 1e5;
 
+    // RealScout's own score, which is NOT the seller score: parcel_seller_scores
+    // is this site's 0-100 figure from Mailchimp contacts, and this is
+    // RealScout's 0-80 on the contacts matched to the home. Both are shown,
+    // under their own names. 1,417 homes carry one.
+    //
+    // Read as its own small list and joined here rather than added to
+    // parcel_map_points: that matview has four dependents and a rebuild, and
+    // 1,417 rows is one page.
+    const rsScore = new Map();
+    try {
+      // Paged, not limited. PostgREST caps a response at 1,000 rows whatever
+      // .limit() asks for, so a single call returned 1,000 of the 1,417 and
+      // 417 homes would have quietly shown no score at all -- indistinguishable
+      // on screen from a home that has none.
+      for (let from = 0; ; from += 1000) {
+        const { data: scored, error } = await supabaseAdmin
+          .from('parcel_realscout_score').select('apn,realscout_score')
+          .order('apn', { ascending: true })
+          .range(from, from + 999);
+        if (error) throw error;
+        for (const r of scored || []) {
+          if (r.apn != null && r.realscout_score != null) rsScore.set(r.apn, Number(r.realscout_score));
+        }
+        if (!scored || scored.length < 1000) break;
+      }
+    } catch {
+      // The map is worth more than one column of it: a missing view costs the
+      // score and nothing else.
+    }
+
     const points = [];
     const missing = [];
     const counts = { optout: 0, realscout: 0, realgeeks: 0, mailchimp: 0, none: 0 };
@@ -1049,6 +1079,10 @@ export async function GET(request) {
         r.baths_total == null ? null : Number(r.baths_total),
         r.last_close_price == null ? null : Math.round(Number(r.last_close_price)),
         dayOf(r.last_off_market_date),
+        // Zero is a real RealScout score -- 719 of the 1,417 are exactly zero --
+        // so a home with no scored contact has to be null here and must never
+        // be flattened to 0.
+        rsScore.has(r.apn) ? rsScore.get(r.apn) : null,
       ]);
     }
 
@@ -1057,7 +1091,7 @@ export async function GET(request) {
       // does not have to count commas to work out which field is which.
       fields: ['apn', 'lat', 'lng', 'bucket', 'seller_score', 'community', 'flags', 'address',
         'zip', 'sub_type', 'living_area', 'year_built', 'beds', 'baths', 'close_price',
-        'off_market_day'],
+        'off_market_day', 'realscout_score'],
       buckets: BUCKETS,
       communities,
       zips,
