@@ -661,7 +661,7 @@ function MapView({ token, email }) {
         : { apn, address: null, notHere: true });
       return;
     }
-    setSelected(pointToHome(p, communityNames, zipNames));
+    setSelected(pointToHome(p, communityNames, zipNames, subTypeNames));
     if (flyToRef.current) flyToRef.current(p[1], p[2]);
   }, [points, communityNames, data]);
 
@@ -1000,6 +1000,7 @@ function MapView({ token, email }) {
               open={openGroup === 'homes'}
               onToggle={() => setOpenGroup((g) => (g === 'homes' ? '' : 'homes'))}>
               <ResultList points={filtered} communityNames={communityNames} zipNames={zipNames}
+                subTypeNames={subTypeNames}
                 selectedApn={selected?.apn} onPick={openHome} />
             </GroupCard>
 
@@ -1024,7 +1025,7 @@ function MapView({ token, email }) {
 
       <main className="mp-mapwrap">
         <GoogleMap points={filtered} communityNames={communityNames} zipNames={zipNames}
-          rings={rings} onOpenProfile={openProfile}
+          subTypeNames={subTypeNames} rings={rings} onOpenProfile={openProfile} token={token}
           selected={selected} onSelect={setSelected} flyToRef={flyToRef} />
       </main>
 
@@ -1063,7 +1064,7 @@ function MapView({ token, email }) {
 }
 
 // A point array as the card and the list want it.
-function pointToHome(p, communityNames, zipNames) {
+function pointToHome(p, communityNames, zipNames, subTypeNames) {
   return {
     apn: p[0],
     lat: p[1],
@@ -1078,6 +1079,14 @@ function pointToHome(p, communityNames, zipNames) {
     // "no scored contact" and is not the same as a score of 0, which 719 homes
     // genuinely have.
     realscout_score: p[16] == null ? null : p[16],
+    // The pin already carries the home's facts, so the card can show them
+    // before the fetch lands; farm.properties fills in what the MLS lacks when
+    // it does. 15,127 homes have no MLS property type at all.
+    sub_type: p[9] >= 0 ? (subTypeNames || [])[p[9]] : null,
+    living_area: p[10],
+    year_built: p[11],
+    beds: p[12],
+    baths: p[13],
   };
 }
 
@@ -1156,7 +1165,7 @@ function SearchBox({ token, onPick }) {
 // Shows the first 300 of whatever is filtered. Not a scroll of 31,163 rows:
 // the list is for reading what a filter selected and stepping through it, and
 // a browser asked to lay out thirty thousand rows stops being a browser.
-function ResultList({ points, communityNames, zipNames, selectedApn, onPick }) {
+function ResultList({ points, communityNames, zipNames, subTypeNames, selectedApn, onPick }) {
   const CAP = 10;
   const shown = points.slice(0, CAP);
   return (
@@ -1164,7 +1173,7 @@ function ResultList({ points, communityNames, zipNames, selectedApn, onPick }) {
       {points.length === 0 && <p className="mp-dim">Nothing matches these filters.</p>}
       <ul className="mp-list">
         {shown.map((p) => {
-          const h = pointToHome(p, communityNames, zipNames);
+          const h = pointToHome(p, communityNames, zipNames, subTypeNames);
           return (
             <li key={h.apn} className={h.apn === selectedApn ? 'on' : ''}>
               <button onClick={() => onPick(h.apn)}>
@@ -1327,13 +1336,17 @@ function MultiSelect({ label, placeholder, options, selected, onChange, note, by
 }
 
 // ===== the map =====
-function GoogleMap({ points, communityNames, zipNames, rings, selected, onSelect, flyToRef, onOpenProfile }) {
+function GoogleMap({ points, communityNames, zipNames, subTypeNames, rings, selected, onSelect, flyToRef, onOpenProfile, token }) {
   const hostRef = useRef(null);
   const mapRef = useRef(null);
   const infoRef = useRef(null);
   const poolRef = useRef([]);          // reused google.maps.Marker objects
   const ringsRef = useRef([]);         // google.maps.Polygon, one per ring
   const builtRef = useRef(false);
+  // Which home the card is showing, read inside a fetch that may land after a
+  // second pin has been clicked.
+  const selectedRef = useRef(null);
+  selectedRef.current = selected;
   const pointsRef = useRef(points);
   const [status, setStatus] = useState('loading');   // loading | ok | noauth
   const [pending, setPending] = useState(null);      // a fly-to asked for before the map was ready
@@ -1513,7 +1526,7 @@ function GoogleMap({ points, communityNames, zipNames, rings, selected, onSelect
         m.setLabel(null);
         m.setTitle(p[7] || fmtApn(p[0]));
         m.setZIndex(p[3] === 2 ? 3 : 2);   // an opt-out is never hidden under a neighbour
-        m.set('payload', { kind: 'home', home: pointToHome(p, communityNames, zipNames) });
+        m.set('payload', { kind: 'home', home: pointToHome(p, communityNames, zipNames, subTypeNames) });
       } else {
         // The colour of whichever list most of the cell's homes are on. Said
         // in the legend, because a cluster cannot be four colours at once.
@@ -1621,9 +1634,30 @@ function GoogleMap({ points, communityNames, zipNames, rings, selected, onSelect
     const info = infoRef.current;
     if (!map || !info || status !== 'ok') return;
     if (!selected || selected.lat == null) { info.close(); return; }
-    info.setContent(cardHtml(selected));
+    // The card opens straight away on what the pin already carries, then the
+    // rest arrives. Fetched on the click and not with the map: 29,902 homes'
+    // worth of history and room sizes is not something to carry up front.
+    info.setContent(cardHtml(selected, null, true));
     info.setPosition({ lat: selected.lat, lng: selected.lng });
     info.open({ map });
+
+    let dropped = false;
+    const apnAsked = selected.apn;
+    (async () => {
+      try {
+        const res = await fetch('/api/farm?detail=' + encodeURIComponent(apnAsked),
+          { headers: { Authorization: 'Bearer ' + token } });
+        if (!res.ok) throw new Error(String(res.status));
+        const detail = await res.json();
+        // A second pin can be clicked while this is in the air; its own fetch
+        // owns the card by then.
+        if (dropped || !infoRef.current || selectedRef.current?.apn !== apnAsked) return;
+        infoRef.current.setContent(cardHtml(selected, detail, false));
+      } catch {
+        if (dropped || selectedRef.current?.apn !== apnAsked) return;
+        infoRef.current?.setContent(cardHtml(selected, { failed: true }, false));
+      }
+    })();
     // The card is a string of HTML handed to Google, so its button cannot carry
     // a React handler. domready fires once Google has put that HTML in the
     // page; the listener is dropped straight after so it cannot pile up card
@@ -1638,8 +1672,8 @@ function GoogleMap({ points, communityNames, zipNames, rings, selected, onSelect
       });
       bind.remove();
     });
-    return () => bind.remove();
-  }, [selected, status, onOpenProfile]);
+    return () => { dropped = true; bind.remove(); };
+  }, [selected, status, onOpenProfile, token]);
 
   return (
     <>
@@ -1661,8 +1695,9 @@ function GoogleMap({ points, communityNames, zipNames, rings, selected, onSelect
 }
 
 // The pin card. Plain HTML because an InfoWindow is not React's to render.
-function cardHtml(h) {
+function cardHtml(h, detail, loading) {
   const badges = [];
+  const bucketKey = h.bucket ? h.bucket.key : '';
   if (h.bucket) {
     badges.push(`<span style="background:${h.bucket.color};color:#fff;border-radius:4px;padding:1px 6px;font-size:11px">${esc(h.bucket.label)}</span>`);
   }
@@ -1672,9 +1707,23 @@ function cardHtml(h) {
   if (f & FLAG.rs_archived) badges.push(chip('Archived in RealScout', '#8a2020'));
   if (f & FLAG.mc_unsubscribed) badges.push(chip('Unsubscribed', '#8a2020'));
   if (f & FLAG.mc_bounced) badges.push(chip('Bounced', '#8a2020'));
-  if (f & FLAG.has_realgeeks) badges.push(chip('Real Geeks lead', '#296190'));
+  // The coloured badge above already names the system the pin is coloured for,
+  // so a home coloured Mailchimp was showing "Mailchimp" and "In Mailchimp"
+  // side by side. Each system is named once: by the badge when the pin is its
+  // colour, by a chip when the home is in it but coloured for something else.
+  if (SYSTEM.realscout(f) && bucketKey !== 'realscout') badges.push(chip('RealScout contact', '#296190'));
+  if ((f & FLAG.has_realgeeks) && bucketKey !== 'realgeeks') badges.push(chip('Real Geeks lead', '#296190'));
   if (f & FLAG.has_mailchimp_open) badges.push(chip('Opened an email', '#1c5b34'));
-  else if (f & FLAG.has_mailchimp) badges.push(chip('In Mailchimp', '#6a7a82'));
+  else if ((f & FLAG.has_mailchimp) && bucketKey !== 'mailchimp') badges.push(chip('In Mailchimp', '#6a7a82'));
+  else if ((f & FLAG.has_mailchimp) && bucketKey === 'mailchimp') badges.push(chip('Never opened one', '#6a7a82'));
+  if (f & FLAG.has_mailchimp_subscribed) badges.push(chip('Subscribed in Mailchimp', '#1c5b34'));
+  if (f & FLAG.has_realgeeks_subscribed) badges.push(chip('Subscribed in Real Geeks', '#1c5b34'));
+  if (f & FLAG.has_value_interest) badges.push(chip('Asked what it is worth', '#b45309'));
+  if (f & FLAG.failed_to_sell) badges.push(chip('Listed and did not sell', '#b45309'));
+  if (f & FLAG.sold) badges.push(chip('Listed and sold', '#1c5b34'));
+  if (f & FLAG.occ_known) {
+    badges.push(chip(f & FLAG.occ_elsewhere ? 'Owner lives elsewhere' : 'Owner lives there', '#42535c'));
+  }
   if (f & FLAG.nb_valid) badges.push(chip('Valid email', '#1c5b34'));
   if (f & FLAG.nb_invalid) badges.push(chip('Invalid email', '#8a2020'));
 
@@ -1684,7 +1733,9 @@ function cardHtml(h) {
   if (f & FLAG.has_email) reach.push('email');
 
   return (
-    '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#1a2630;max-width:280px">'
+    // Scrolls inside itself: with history and the home's facts a well-worked
+    // home has far more to say than a blank one, and it has to stay on screen.
+    '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#1a2630;max-width:280px;max-height:60vh;overflow-y:auto">'
     + `<div style="font-weight:700;font-size:14px;line-height:1.3">${esc(h.address || fmtApn(h.apn))}</div>`
     + `<div style="font-size:12px;color:#6a7a82;margin-top:2px">${esc([h.community || 'no community', fmtApn(h.apn)].join(' · '))}</div>`
     // Both scores, each said by name. They come from different places and run
@@ -1704,9 +1755,83 @@ function cardHtml(h) {
     + (badges.length
       ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:7px">${badges.join('')}</div>`
       : '')
+    + engageHtml(detail)
+    + factsHtml(h, detail)
+    + historyHtml(detail, loading)
     + `<a id="mp-openprofile" href="${esc(profileHref(h.apn, h.address))}" style="display:inline-block;margin-top:9px;background:#296190;color:#fff;text-decoration:none;border-radius:6px;padding:6px 11px;font-size:13px;font-weight:600">Open home profile →</a>`
     + '</div>'
   );
+}
+
+const money = (v) => (v == null ? null : '$' + Number(v).toLocaleString('en-US'));
+const niceDate = (d, yearOnly) => {
+  if (!d) return '';
+  if (yearOnly) return String(d).slice(0, 4);
+  const t = Date.parse(String(d) + 'T00:00:00Z');
+  return Number.isNaN(t) ? String(d) : new Date(t).toLocaleDateString('en-US',
+    { month: 'short', year: 'numeric', timeZone: 'UTC' });
+};
+
+// What RealScout has seen them do, once the detail has landed. Each line only
+// when the home has it, so nothing empty appears.
+function engageHtml(detail) {
+  const rs = detail?.realscout;
+  if (!rs) return '';
+  const bits = [];
+  if (rs.opens && rs.opens[90]) bits.push(`${rs.opens[90]} open${rs.opens[90] === 1 ? '' : 's'}`);
+  if (rs.clicks && rs.clicks[90]) bits.push(`${rs.clicks[90]} click${rs.clicks[90] === 1 ? '' : 's'}`);
+  if (!bits.length && !(rs.visits || []).length) return '';
+  const v = (rs.visits || []).length;
+  return '<div style="font-size:12px;color:#42535c;margin-top:6px">'
+    + (bits.length ? `RealScout, last 90 days: ${esc(bits.join(' · '))}` : '')
+    + (bits.length && v ? '<br>' : '')
+    + (v ? `${v} visit${v === 1 ? '' : 's'} on record` : '')
+    + '</div>';
+}
+
+// Size, rooms, lot and age. The MLS has living area for about half the farm;
+// farm.properties fills the rest in from the county, so a home with no listing
+// still shows its facts.
+function factsHtml(h, detail) {
+  const p = detail?.property || null;
+  const type = h.sub_type || p?.property_type || null;
+  const sqft = h.living_area || p?.living_sqft || null;
+  const beds = h.beds != null ? h.beds : (p?.beds != null ? Number(p.beds) : null);
+  const baths = h.baths != null ? h.baths : (p?.baths != null ? Number(p.baths) : null);
+  const lot = p?.lot_sqft || null;
+  const built = h.year_built || p?.year_built || null;
+  const bits = [];
+  if (type) bits.push(esc(String(type).replace(/_/g, ' ')));
+  if (beds != null || baths != null) {
+    bits.push([beds != null ? beds + ' bd' : null, baths != null ? baths + ' ba' : null]
+      .filter(Boolean).join(' / '));
+  }
+  if (sqft) bits.push(Number(sqft).toLocaleString('en-US') + ' sq ft');
+  if (lot) bits.push(Number(lot).toLocaleString('en-US') + ' sq ft lot');
+  if (built) bits.push('built ' + built);
+  if (!bits.length) return '';
+  return `<div style="font-size:12px;color:#42535c;margin-top:7px;padding-top:6px;border-top:1px solid #e6eaec">${bits.join(' · ')}</div>`;
+}
+
+// The last few things that happened, newest first, with a link to the rest.
+function historyHtml(detail, loading) {
+  if (loading) return '<div style="font-size:12px;color:#8a98a0;margin-top:7px">Loading history…</div>';
+  if (detail?.failed) return '<div style="font-size:12px;color:#8a2020;margin-top:7px">Could not load this home\u2019s details.</div>';
+  const all = detail?.history || [];
+  if (!all.length) return '<div style="font-size:12px;color:#8a98a0;margin-top:7px">No listing or sale on record.</div>';
+  const rows = all.slice(0, 4).map((e) => {
+    const price = money(e.price);
+    return '<div style="display:flex;justify-content:space-between;gap:8px;padding:2px 0">'
+      + `<span>${esc(e.event)}${e.source === 'public record' ? ' <span style="color:#8a98a0">(public record)</span>' : ''}</span>`
+      + `<span style="color:#6a7a82;white-space:nowrap">${esc(niceDate(e.date, e.year_only))}${price ? ' · ' + esc(price) : ''}</span>`
+      + '</div>';
+  }).join('');
+  return '<div style="font-size:12px;color:#42535c;margin-top:7px;padding-top:6px;border-top:1px solid #e6eaec">'
+    + '<div style="font-weight:600;margin-bottom:2px">History</div>'
+    + rows
+    + (all.length > 4
+      ? `<div style="color:#8a98a0;margin-top:2px">and ${all.length - 4} more in the profile</div>` : '')
+    + '</div>';
 }
 
 const css = `
