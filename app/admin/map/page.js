@@ -1341,17 +1341,81 @@ function Toggle({ on, onChange, label }) {
 // and the panel is a column of switches and numbers whose explanations are
 // the only thing saying what they count.
 function Info({ text, label }) {
-  const [open, setOpen] = useState(false);
+  // Positioned against the viewport, not against the sign's own box.
+  //
+  // The first version was position:absolute inside the sign, and Sez found it
+  // cut off: "info card is hidden not showing". Three ancestors clip it. The
+  // group card is overflow:hidden so its rounded corners hold, the pin-layer
+  // card likewise, and the panel itself is overflow-y:auto -- so a card drawn
+  // inside any of them is trimmed at the white box's edge, and the signs sit
+  // at the right-hand edge of that box, which is why nearly all of it went.
+  //
+  // So it is measured off the sign and drawn position:fixed, which no
+  // overflow:hidden can clip (nothing above it has a transform or filter,
+  // which would have made a containing block of it and brought the clipping
+  // back). Then it is kept inside the window by hand: pulled left when it
+  // would run off the right, flipped above the sign when there is more room
+  // up than down, and capped in height with its own scroll.
+  const [at, setAt] = useState(null);
+  const btnRef = useRef(null);
+
+  const place = useCallback(() => {
+    const el = btnRef.current;
+    if (!el || typeof window === 'undefined') return;
+    const r = el.getBoundingClientRect();
+    const gap = 8;
+    const edge = 10;
+    const width = Math.min(300, window.innerWidth - edge * 2);
+    let left = r.left - 8;
+    if (left + width > window.innerWidth - edge) left = window.innerWidth - edge - width;
+    if (left < edge) left = edge;
+    const below = window.innerHeight - r.bottom - gap - edge;
+    const above = r.top - gap - edge;
+    const up = below < 150 && above > below;
+    setAt({
+      left,
+      width,
+      top: up ? null : r.bottom + gap,
+      bottom: up ? window.innerHeight - r.top + gap : null,
+      max: Math.max(90, up ? above : below),
+    });
+  }, []);
+
+  const show = useCallback(() => place(), [place]);
+  const hide = useCallback(() => setAt(null), []);
+
+  // Fixed means it cannot follow the sign, so it goes away as soon as anything
+  // moves rather than hanging over the map on its own.
+  useEffect(() => {
+    if (!at) return undefined;
+    const off = () => setAt(null);
+    window.addEventListener('scroll', off, true);
+    window.addEventListener('resize', off);
+    return () => {
+      window.removeEventListener('scroll', off, true);
+      window.removeEventListener('resize', off);
+    };
+  }, [at]);
+
   return (
-    <span className="mp-infowrap"
-      onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
-      <button type="button" className="mp-info" aria-expanded={open}
+    <span className="mp-infowrap" onMouseEnter={show} onMouseLeave={hide}>
+      <button type="button" className="mp-info" ref={btnRef} aria-expanded={!!at}
         aria-label={'What ' + label + ' counts'}
-        onClick={() => setOpen((v) => !v)}
-        onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}>
+        onClick={() => (at ? hide() : show())}
+        onFocus={show} onBlur={hide}>
         i
       </button>
-      {open && <span className="mp-infobox" role="note">{text}</span>}
+      {at && (
+        <span className="mp-infobox" role="note"
+          style={{
+            left: at.left,
+            width: at.width,
+            maxHeight: at.max,
+            ...(at.top == null ? { bottom: at.bottom } : { top: at.top }),
+          }}>
+          {text}
+        </span>
+      )}
     </span>
   );
 }
@@ -2036,11 +2100,18 @@ const css = `
     cursor: pointer; flex: none; }
   .mp-info:hover, .mp-info[aria-expanded="true"] { background: #3478f6; }
   .mp-info:focus-visible { outline: 2px solid #3478f6; outline-offset: 2px; }
-  .mp-infobox { position: absolute; top: 24px; left: -8px; z-index: 20; width: 290px;
-    max-width: calc(100vw - 48px); padding: 9px 11px; background: #fff;
+  /* left, top/bottom, width and max-height are set in JS from the sign's own
+     position on screen; fixed is what gets it out of the three boxes that
+     were clipping it. */
+  .mp-infobox { position: fixed; z-index: 40; overflow-y: auto;
+    padding: 9px 11px; background: #fff;
     border: 1px solid #d7e0e5; border-radius: 10px;
     box-shadow: 0 8px 22px rgba(16, 46, 62, .20);
-    font-size: 12px; line-height: 1.5; color: #42535c; font-weight: 400; text-align: left; }
+    font-size: 12px; line-height: 1.5; color: #42535c; font-weight: 400; text-align: left;
+    /* Named rather than inherited: the sign's own button is set in italic
+       Georgia for the "i", and the box is a step away from the panel it used
+       to sit inside. */
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
   .mp-infobox a { color: #296190; }
 
   /* The group's row: the button fills it and the sign sits at the end. */
