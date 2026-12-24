@@ -116,17 +116,53 @@ const CONTACT_OPTIONS = [
   ['has_callable_phone', 'A number you may call'],
   ['has_email',          'An email address'],
 ];
+// A key beginning with "-" is an exclusion: the home must NOT have that flag.
+// Sez asked for these on 2026-12-23 -- "not on realscout, not on realgeeks,
+// not in mailchimp, ubsubscribed mailchimp, etc." The Main Database already
+// had them, so the labels and the leading "-" are copied from its own list
+// rather than invented, and the two pages now say the same words.
+//
+// The three do-not-add states are NOT opposites of anything above them, which
+// is why they are their own ticks: a home with no Mailchimp contact is also
+// not subscribed, and reading one as the other would sweep 12,185 homes in
+// 92130 into an answer about 204.
 const LEAD_OPTIONS = [
   ['has_realscout',            'A RealScout contact'],
+  ['-has_realscout',           'Not in RealScout'],
   ['has_realgeeks',            'In Real Geeks'],
+  ['-has_realgeeks',           'Not in Real Geeks'],
   ['has_mailchimp',            'In Mailchimp'],
+  ['-has_mailchimp',           'Not in Mailchimp'],
   ['has_mailchimp_open',       'Opened a Mailchimp email'],
   ['has_mailchimp_subscribed', 'Subscribed in Mailchimp'],
   ['has_realgeeks_subscribed', 'Subscribed in Real Geeks'],
+  ['rs_archived',              'Archived on RealScout'],
+  ['mc_unsubscribed',          'Unsubscribed in Mailchimp'],
+  ['mc_bounced',               'Mailchimp address bounced'],
   ['has_value_interest',       'Asked what it is worth'],
   ['failed_to_sell',           'Listed and did not sell'],
   ['sold',                     'Listed and sold'],
 ];
+
+// The three that only ever describe a blocked home. Ticking one while the
+// "Opted out or bounced" layer is off asks for homes that layer is hiding,
+// and the answer would be an empty map with nothing saying why. Checked: of
+// the 204 homes unsubscribed in Mailchimp in 92130, every single one is in
+// that layer, so the answer really would be nothing.
+const BLOCKED_ONLY = ['rs_archived', 'mc_unsubscribed', 'mc_bounced'];
+
+// Ticking a thing drops its opposite, the way the Main Database's own list
+// does. Holding both is not a narrower question, it is an impossible one --
+// the positive says the home must have the flag and the exclusion says it
+// must not -- and the map would simply empty with nothing saying why.
+function dropOpposite(prev, next) {
+  let out = next;
+  for (const added of next.filter((v) => !prev.includes(v))) {
+    const opposite = added[0] === '-' ? added.slice(1) : '-' + added;
+    out = out.filter((v) => v !== opposite);
+  }
+  return out;
+}
 // RealScout's own score, 0 to 80 on 1,417 homes. "No score" is its own answer
 // and is NOT a score of nought -- 719 homes are scored exactly nought, so the
 // two have to be asked for separately or half the scored homes get lost in the
@@ -395,7 +431,13 @@ function MapView({ token, email }) {
     // email" is the list you can both ring and write to -- and leads are ORed,
     // matching how the Main Database treats each.
     const contactMask = contacts.reduce((m, k) => m | (FLAG[k] || 0), 0);
-    const leadMask = leads.reduce((m, k) => m | (FLAG[k] || 0), 0);
+    // Positives keep their OR, which is what this list has always done and
+    // what its note says. An exclusion cannot join that OR -- "not on
+    // RealScout" OR "not in Mailchimp" is very nearly the whole farm, which
+    // is not what anyone ticking both means. So exclusions are ANDed on top:
+    // match any of the positives, and have none of the excluded flags.
+    const leadMask = leads.reduce((m, k) => (k[0] === '-' ? m : m | (FLAG[k] || 0)), 0);
+    const leadNotMask = leads.reduce((m, k) => (k[0] === '-' ? m | (FLAG[k.slice(1)] || 0) : m), 0);
     const subSet = subTypes.length ? new Set(subTypes.map((t) => subTypeNames.indexOf(t))) : null;
     const num = (v) => (v === '' || v == null ? null : Number(v));
     const sqLo = num(sqftMin), sqHi = num(sqftMax);
@@ -453,13 +495,23 @@ function MapView({ token, email }) {
       // back any of the ticked verdicts.
       if (nbMask && !(p[6] & nbMask)) return false;
       if (opener === 'yes' && !(p[6] & FLAG.has_mailchimp_open)) return false;
-      if (opener === 'no' && (p[6] & FLAG.has_mailchimp_open)) return false;
+      // "Never opened one" is a statement about a Mailchimp contact, so it
+      // only covers homes that have one. It used to mean "no open flag",
+      // which in 92130 is 14,938 homes -- but 12,185 of those are not in
+      // Mailchimp at all and have never been sent anything. The honest answer
+      // is the 2,753 who were sent something and did not open it.
+      if (opener === 'no'
+        && (!(p[6] & FLAG.has_mailchimp) || (p[6] & FLAG.has_mailchimp_open))) return false;
 
       // Everything below the Filters switch. Off, they are skipped rather than
       // cleared, so the boxes still hold what was typed.
       if (live) {
         if (contactMask && (p[6] & contactMask) !== contactMask) return false;
         if (leadMask && !(p[6] & leadMask)) return false;
+        // Inside the Filters switch with the mask it belongs to: both come
+        // from the same tick list, so suspending the filters must suspend
+        // the exclusions too, or half the control would stay live.
+        if (leadNotMask && (p[6] & leadNotMask)) return false;
 
         if (occupancy === 'elsewhere' && !(p[6] & FLAG.occ_elsewhere)) return false;
         if (occupancy === 'here'
@@ -648,6 +700,13 @@ function MapView({ token, email }) {
   };
   const filterCount = Object.values(groupCounts).reduce((a, b) => a + b, 0);
 
+  // Asking for blocked homes while the layer holding them is off. Every one
+  // of the three ticks below describes a home that is opted out or bounced,
+  // and that layer removes its homes whatever else matches, so the map would
+  // go blank with nothing saying why.
+  const blockedAsked = leads.filter((k) => BLOCKED_ONLY.includes(k));
+  const blockedHidden = blockedAsked.length > 0 && on.optout === false;
+
   const clearFilters = () => {
     setCommunities([]); setSubTypes([]);
     setSqftMin(''); setSqftMax(''); setBuiltFrom(''); setBuiltTo('');
@@ -694,11 +753,29 @@ function MapView({ token, email }) {
     if (zipsOn.length) p.set('zip', zipsOn.join(','));
     if (communities.length) p.set('mapped', communities.join(','));
     if (nb.length) p.set('nb', nb.map((k) => k.replace(/^nb_/, '')).join(','));
-    if (opener === 'yes') p.set('leads', 'mailchimp_open');
+    // The lead ticks now use the Main Database's own vocabulary, so most of
+    // them carry across as they stand. Its names differ from the flag names
+    // this page uses, hence the map; anything not in it has no equivalent
+    // there and is left behind rather than guessed at.
+    const TABLE_LEAD = {
+      has_realscout: 'realscout', '-has_realscout': '-realscout',
+      has_realgeeks: 'realgeeks', '-has_realgeeks': '-realgeeks',
+      has_mailchimp: 'mailchimp', '-has_mailchimp': '-mailchimp',
+      has_mailchimp_open: 'mailchimp_open',
+      has_mailchimp_subscribed: 'mailchimp_subscribed',
+      has_realgeeks_subscribed: 'realgeeks_subscribed',
+      rs_archived: 'rs_archived', mc_unsubscribed: 'mc_unsubscribed',
+      mc_bounced: 'mc_bounced',
+      has_value_interest: 'value_interest', failed_to_sell: 'failed_listing',
+      sold: 'sold',
+    };
+    const carried = leads.map((k) => TABLE_LEAD[k]).filter(Boolean);
+    if (opener === 'yes') carried.push('mailchimp_open');
+    if (carried.length) p.set('leads', [...new Set(carried)].join(','));
     if (scoreBand === 'none') p.set('scoreBand', 'none');
     else if (scoreBand) p.set('scoreMin', scoreBand);
     return '/admin/farm?' + p.toString();
-  }, [zipsOn, communities, nb, opener, scoreBand]);
+  }, [zipsOn, communities, nb, opener, scoreBand, leads]);
 
   // Fetched when they are first wanted rather than on every load: the rings
   // are a few hundred KB and most of the time nothing is picked.
@@ -1031,11 +1108,30 @@ function MapView({ token, email }) {
                 RealScout&apos;s own runs 0&ndash;80 and 1,417 homes have one; the seller score is this
                 site&apos;s 0&ndash;100 worked out from Mailchimp contacts, on 2,956. A home with no
                 scored RealScout contact has no RealScout score, which is not a score of nought
-                &mdash; 719 homes are scored exactly nought.</>}
+                &mdash; 719 homes are scored exactly nought.{' '}
+                Ticking more of the plain boxes widens the answer: a home counts if it matches any
+                of them. A &ldquo;Not in&hellip;&rdquo; box narrows instead &mdash; it takes those
+                homes out whatever else matches &mdash; so ticking Not in RealScout and Not in
+                Mailchimp leaves the 11,677 homes in neither. Archived, unsubscribed and bounced
+                are not the opposites of the boxes above them: a home with no Mailchimp contact is
+                also not subscribed, and in 92130 that is 12,185 homes against 204 actually
+                unsubscribed. The Main Database asks all of this too, though it joins its boxes
+                with AND where this list uses OR.</>}
               open={openGroup === 'lead'}
               onToggle={() => setOpenGroup((g) => (g === 'lead' ? '' : 'lead'))}>
-              <TickList options={LEAD_OPTIONS} selected={leads} onChange={setLeads}
-                hint="Any of these counts, so ticking more widens the answer." />
+              {blockedHidden && (
+                <p className="mp-conflict">
+                  {blockedAsked.length === 1 ? 'That tick asks' : 'Those ticks ask'} for homes that
+                  are opted out or bounced, and that layer is off, so the map is empty.
+                  {' '}<button type="button" className="mp-linkbtn"
+                    onClick={() => setOn((prev) => ({ ...prev, optout: true }))}>
+                    Turn the layer on
+                  </button>
+                </p>
+              )}
+              <TickList options={LEAD_OPTIONS} selected={leads}
+                onChange={(next) => setLeads(dropOpposite(leads, next))}
+ />
               <label className="mp-field">
                 <span>Mailchimp</span>
                 <select value={opener} onChange={(e) => setOpener(e.target.value)}>
@@ -2092,6 +2188,12 @@ const css = `
   /* The info sign and what it shows. The box is positioned against the sign
      and kept inside the panel's width, so a long explanation wraps rather
      than running off the side of a 364px column. */
+  .mp-conflict { font-size: 12px; line-height: 1.45; margin: 2px 2px 10px; padding: 9px 11px;
+    background: #fdf2e6; border: 1px solid #f0d8b8; border-radius: 8px; color: #7a4b12; }
+  .mp-conflict .mp-linkbtn { display: inline-block; margin-top: 6px; padding: 4px 9px;
+    border: 1px solid #d9a441; border-radius: 7px; background: #fff; color: #7a4b12;
+    font-size: 12px; font-weight: 600; text-decoration: none; }
+
   .mp-infowrap { position: relative; display: inline-flex; align-items: center;
     margin-left: 5px; vertical-align: middle; }
   .mp-info { width: 17px; height: 17px; padding: 0; border: 0; border-radius: 50%;
