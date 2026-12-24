@@ -419,6 +419,34 @@ const LEAD_SIGNALS = ['failed_listing', 'sold', 'value_interest', 'mailchimp_ope
 // now the whole point of the dropdown.
 //
 // Resolved in favour of what was just clicked, so a click never does nothing.
+// Which stored snapshot answers a typed number of days. Opens and clicks are
+// RealScout's own running totals and the sync keeps three of them, at 30, 60
+// and 90; visits are dated rows, so they already take any number truthfully.
+// The same rule runs in app/api/farm/route.js and on the MB Map, so all three
+// answer a typed 45 with the same window.
+const ALERT_SNAPSHOTS = [30, 60, 90];
+function snapshotFor(days) {
+  const n = Math.round(Number(days));
+  if (!Number.isFinite(n) || n <= 0) return 90;
+  let best = ALERT_SNAPSHOTS[0];
+  for (const w of ALERT_SNAPSHOTS) if (Math.abs(w - n) <= Math.abs(best - n)) best = w;
+  return best;
+}
+
+function WindowNote({ asked }) {
+  const n = Math.round(Number(asked));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const used = snapshotFor(n);
+  if (used === n) return null;
+  return (
+    <span className="f-rswinnote">
+      {n > 90
+        ? 'over 90 days \u2014 RealScout counts no further back'
+        : `over ${used} days \u2014 stored at 30, 60 and 90 only`}
+    </span>
+  );
+}
+
 function normalizeLeads(prev, next) {
   const added = next.filter((v) => !prev.includes(v));
   let out = next;
@@ -1089,11 +1117,11 @@ function Table({ token }) {
       clear: drop({ mailedFrom: '', mailedTo: '' }),
     });
     if (applied.rsOpensMin !== '') out.push({
-      key: 'rsopens', label: `RealScout opens ${applied.rsOpensMin}+ in ${applied.rsOpensWin}d`,
+      key: 'rsopens', label: `RealScout opens ${applied.rsOpensMin}+ in ${snapshotFor(applied.rsOpensWin)}d`,
       clear: drop({ rsOpensMin: '' }),
     });
     if (applied.rsClicksMin !== '') out.push({
-      key: 'rsclicks', label: `RealScout clicks ${applied.rsClicksMin}+ in ${applied.rsClicksWin}d`,
+      key: 'rsclicks', label: `RealScout clicks ${applied.rsClicksMin}+ in ${snapshotFor(applied.rsClicksWin)}d`,
       clear: drop({ rsClicksMin: '' }),
     });
     if (applied.rsVisitsMin !== '') out.push({
@@ -1537,20 +1565,20 @@ function Table({ token }) {
                   <span className="f-rslabel">Opens</span>
                   <input className="f-rsnum" type="number" min="0" placeholder="any"
                     value={draft.rsOpensMin} onChange={(e) => set('rsOpensMin')(e.target.value)} />
-                  <select className="f-rswin" value={draft.rsOpensWin}
-                    onChange={(e) => set('rsOpensWin')(e.target.value)}>
-                    <option value="30">30d</option><option value="60">60d</option><option value="90">90d</option>
-                  </select>
+                  <input className="f-rsdays" type="number" min="1" placeholder="90"
+                    value={draft.rsOpensWin} onChange={(e) => set('rsOpensWin')(e.target.value)} />
+                  <span className="f-rsunit">days</span>
+                  <WindowNote asked={draft.rsOpensWin} />
                 </span>
                 <span className="f-rsengage"
                   title="RealScout alert clicks. 189 homes clicked one in the last 90 days.">
                   <span className="f-rslabel">Clicks</span>
                   <input className="f-rsnum" type="number" min="0" placeholder="any"
                     value={draft.rsClicksMin} onChange={(e) => set('rsClicksMin')(e.target.value)} />
-                  <select className="f-rswin" value={draft.rsClicksWin}
-                    onChange={(e) => set('rsClicksWin')(e.target.value)}>
-                    <option value="30">30d</option><option value="60">60d</option><option value="90">90d</option>
-                  </select>
+                  <input className="f-rsdays" type="number" min="1" placeholder="90"
+                    value={draft.rsClicksWin} onChange={(e) => set('rsClicksWin')(e.target.value)} />
+                  <span className="f-rsunit">days</span>
+                  <WindowNote asked={draft.rsClicksWin} />
                 </span>
                 <span className="f-rsengage"
                   title="Listing and home-value-report views on RealScout, each with a date, so any number of days works. They go back to 16 December 2025; 421 homes have one.">
@@ -2133,6 +2161,8 @@ const css = `
 .f-rslabel { font-size: 12.5px; color: #6a7a82; white-space: nowrap; }
 .f-rsnum { width: 56px; }
 .f-rsdays { width: 52px; }
+.f-rsunit { font-size: 11.5px; color: #7d8b92; }
+.f-rswinnote { font-size: 11px; color: #8a6d3b; margin-left: 4px; }
 .f-flinefields .f-rsengage input { padding: 0 6px; border: none; height: 30px; font-size: 13px; }
 .f-flinefields .f-rsengage select { padding: 0 4px; border: none; height: 30px; font-size: 13px;
   background: transparent; }

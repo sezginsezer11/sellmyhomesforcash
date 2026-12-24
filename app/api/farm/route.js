@@ -1602,9 +1602,21 @@ export async function GET(request) {
   const opensMin = num(url.searchParams.get('rs_opens_min'));
   const clicksMin = num(url.searchParams.get('rs_clicks_min'));
   const visitsMin = num(url.searchParams.get('rs_visits_min'));
+  // Sez can now type any number of days for opens and clicks. Only three
+  // snapshots of RealScout's totals are stored -- 30, 60 and 90 -- so a typed
+  // number is answered by the nearest of them, a tie going to the longer.
+  // This used to fall back to 90 for anything unrecognised, which meant a
+  // typed 31 would quietly have been answered over 90 days. The page says
+  // which window actually answered; both sides must pick the same one or the
+  // table would disagree with the map on the same question.
   const winCol = (p, fallback) => {
-    const w = String(url.searchParams.get(p) || '');
-    return ['30', '60', '90'].includes(w) ? w : fallback;
+    const raw = String(url.searchParams.get(p) || '');
+    if (['30', '60', '90'].includes(raw)) return raw;
+    const n = Math.round(Number(raw));
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    let best = 30;
+    for (const w of [30, 60, 90]) if (Math.abs(w - n) <= Math.abs(best - n)) best = w;
+    return String(best);
   };
   let engagementApns = null;
 

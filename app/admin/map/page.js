@@ -151,6 +151,33 @@ const LEAD_OPTIONS = [
 // that layer, so the answer really would be nothing.
 const BLOCKED_ONLY = ['rs_archived', 'mc_unsubscribed', 'mc_bounced'];
 
+// Sez asked on 2026-12-23 to type a number of days for opens and clicks
+// "instead of 30-60-90 so i can pick as long as i want", the way visits
+// already works.
+//
+// Visits can honour that because every visit is a dated row, so any window is
+// a real count. Opens and clicks cannot: they are RealScout's own running
+// totals on the contact, and the sync stores three snapshots of them, at 30,
+// 60 and 90 days. RealScout's API would answer any window from 1 to 90 -- see
+// clampWindow in lib/realscout/activity.js -- but only when asked at sync
+// time, one call per contact, so nothing beyond those three snapshots is in
+// the database to filter on. Over 90 days nothing can answer at all: 90 is
+// RealScout's own cap, and we keep no day-by-day history to add up.
+//
+// So the box takes any number and the page says which snapshot answered it,
+// rather than relabelling a 90-day count as 300 days. Nearest wins, and a tie
+// goes to the longer window.
+const ALERT_SNAPSHOTS = [30, 60, 90];
+function snapshotFor(days) {
+  const n = Math.round(Number(days));
+  if (!Number.isFinite(n) || n <= 0) return 90;
+  let best = ALERT_SNAPSHOTS[0];
+  for (const w of ALERT_SNAPSHOTS) {
+    if (Math.abs(w - n) <= Math.abs(best - n)) best = w;
+  }
+  return best;
+}
+
 // Ticking a thing drops its opposite, the way the Main Database's own list
 // does. Holding both is not a narrower question, it is an impossible one --
 // the positive says the home must have the flag and the exclusion says it
@@ -455,8 +482,8 @@ function MapView({ token, email }) {
     const engagement = data?.engagement || {};
     const visits = data?.visits || {};
     const WIN = { 30: 0, 60: 1, 90: 2 };
-    const opensIdx = WIN[opensWin] ?? 2;
-    const clicksIdx = 3 + (WIN[clicksWin] ?? 2);
+    const opensIdx = WIN[snapshotFor(opensWin)] ?? 2;
+    const clicksIdx = 3 + (WIN[snapshotFor(clicksWin)] ?? 2);
     const oMin = opensMin === '' ? null : Number(opensMin);
     const cMin = clicksMin === '' ? null : Number(clicksMin);
     const vMin = visitsMin === '' ? null : Number(visitsMin);
@@ -1149,26 +1176,24 @@ function MapView({ token, email }) {
                 <div className="mp-pairboxes">
                   <input type="number" min="0" value={opensMin} placeholder="any"
                     onChange={(e) => setOpensMin(e.target.value)} />
-                  <span className="mp-pairto">in</span>
-                  <select value={opensWin} onChange={(e) => setOpensWin(e.target.value)}>
-                    {(data?.alert_windows || [30, 60, 90]).map((w) => (
-                      <option key={w} value={String(w)}>{w} days</option>
-                    ))}
-                  </select>
+                  <span className="mp-pairto">in the last</span>
+                  <input type="number" min="1" value={opensWin} placeholder="90"
+                    onChange={(e) => setOpensWin(e.target.value)} />
+                  <span className="mp-pairto">days</span>
                 </div>
+                <WindowNote asked={opensWin} />
               </div>
               <div className="mp-engage">
                 <span className="mp-pairlabel">RealScout clicks, at least</span>
                 <div className="mp-pairboxes">
                   <input type="number" min="0" value={clicksMin} placeholder="any"
                     onChange={(e) => setClicksMin(e.target.value)} />
-                  <span className="mp-pairto">in</span>
-                  <select value={clicksWin} onChange={(e) => setClicksWin(e.target.value)}>
-                    {(data?.alert_windows || [30, 60, 90]).map((w) => (
-                      <option key={w} value={String(w)}>{w} days</option>
-                    ))}
-                  </select>
+                  <span className="mp-pairto">in the last</span>
+                  <input type="number" min="1" value={clicksWin} placeholder="90"
+                    onChange={(e) => setClicksWin(e.target.value)} />
+                  <span className="mp-pairto">days</span>
                 </div>
+                <WindowNote asked={clicksWin} />
               </div>
               <div className="mp-engage">
                 <span className="mp-pairlabel">RealScout visits, at least</span>
@@ -1513,6 +1538,23 @@ function Info({ text, label }) {
         </span>
       )}
     </span>
+  );
+}
+
+// Says which stored snapshot answered the number typed, whenever that is not
+// the number itself. Silence would be the lie here: a 90-day count shown
+// against "300 days" reads as three hundred days of quiet.
+function WindowNote({ asked }) {
+  const n = Math.round(Number(asked));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const used = snapshotFor(n);
+  if (used === n) return null;
+  return (
+    <p className="mp-winnote">
+      {n > 90
+        ? `Counted over 90 days. RealScout counts no further back than that, and no day-by-day history is kept here to add up a longer one.`
+        : `Counted over ${used} days: RealScout's opens and clicks are stored at 30, 60 and 90 only.`}
+    </p>
   );
 }
 
@@ -2188,6 +2230,8 @@ const css = `
   /* The info sign and what it shows. The box is positioned against the sign
      and kept inside the panel's width, so a long explanation wraps rather
      than running off the side of a 364px column. */
+  .mp-winnote { font-size: 11.5px; line-height: 1.4; color: #8a6d3b; margin: 4px 0 0; }
+
   .mp-conflict { font-size: 12px; line-height: 1.45; margin: 2px 2px 10px; padding: 9px 11px;
     background: #fdf2e6; border: 1px solid #f0d8b8; border-radius: 8px; color: #7a4b12; }
   .mp-conflict .mp-linkbtn { display: inline-block; margin-top: 6px; padding: 4px 9px;
