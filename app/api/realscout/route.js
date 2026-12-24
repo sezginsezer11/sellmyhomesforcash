@@ -625,6 +625,47 @@ export async function POST(request) {
       synced_at: new Date().toISOString(),
     }));
 
+    // The day-by-day record. Only a window of one day is a day: anything
+    // wider overlaps the day before it and could not be added up, which is
+    // the whole point of keeping these. So a 30-, 60- or 90-day pass writes
+    // nothing here and the run is unaffected.
+    //
+    // RealScout serves no history, so this can only ever start from the first
+    // run. Until enough days have accumulated the filters keep using the
+    // stored 30/60/90 totals and say so; these rows are what will let a typed
+    // 180 one day be a real count rather than a rounded one.
+    let dailyStored = 0;
+    if (window === 1 && incoming.length) {
+      const today = new Date().toISOString().slice(0, 10);
+      const daily = incoming.filter((c) => c.id && c.activity && typeof c.activity === 'object')
+        .map((c) => {
+          const n = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+          return {
+            contact_id: c.id,
+            captured_on: today,
+            alert_opens: n(c.activity.alert_opens),
+            alert_clicks: n(c.activity.alert_clicks),
+            emails_received: n(c.activity.emails_received),
+            window_days: 1,
+            captured_at: new Date().toISOString(),
+          };
+        })
+        // A contact RealScout sent no numbers for is left out rather than
+        // written as nought: absent and "none that day" are different, and
+        // a nought here would be summed as fact.
+        .filter((d) => d.alert_opens != null || d.alert_clicks != null);
+      if (daily.length) {
+        const { error: dErr } = await supabaseAdmin
+          .from('realscout_contact_daily')
+          .upsert(daily, { onConflict: 'contact_id,captured_on' });
+        // The contacts are the part that matters. A missing table or column
+        // means add_realscout_contact_daily.sql has not been run; the sync
+        // carries on and says so rather than failing over the new part.
+        if (dErr) console.error('realscout daily capture:', dErr.message);
+        else dailyStored = daily.length;
+      }
+    }
+
     let metricsStored = rows.some((row) => Object.keys(row.metrics || {}).length);
     if (rows.length) {
       const save = (r2) => supabaseAdmin.from('realscout_contacts').upsert(r2, { onConflict: 'id' });
@@ -652,6 +693,9 @@ export async function POST(request) {
       ok: true,
       synced: rows.length,
       metricsStored,
+      // How many day rows this pass wrote. Nought on a 30/60/90 pass, which
+      // is correct and not a failure.
+      dailyStored,
       // What RealScout actually sent, so the screen can say whether there are
       // counts to filter on at all.
       metricKeys: [...new Set(rows.flatMap((row) => Object.keys(row.metrics || {})))].sort(),

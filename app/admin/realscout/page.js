@@ -641,7 +641,14 @@ function Contacts({ token }) {
   // 30-, 60- and 90-day numbers end up side by side on every contact, which
   // is what "opened it three times in the last 90 days" needs to be a filter
   // rather than a question.
-  const SYNC_WINDOWS = [90, 60, 30];
+  //
+  // The fourth pass, window 1, is not for the contact row at all: it is the
+  // day-by-day record (realscout_contact_daily). RealScout caps its window at
+  // 90 and serves no history, so a window longer than 90 days can only ever
+  // be answered by summing days we captured ourselves, and the first day we
+  // can capture is the first day we ask. It costs one more pass; the 429
+  // pacing below already handles the budget.
+  const SYNC_WINDOWS = [90, 60, 30, 1];
   const runSync = async () => {
     setSyncing(true); setSyncProgress({ synced: 0 });
     const sessionId = 'sync-' + Date.now().toString(36);

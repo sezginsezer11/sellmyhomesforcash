@@ -368,6 +368,12 @@ const LEAD_OPTIONS = [
   { value: 'sold', label: 'Listed and sold' },
   { value: 'value_interest', label: 'Home value interest' },
   { value: 'mailchimp_open', label: 'Opened a Mailchimp email at least once' },
+  // Sold and still on the list: the contact who was at the address before it
+  // sold has not unsubscribed. Ticked beside "Opened a Mailchimp email" the
+  // pair asks whether that same person opened one -- 214 homes, not the 232
+  // where anyone at the address did. The route makes the swap; see
+  // wantSellerOpened in app/api/farm/route.js.
+  { value: 'sold_still_mc', label: 'Sold, still on Mailchimp' },
   { value: 'mailchimp_subscribed', label: 'Still subscribed in Mailchimp' },
   { value: 'realgeeks_subscribed', label: 'Still subscribed to Real Geeks' },
   // The two do-not-add blocks. The "not" form is the one worth having and so
@@ -396,6 +402,7 @@ const LEAD_TITLES = {
   failed_listing: "Listed and did not sell since the owner bought it: expired, canceled or withdrawn after the last recorded purchase. A listing that failed under a previous owner doesn't count.",
   value_interest: 'Someone matched to this parcel asked what it is worth — a RealScout home report view, or a Real Geeks valuation request.',
   mailchimp_open: 'Someone on this parcel has opened at least one Mailchimp email, from the "Opened at least once" segment of 21 December. Narrows rather than widens: an opener is always in the audience, so this is "In Mailchimp, and they read it". Counts people who have since unsubscribed — they still read one.',
+  sold_still_mc: 'The person who was at this address before it sold is still subscribed \u2014 they sold and kept reading. 414 homes. Tick "Opened a Mailchimp email" with it and the pair asks one question instead of two: did that same person open one, which is 214 homes. Not the 232 where anyone at the address opened \u2014 on 18 of those it is the new owner, whose interest is not the seller\u2019s. It only sees sales the MLS recorded.',
   mailchimp_subscribed: 'Someone on this parcel is still subscribed, as against unsubscribed or cleaned, in the 19 December audience export. Tick it with "Opened at least once" for the homes you may still write to that have shown they read. On a home with two members those can be two different people — 38 homes are like that.',
   realgeeks_subscribed: 'A Real Geeks lead on this parcel has not opted out of email, has an address on file, and that address has not been marked bad. Sales status is not counted: "Dead" means the deal died, not that they asked you to stop, and those are often the ones worth a second try.',
   '-rs_archived': 'Safe to add to RealScout: nobody archived on RealScout lives here. 121 homes are blocked — 121 because an archived contact is matched to them, 36 because an owner on file uses an archived contact\u2019s email (all 36 are inside the 121). The mailing export already holds these back on its own.',
@@ -433,15 +440,27 @@ function snapshotFor(days) {
   return best;
 }
 
-function WindowNote({ asked }) {
+// How much day-by-day history there is, worded so it never claims more than
+// it has. The record exists and grows; the counts still come from the stored
+// 30/60/90 totals until summing days is wired up, and this says exactly that.
+function historyLine(h) {
+  if (!h || !h.days_captured) return '';
+  const d = h.days_captured;
+  const gap = h.days_spanned && h.days_spanned > d ? `, ${h.days_spanned - d} missed` : '';
+  return ` A day-by-day record has been kept since ${h.since} (${d} day${d === 1 ? '' : 's'}${gap}); longer windows become answerable from it as it builds.`;
+}
+
+function WindowNote({ asked, history }) {
   const n = Math.round(Number(asked));
   if (!Number.isFinite(n) || n <= 0) return null;
   const used = snapshotFor(n);
   if (used === n) return null;
+  const line = historyLine(history);
   return (
-    <span className="f-rswinnote">
+    <span className="f-rswinnote"
+      title={n > 90 && line ? line.trim() : undefined}>
       {n > 90
-        ? 'over 90 days \u2014 RealScout counts no further back'
+        ? 'over 90 days \u2014 RealScout counts no further back' + (line ? ' (history building)' : '')
         : `over ${used} days \u2014 stored at 30, 60 and 90 only`}
     </span>
   );
@@ -1553,13 +1572,18 @@ function Table({ token }) {
                 <MultiSelect placeholder="Any lead"
                   options={LEAD_OPTIONS}
                   titles={LEAD_TITLES}
-                  note="Every box you tick must be true \u2014 two ticks means both."
+                  note={'Every box you tick must be true \u2014 two ticks means both.'
+                    + (draft.leads.includes('sold_still_mc') && draft.leads.includes('mailchimp_open')
+                      ? ' Those two together ask one question: did the person who sold open an'
+                        + ' email. 214 homes, not the 232 where anyone at the address did.'
+                      : '')}
                   selected={draft.leads}
                   onChange={(v) => set('leads')(normalizeLeads(draft.leads, v))} />
-                {/* What RealScout has seen them do. Opens and clicks come only
-                    as 30, 60 and 90 day totals -- RealScout's API caps its
-                    window at 90 -- so those windows are a list. Visits carry a
-                    date each, so the days are typed. */}
+                {/* What RealScout has seen them do. The days are typed on all
+                    three, but only visits can answer any number: they carry a
+                    date each. Opens and clicks are stored as totals at 30, 60
+                    and 90, so a typed number is answered by the nearest of
+                    those and the note underneath says which. */}
                 <span className="f-rsengage"
                   title="RealScout alert opens. 670 homes opened one in the last 90 days. A home with no RealScout contact has no count, which is not a count of nought.">
                   <span className="f-rslabel">Opens</span>
@@ -1568,7 +1592,7 @@ function Table({ token }) {
                   <input className="f-rsdays" type="number" min="1" placeholder="90"
                     value={draft.rsOpensWin} onChange={(e) => set('rsOpensWin')(e.target.value)} />
                   <span className="f-rsunit">days</span>
-                  <WindowNote asked={draft.rsOpensWin} />
+                  <WindowNote asked={draft.rsOpensWin} history={opts.daily_history} />
                 </span>
                 <span className="f-rsengage"
                   title="RealScout alert clicks. 189 homes clicked one in the last 90 days.">
@@ -1578,7 +1602,7 @@ function Table({ token }) {
                   <input className="f-rsdays" type="number" min="1" placeholder="90"
                     value={draft.rsClicksWin} onChange={(e) => set('rsClicksWin')(e.target.value)} />
                   <span className="f-rsunit">days</span>
-                  <WindowNote asked={draft.rsClicksWin} />
+                  <WindowNote asked={draft.rsClicksWin} history={opts.daily_history} />
                 </span>
                 <span className="f-rsengage"
                   title="Listing and home-value-report views on RealScout, each with a date, so any number of days works. They go back to 16 December 2025; 421 homes have one.">

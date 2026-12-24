@@ -260,6 +260,16 @@ async function filterOptions() {
     }));
   } catch { /* the rest of the filters still work */ }
 
+  // How far back the day-by-day RealScout record actually reaches. Sent so
+  // the opens and clicks note can say what is really behind a long window
+  // instead of letting the box imply history that is not there yet.
+  let dailyHistory = null;
+  try {
+    const { data } = await supabaseAdmin
+      .from('realscout_daily_coverage').select('*').maybeSingle();
+    if (data && data.days_captured) dailyHistory = data;
+  } catch { /* the note simply says nothing about history */ }
+
   // Five independent reads. Run one after another they are about four seconds,
   // which is long enough to watch; overlapped they cost whatever the slowest
   // one costs.
@@ -335,6 +345,7 @@ async function filterOptions() {
   return {
     communities,
     areas,
+    daily_history: dailyHistory,
     mapped_parcels: mappedParcels,
     // The MLS's own words, returned so the back end can see them. Not offered
     // as community options.
@@ -1041,7 +1052,11 @@ export async function GET(request) {
       + 'rs_archived,mc_unsubscribed,mc_bounced,'
       + 'nb_valid,nb_invalid,nb_catchall,nb_unknown,nb_disposable,nb_unchecked,'
       + 'property_sub_type,living_area,year_built,beds_total,baths_total,'
-      + 'last_close_price,last_off_market_date,owner_lives_elsewhere';
+      // last_close_date earns its place: flagsOf reads it for the "Listed and
+      // sold" tick. It was missing here while flagsOf asked for it, so that
+      // tick matched nothing at all -- 13,476 homes have a close date, 8,400
+      // of them in 92130, and the map found none of them.
+      + 'last_close_date,last_close_price,last_off_market_date,owner_lives_elsewhere';
     const rows = [];
     for (let i = 0; i < starts.length; i += 8) {
       const pages = await Promise.all(starts.slice(i, i + 8).map((from) => narrow(supabaseAdmin
@@ -1101,6 +1116,38 @@ export async function GET(request) {
     // One integer per home instead of sixteen booleans. The browser reads it
     // with the same bit names -- see FLAG in app/admin/map/page.js, which must
     // stay in step with this list.
+    // Sold and still on Sez's list. Not a column on the map view but a small
+    // view of its own (parcel_sold_still_mailchimp, 414 homes), so it is read
+    // once here and carried on the pin as two bits.
+    //
+    // Two, not one, because "opened" has to mean the SELLER opened. 232 of
+    // these homes have some contact who opened; on only 214 is it the person
+    // who sold. The other 18 are the new owner opening, and counting those as
+    // the seller's interest is exactly the mistake worth avoiding.
+    const soldStill = new Set();
+    const soldStillOpened = new Set();
+    const mapWarnings = [];
+    // How far back the day-by-day RealScout record reaches, for the note
+    // under the opens and clicks boxes. Null until the first daily pass runs.
+    let dailyHistory = null;
+    try {
+      const { data } = await supabaseAdmin
+        .from('realscout_daily_coverage').select('*').maybeSingle();
+      if (data && data.days_captured) dailyHistory = data;
+    } catch { /* the note says nothing about history, which is honest */ }
+    try {
+      const { data, error } = await supabaseAdmin
+        .from('parcel_sold_still_mailchimp').select('apn,past_owner_opened').limit(5000);
+      if (error) throw error;
+      for (const r of data || []) {
+        if (!r.apn) continue;
+        soldStill.add(r.apn);
+        if (r.past_owner_opened) soldStillOpened.add(r.apn);
+      }
+    } catch {
+      mapWarnings.push('Could not read who sold and is still on Mailchimp, so that tick finds nothing.');
+    }
+
     const flagsOf = (r) => (
       (r.has_owner ? 1 : 0)
       | (r.has_phone ? 2 : 0)
@@ -1138,6 +1185,11 @@ export async function GET(request) {
       // the test, not a close price: a sale with no price recorded is still a
       // sale, and 'sold' is the question being asked.
       | (r.last_close_date ? 16777216 : 0)
+      // Sold, and the contact who predates the sale is still subscribed.
+      | (soldStill.has(r.apn) ? 33554432 : 0)
+      // ...and that same person opened one. A separate bit so the pair of
+      // ticks can mean the seller opened, rather than anyone at the address.
+      | (soldStillOpened.has(r.apn) ? 67108864 : 0)
     );
 
     // A pin has one colour, and these are the order it is chosen in: opted out
@@ -1323,7 +1375,12 @@ export async function GET(request) {
       // window_days at 90, so there is no longer one to offer and none can be
       // worked out from what is stored. Visits are dated and need no list.
       alert_windows: [30, 60, 90],
+      daily_history: dailyHistory,
       visits_since: '2025-12-16',
+      // Anything the page should own up to rather than answer around. Empty
+      // on a good day; a tick that silently finds nothing is the failure this
+      // carries.
+      warnings: mapWarnings,
       points,
       counts,
       // Said plainly rather than implied by a shorter list of pins.
@@ -1457,8 +1514,19 @@ export async function GET(request) {
     // add_parcel_flags.sql.
     realgeeks_subscribed: 'has_realgeeks_subscribed',
   };
+  // "Sold, still on Mailchimp" is answered from a view, not a column, so it
+  // is not in SIGNAL_COLUMNS; it narrows by APN further down.
+  const wantSoldStill = leadFilter.includes('sold_still_mc');
+  // With "Opened a Mailchimp email" ticked beside it, the question becomes
+  // whether the SELLER opened, which is a different set (214) from the homes
+  // where anyone opened (232). The APN set answers it exactly, so the
+  // has_mailchimp_open column must NOT also be applied -- it would be asking
+  // the looser question again and quietly widening the answer.
+  const wantSellerOpened = wantSoldStill && leadFilter.includes('mailchimp_open');
   const signalFilter = [...new Set(
-    url.searchParams.getAll('lead').filter((v) => SIGNAL_COLUMNS[v]),
+    url.searchParams.getAll('lead')
+      .filter((v) => SIGNAL_COLUMNS[v])
+      .filter((v) => !(wantSellerOpened && v === 'mailchimp_open')),
   )];
 
   // "Whose owner I can actually reach": ?contact=phone&contact=email. ANDed,
@@ -1657,6 +1725,21 @@ export async function GET(request) {
     }
   }
 
+  // Sold and still subscribed, from the same view the map reads, so the two
+  // screens cannot drift apart on who counts.
+  let soldStillApns = null;
+  if (wantSoldStill) {
+    try {
+      let q = supabaseAdmin.from('parcel_sold_still_mailchimp').select('apn');
+      if (wantSellerOpened) q = q.eq('past_owner_opened', true);
+      const { data, error } = await q.limit(5000);
+      if (error) throw error;
+      soldStillApns = (data || []).map((r) => r.apn).filter(Boolean);
+    } catch {
+      warnings.push('Could not read who sold and is still on Mailchimp, so that filter was not applied.');
+    }
+  }
+
   // Mailers. A count range has to cope with nought, and nought is the common
   // case: 29,333 homes have never been mailed and so are absent from
   // parcel_mailers altogether. Expressed as two set tests rather than one:
@@ -1795,6 +1878,7 @@ export async function GET(request) {
     // An empty set here is a real answer -- no home met the minimum -- unlike a
     // capped person lookup, which returns nothing because it gave up.
     if (engagementApns) sel = sel.in(withMap ? 'resolved_apn' : 'apn_normalized', engagementApns);
+    if (soldStillApns) sel = sel.in(withMap ? 'resolved_apn' : 'apn_normalized', soldStillApns);
     if (mailInApns) sel = sel.in(withMap ? 'resolved_apn' : 'apn_normalized', mailInApns);
     // "At most N mailers" as an exclusion, so a home that has had none -- and
     // is therefore in no mailer row at all -- still counts as nought.

@@ -142,6 +142,7 @@ const LEAD_OPTIONS = [
   ['has_value_interest',       'Asked what it is worth'],
   ['failed_to_sell',           'Listed and did not sell'],
   ['sold',                     'Listed and sold'],
+  ['sold_still_mc',            'Sold, still on Mailchimp'],
 ];
 
 // The three that only ever describe a blocked home. Ticking one while the
@@ -241,6 +242,11 @@ const FLAG = {
   occ_elsewhere: 4194304,
   in_rs_upload: 8388608,
   sold: 16777216,
+  // The contact who was at this address before it sold is still subscribed.
+  sold_still_mc: 33554432,
+  // ...and that same person opened an email. Its own bit because the pair of
+  // ticks below must mean the seller opened, not anyone at the address.
+  sold_still_mc_opened: 67108864,
 };
 
 // Which of Sez's systems a home is in. Membership, not colour: a home in both
@@ -463,8 +469,20 @@ function MapView({ token, email }) {
     // RealScout" OR "not in Mailchimp" is very nearly the whole farm, which
     // is not what anyone ticking both means. So exclusions are ANDed on top:
     // match any of the positives, and have none of the excluded flags.
-    const leadMask = leads.reduce((m, k) => (k[0] === '-' ? m : m | (FLAG[k] || 0)), 0);
-    const leadNotMask = leads.reduce((m, k) => (k[0] === '-' ? m | (FLAG[k.slice(1)] || 0) : m), 0);
+    // "Sold, still on Mailchimp" with "Opened a Mailchimp email" beside it is
+    // one question, not two: did the person who sold open an email. That is
+    // 214 homes. Left as two ticks on an OR list it would read as "sold and
+    // still subscribed, OR anyone here opened", which is thousands; ANDed as
+    // plain bits it would be 232, counting 18 homes where the NEW owner is
+    // the one opening. So the pair resolves to the single bit that asks the
+    // real question, and both originals drop out.
+    const pairAsked = leads.includes('sold_still_mc') && leads.includes('has_mailchimp_open');
+    const asked = pairAsked
+      ? [...leads.filter((k) => k !== 'sold_still_mc' && k !== 'has_mailchimp_open'),
+         'sold_still_mc_opened']
+      : leads;
+    const leadMask = asked.reduce((m, k) => (k[0] === '-' ? m : m | (FLAG[k] || 0)), 0);
+    const leadNotMask = asked.reduce((m, k) => (k[0] === '-' ? m | (FLAG[k.slice(1)] || 0) : m), 0);
     const subSet = subTypes.length ? new Set(subTypes.map((t) => subTypeNames.indexOf(t))) : null;
     const num = (v) => (v === '' || v == null ? null : Number(v));
     const sqLo = num(sqftMin), sqHi = num(sqftMax);
@@ -795,6 +813,7 @@ function MapView({ token, email }) {
       mc_bounced: 'mc_bounced',
       has_value_interest: 'value_interest', failed_to_sell: 'failed_listing',
       sold: 'sold',
+      sold_still_mc: 'sold_still_mc',
     };
     const carried = leads.map((k) => TABLE_LEAD[k]).filter(Boolean);
     if (opener === 'yes') carried.push('mailchimp_open');
@@ -1143,7 +1162,14 @@ function MapView({ token, email }) {
                 are not the opposites of the boxes above them: a home with no Mailchimp contact is
                 also not subscribed, and in 92130 that is 12,185 homes against 204 actually
                 unsubscribed. The Main Database asks all of this too, though it joins its boxes
-                with AND where this list uses OR.</>}
+                with AND where this list uses OR.{' '}
+                &ldquo;Sold, still on Mailchimp&rdquo; is the 414 homes where the person who was
+                at the address before it sold is still subscribed &mdash; they sold and kept
+                reading. Tick &ldquo;Opened a Mailchimp email&rdquo; beside it and the pair asks
+                one question instead of two: did that same person open one, which is 214 homes.
+                Not 232, which is how many of them have somebody who opened: on 18 of those it is
+                the new owner, and their interest is not the seller&apos;s. It can only see sales
+                the MLS recorded.</>}
               open={openGroup === 'lead'}
               onToggle={() => setOpenGroup((g) => (g === 'lead' ? '' : 'lead'))}>
               {blockedHidden && (
@@ -1154,6 +1180,13 @@ function MapView({ token, email }) {
                     onClick={() => setOn((prev) => ({ ...prev, optout: true }))}>
                     Turn the layer on
                   </button>
+                </p>
+              )}
+              {leads.includes('sold_still_mc') && leads.includes('has_mailchimp_open') && (
+                <p className="mp-pairnote">
+                  Together these ask one question: did the person who sold open an email. 214
+                  homes &mdash; not the 232 where anyone at the address did, because on 18 of
+                  those it is the new owner.
                 </p>
               )}
               <TickList options={LEAD_OPTIONS} selected={leads}
@@ -1181,7 +1214,7 @@ function MapView({ token, email }) {
                     onChange={(e) => setOpensWin(e.target.value)} />
                   <span className="mp-pairto">days</span>
                 </div>
-                <WindowNote asked={opensWin} />
+                <WindowNote asked={opensWin} history={data?.daily_history} />
               </div>
               <div className="mp-engage">
                 <span className="mp-pairlabel">RealScout clicks, at least</span>
@@ -1193,7 +1226,7 @@ function MapView({ token, email }) {
                     onChange={(e) => setClicksWin(e.target.value)} />
                   <span className="mp-pairto">days</span>
                 </div>
-                <WindowNote asked={clicksWin} />
+                <WindowNote asked={clicksWin} history={data?.daily_history} />
               </div>
               <div className="mp-engage">
                 <span className="mp-pairlabel">RealScout visits, at least</span>
@@ -1544,16 +1577,27 @@ function Info({ text, label }) {
 // Says which stored snapshot answered the number typed, whenever that is not
 // the number itself. Silence would be the lie here: a 90-day count shown
 // against "300 days" reads as three hundred days of quiet.
-function WindowNote({ asked }) {
+// How much day-by-day history there is, worded so it never claims more than
+// it has. The record exists and grows; the counts still come from the stored
+// 30/60/90 totals until summing days is wired up, and this says exactly that.
+function historyLine(h) {
+  if (!h || !h.days_captured) return '';
+  const d = h.days_captured;
+  const gap = h.days_spanned && h.days_spanned > d ? `, ${h.days_spanned - d} missed` : '';
+  return ` A day-by-day record has been kept since ${h.since} (${d} day${d === 1 ? '' : 's'}${gap}); longer windows become answerable from it as it builds.`;
+}
+
+function WindowNote({ asked, history }) {
   const n = Math.round(Number(asked));
   if (!Number.isFinite(n) || n <= 0) return null;
   const used = snapshotFor(n);
   if (used === n) return null;
+  const long = 'Counted over 90 days. RealScout counts no further back than that.'
+    + (historyLine(history)
+      || ' No day-by-day history is kept here yet to add up a longer one.');
   return (
     <p className="mp-winnote">
-      {n > 90
-        ? `Counted over 90 days. RealScout counts no further back than that, and no day-by-day history is kept here to add up a longer one.`
-        : `Counted over ${used} days: RealScout's opens and clicks are stored at 30, 60 and 90 only.`}
+      {n > 90 ? long : `Counted over ${used} days: RealScout's opens and clicks are stored at 30, 60 and 90 only.`}
     </p>
   );
 }
@@ -2230,6 +2274,9 @@ const css = `
   /* The info sign and what it shows. The box is positioned against the sign
      and kept inside the panel's width, so a long explanation wraps rather
      than running off the side of a 364px column. */
+  .mp-pairnote { font-size: 12px; line-height: 1.45; margin: 2px 2px 10px; padding: 9px 11px;
+    background: #eef6ec; border: 1px solid #cfe3ca; border-radius: 8px; color: #3d5c38; }
+
   .mp-winnote { font-size: 11.5px; line-height: 1.4; color: #8a6d3b; margin: 4px 0 0; }
 
   .mp-conflict { font-size: 12px; line-height: 1.45; margin: 2px 2px 10px; padding: 9px 11px;
