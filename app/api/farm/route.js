@@ -736,16 +736,41 @@ export async function GET(request) {
       const { data: listings } = await supabaseAdmin
         .from('mls_listings')
         .select('mls_number,status_normalized,listing_contract_date,off_market_date,'
-          + 'close_date,orig_list_price,current_price,close_price,living_area')
+          + 'close_date,orig_list_price,current_price,close_price,living_area,property_sub_type')
         .eq('apn_normalized', detailApn);
 
       const events = [];
       const money = (v) => (v == null || v === '' ? null : Number(v));
       const OFF = { expired: 'Expired', canceled: 'Canceled', cancelled: 'Canceled',
         withdrawn: 'Withdrawn' };
+      // A lease row must never be read as a sale. There is none today --
+      // mls_listings is sale-only, its four sub-types are Single Family
+      // Residence, Condominium, Townhouse and Own Your Own, and its statuses
+      // are sold, expired, canceled, active, withdrawn and pending -- so this
+      // matches nothing now. It is here because if the feed ever starts
+      // carrying leases, the row would otherwise come through as "Sold" with
+      // the monthly rent in the price column: a $6,500 sale on a $4m house.
+      //
+      // The spelling is a GUESS at what the feed would send, since no lease
+      // row exists to read. It errs towards treating a lease as a rental
+      // rather than a sale, which is the safe way round.
+      const isLease = (l) => /lease|rent/i.test(l.property_sub_type || '')
+        || /lease|rent/i.test(l.status_normalized || '');
+
       for (const l of listings || []) {
         const sqft = money(l.living_area) || null;
         const asked = money(l.current_price) ?? money(l.orig_list_price);
+        if (isLease(l)) {
+          if (l.close_date) {
+            events.push({ date: l.close_date, event: 'Rented', price: money(l.close_price),
+              mls: l.mls_number, rental: true });
+          }
+          if (l.listing_contract_date) {
+            events.push({ date: l.listing_contract_date, event: 'Listed for rent',
+              price: money(l.orig_list_price) ?? asked, mls: l.mls_number, rental: true });
+          }
+          continue;
+        }
         if (l.close_date) {
           events.push({ date: l.close_date, event: 'Sold', price: money(l.close_price),
             sqft, mls: l.mls_number });
@@ -758,10 +783,35 @@ export async function GET(request) {
             price: money(l.orig_list_price), sqft, mls: l.mls_number });
         }
       }
+      // Rentals, from farm.rental_events. Sez asked for a place to hold when a
+      // home was listed for rent, at what rent, and when it was let, "so i can
+      // use that later when we have the data" -- and then, asked whether to
+      // keep an empty spot on the page meanwhile, said to hide it until then.
+      // So there is nowhere on the page this shows until a home has a row: an
+      // empty list adds no events and the profile says nothing about rentals.
+      // There are no rows today.
+      try {
+        const { data: rents } = await supabaseAdmin.schema('farm')
+          .from('rental_events').select('event,event_date,price,source')
+          .eq('apn', detailApn);
+        const RENT_LABEL = { listed_for_rent: 'Listed for rent', rented: 'Rented',
+          off_rental_market: 'Off the rental market' };
+        for (const r of rents || []) {
+          if (!r.event_date || !RENT_LABEL[r.event]) continue;
+          events.push({ date: r.event_date, event: RENT_LABEL[r.event],
+            price: r.price == null ? null : Number(r.price),
+            source: r.source || null, rental: true });
+        }
+      } catch (e) {
+        out.warnings.push('Could not read the rental history: ' + e.message);
+      }
+
       // Newest first. Two events can share a date -- listed and withdrawn the
       // same day happens -- so the tie is broken to read in the order things
-      // actually happen rather than at random.
-      const RANK = { Sold: 0, Expired: 1, Canceled: 1, Withdrawn: 1, Listed: 2 };
+      // actually happen rather than at random. A rental event ranks beside the
+      // sale event it reads like: a let is an ending, a rent listing a start.
+      const RANK = { Sold: 0, Rented: 0, Expired: 1, Canceled: 1, Withdrawn: 1,
+        'Off the rental market': 1, Listed: 2, 'Listed for rent': 2 };
 
       // The county's recorded sale, from PropStream, for the 14,110 homes that
       // have one. Thousands of homes in the farm have never been on the MLS at

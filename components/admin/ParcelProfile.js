@@ -938,7 +938,13 @@ function ParcelHistory({ history, loading }) {
           {events.map((e, i) => (
             <tr key={(e.mls || '') + e.date + e.event + i}>
               <td className="f-mono">{e.date}</td>
-              <td><span className={'f-histtag f-hist-' + e.event.toLowerCase()}>{e.event}</span></td>
+              {/* Slugged, not just lowercased. "Listed for rent" would otherwise
+                  build the class "f-hist-listed for rent" -- three classes, none
+                  of them real, and no colour on the tag. Every event until now
+                  was one word, so lowercasing was enough. */}
+              <td><span className={'f-histtag f-hist-' + e.event.toLowerCase().replace(/[^a-z]+/g, '-')}>
+                {e.event}
+              </span></td>
               <td className="f-histright">
                 <span className="f-mono">{money(e.price)}</span>
                 {perSqft(e.price, e.sqft) && (
@@ -950,8 +956,10 @@ function ParcelHistory({ history, loading }) {
         </tbody>
       </table>
       <p className="f-histnote">
-        From the MLS listings only. A listing shows twice where it was listed and then sold or
-        expired, because those are two things that happened. Rentals are not in this data yet.
+        A listing shows twice where it was listed and then sold or expired, because those are two
+        things that happened. A line marked <em>public record</em> comes from the county recorder
+        rather than the MLS.
+        {events.some((e) => e.rental) ? ' A rent is per month, not a sale price.' : ''}
       </p>
     </>
   );
@@ -963,6 +971,13 @@ export function ParcelProfileStyle() {
 }
 
 const profileCss = `
+/* Rentals. Their own colour, because a rent read as a sale price is the one
+   mistake this table must not invite -- a let at 6,500 a month sitting in the
+   same green as a 4m sale. Nothing carries these classes until a home has a
+   rental event; there are none today. */
+.f-hist-rented { background: #e7f0fa; color: #26527d; }
+.f-hist-listed-for-rent { background: #eef3f6; color: #4a5c66; }
+.f-hist-off-the-rental-market { background: #f2f0ee; color: #6b5e52; }
 
   /* ---- listing history ---- */
   .f-mailtable tbody th { font-weight: 500; }
