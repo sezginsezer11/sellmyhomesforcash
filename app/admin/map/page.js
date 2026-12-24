@@ -51,30 +51,37 @@ const DEFAULT_ZOOM = 12;
 // not counted in.
 const BUCKETS = [
   {
-    key: 'home',
-    label: 'Homes / owners',
-    color: '#1c5b34',
-    hint: 'Every other home in the farm: the county and MLS parcel list, with whatever owner is on file. Not in RealScout, not blocked, not uploaded.',
+    key: 'optout',
+    label: 'Opted out or bounced',
+    color: '#8a2020',
+    hint: 'Archived in RealScout, or unsubscribed or bounced in Mailchimp. Blocked per home, not per address: one archived person blocks the house. Untick it and these homes go, whichever other box matches them -- the one thing this map must not do is show a blocked home as free to work.',
   },
   {
     key: 'realscout',
-    label: 'RealScout contacts',
+    label: 'RealScout',
     color: '#296190',
-    hint: 'A RealScout contact points at this home. Matched by lib/leadmatch.js, the same match the Parcels tab shows.',
+    hint: 'A RealScout contact points at this home, or the home is in the RealScout upload. Matched by lib/leadmatch.js, the same match the Main Database shows.',
   },
   {
-    key: 'optout',
-    label: 'Opt-outs (do not upload)',
-    color: '#8a2020',
-    hint: 'Archived in RealScout, or unsubscribed or bounced in Mailchimp. Blocked per home, not per address: one archived person blocks the house. These outrank every other colour, because the one thing this map must not do is show a blocked home as free to upload.',
-  },
-  {
-    key: 'uploaded',
-    label: 'RealScout batch uploaded',
+    key: 'realgeeks',
+    label: 'Real Geeks',
     color: '#6b3fa0',
-    hint: 'Handed to RealScout in a batch and recorded in public.realscout_uploaded, so a later batch cannot offer it again before the contact sync catches up.',
+    hint: 'A Real Geeks lead points at this home.',
+  },
+  {
+    key: 'mailchimp',
+    label: 'Mailchimp',
+    color: '#b45309',
+    hint: 'Someone at this home is in the Mailchimp audience.',
+  },
+  {
+    key: 'none',
+    label: 'Not in our systems',
+    color: '#1c5b34',
+    hint: 'Not in RealScout, Real Geeks or Mailchimp, and not in the RealScout upload. The bulk of the farm: homes nobody has been contacted at yet.',
   },
 ];
+
 const BUCKET_BY_KEY = Object.fromEntries(BUCKETS.map((b) => [b.key, b]));
 
 // Which bit of the flags integer is which. Must stay in step with flagsOf() in
@@ -138,7 +145,25 @@ const FLAG = {
   // 29,902 homes are in that state and must not filter as owner-occupied.
   occ_known: 2097152,
   occ_elsewhere: 4194304,
+  in_rs_upload: 8388608,
 };
+
+// Which of Sez's systems a home is in. Membership, not colour: a home in both
+// RealScout and Mailchimp is in both, and ticking either shows it.
+//
+// RealScout counts the upload as well as a matched contact -- a home that has
+// been sent to RealScout is in RealScout whether or not a contact has come
+// back pointing at it yet.
+const SYSTEM = {
+  realscout: (f) => (f & (FLAG.has_realscout | FLAG.in_rs_upload)) !== 0,
+  realgeeks: (f) => (f & FLAG.has_realgeeks) !== 0,
+  mailchimp: (f) => (f & FLAG.has_mailchimp) !== 0,
+};
+// Blocked per home, not per address: one archived person blocks the house.
+const isBlocked = (f) => (f & (FLAG.rs_archived | FLAG.mc_unsubscribed | FLAG.mc_bounced)) !== 0;
+// In none of them, and not in the upload either -- which SYSTEM.realscout
+// already covers, so this is simply "none of the three".
+const inNoSystem = (f) => !SYSTEM.realscout(f) && !SYSTEM.realgeeks(f) && !SYSTEM.mailchimp(f);
 
 // The same words NeverBounce's verdicts go by everywhere else in the admin, in
 // the same order the Parcels filter lists them.
@@ -290,7 +315,13 @@ function MapView({ token, email }) {
   // nothing here goes back to the server.
   const test = useCallback((skip) => {
     const live = filtersLive;
-    const bucketOn = BUCKETS.map((b) => on[b.key] !== false);
+    // The five boxes. Opted out is a gate rather than an includer: ticked it
+    // lets those homes through, unticked it removes them whatever else matches.
+    // The other four are ORed -- a home in two systems shows if either is
+    // ticked, because it really is in both.
+    const showBlocked = on.optout !== false;
+    const sysOn = { realscout: on.realscout !== false, realgeeks: on.realgeeks !== false,
+      mailchimp: on.mailchimp !== false, none: on.none !== false };
     let commSet = null;
     if (communities.length) {
       // Communities as an index set, so the test is an integer lookup rather
@@ -332,7 +363,14 @@ function MapView({ token, email }) {
     const wantNoScore = scoreBand === 'none';
     const scoreMin = wantNoScore || !scoreBand ? null : Number(scoreBand);
     return (p) => {
-      if (skip !== 'bucket' && !bucketOn[p[3]]) return false;
+      if (skip !== 'bucket') {
+        const f = p[6];
+        if (isBlocked(f) && !showBlocked) return false;
+        if (!((sysOn.realscout && SYSTEM.realscout(f))
+          || (sysOn.realgeeks && SYSTEM.realgeeks(f))
+          || (sysOn.mailchimp && SYSTEM.mailchimp(f))
+          || (sysOn.none && inNoSystem(f)))) return false;
+      }
       if (skip !== 'community' && commSet && !commSet.has(p[5])) return false;
       if (skip !== 'zip' && zipSet && !zipSet.has(p[8])) return false;
       // A score of 0 is a judgement and no score is the absence of one, so
@@ -389,11 +427,23 @@ function MapView({ token, email }) {
     return out;
   }, [points, test]);
 
+  // Counted by MEMBERSHIP, not by colour. A home in RealScout and Mailchimp
+  // adds one to each, so these five do not add up to the farm -- which is the
+  // honest answer to "how many homes are in Mailchimp" and the reason the old
+  // one-colour-each counting could not be reused.
   const bucketCounts = useMemo(() => {
-    const counts = { home: 0, realscout: 0, optout: 0, uploaded: 0 };
+    const counts = { optout: 0, realscout: 0, realgeeks: 0, mailchimp: 0, none: 0 };
     if (!points) return counts;
     const ok = test('bucket');
-    for (const p of points) if (ok(p)) counts[BUCKETS[p[3]].key] += 1;
+    for (const p of points) {
+      if (!ok(p)) continue;
+      const f = p[6];
+      if (isBlocked(f)) counts.optout += 1;
+      if (SYSTEM.realscout(f)) counts.realscout += 1;
+      if (SYSTEM.realgeeks(f)) counts.realgeeks += 1;
+      if (SYSTEM.mailchimp(f)) counts.mailchimp += 1;
+      if (inNoSystem(f)) counts.none += 1;
+    }
     return counts;
   }, [points, test]);
 
@@ -490,12 +540,12 @@ function MapView({ token, email }) {
   // named band -- 'custom' with a number under it.
   //
   // WHAT DOES NOT CROSS, and is said on the link rather than left to be
-  // noticed: the four pin layers. 'Homes', 'RealScout contacts', 'opt-outs'
-  // and 'uploaded' are one bucket per home, worked out in the pin list; the
-  // table has no such field. Opt-outs are the clearest case -- on the map it
-  // is archived OR unsubscribed OR bounced, and the table ANDs its lead
-  // filters, so there is no way to ask it the same question. 'Opener: no' is
-  // the other one: the table offers "has opened" and no inverse of it.
+  // noticed: the five system boxes. 'RealScout', 'Real Geeks', 'Mailchimp',
+  // 'Not in our systems' and 'Opted out or bounced' are read off the flags on
+  // each pin and ORed; the table has no equivalent. Opted out is the clearest
+  // case -- here it is archived OR unsubscribed OR bounced, and the table ANDs
+  // its lead filters, so there is no way to ask it the same question. 'Opener:
+  // no' is the other one: the table offers "has opened" and no inverse.
   const tableHref = useMemo(() => {
     const p = new URLSearchParams();
     p.set('from', 'map');
@@ -619,9 +669,9 @@ function MapView({ token, email }) {
         )}
         {selectedHidden && (
           <div className="mp-warn">
-            <b>{selected.address || fmtApn(selected.apn)}</b> is a
-            {' '}{selected.bucket ? selected.bucket.label.toLowerCase() : 'home'} that the filters below are
-            hiding, so there is no pin under the card.
+            <b>{selected.address || fmtApn(selected.apn)}</b> is hidden by the filters below
+            {selected.bucket ? ` (${selected.bucket.label.toLowerCase()})` : ''}, so there is no pin
+            under the card.
             {' '}<button className="mp-clear" onClick={reset}>Clear filters</button>
           </div>
         )}
@@ -683,7 +733,7 @@ function MapView({ token, email }) {
             )}
 
             {/* ---- the pin layers ---- */}
-            <SectionHead label="Pin statuses"
+            <SectionHead label="Our systems"
               allOn={BUCKETS.every((b) => on[b.key] !== false)}
               allLabel="Show or hide every pin layer"
               onAll={(v) => setOn(Object.fromEntries(BUCKETS.map((b) => [b.key, v])))} />
@@ -700,8 +750,10 @@ function MapView({ token, email }) {
               ))}
             </div>
             <p className="mp-hint">
-              One colour per home — the topmost list it is on, opt-outs first — so these four add up
-              to the farm. A cluster takes the colour most of its homes are on.
+              Tick any of these: a home shows if it matches one of them, and a home in two systems
+              counts under both — so the counts do not add up to the farm. A pin takes one colour,
+              in the order listed here. Untick <em>Opted out or bounced</em> and those homes go,
+              whichever other box matches them.
             </p>
 
             {/* ---- the filter groups ---- */}

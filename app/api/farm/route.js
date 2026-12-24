@@ -987,18 +987,35 @@ export async function GET(request) {
       // were -- 12,398 of 29,902 homes are in that state.
       | (r.owner_lives_elsewhere == null ? 0 : 2097152)
       | (r.owner_lives_elsewhere ? 4194304 : 0)
+      // In the RealScout upload. This used to be readable from the pin's
+      // colour, because "uploaded" was a colour of its own. It is now folded
+      // into RealScout, so the fact needs a bit of its own or it would be lost
+      // for any home that takes a different colour.
+      | (r.status === 'uploaded' ? 8388608 : 0)
     );
 
-    const BUCKETS = ['home', 'realscout', 'optout', 'uploaded'];
+    // A pin has one colour, and these are the order it is chosen in: opted out
+    // first, because the one thing this map must not do is show a blocked home
+    // as free to work; then the systems, most actionable first; then the homes
+    // in none of them. Membership is NOT this -- a home in two systems belongs
+    // to both and the flags above say so. This only picks the colour.
+    const BUCKETS = ['optout', 'realscout', 'realgeeks', 'mailchimp', 'none'];
+    const bucketOf = (r) => {
+      if (r.rs_archived || r.mc_unsubscribed || r.mc_bounced) return 0;
+      if (r.has_realscout || r.status === 'uploaded') return 1;
+      if (r.has_realgeeks) return 2;
+      if (r.has_mailchimp) return 3;
+      return 4;
+    };
     // Five decimal places is about a metre. A pin is a house, not a doorway,
     // and the sixth decimal costs 31,163 bytes to say nothing.
     const round5 = (v) => Math.round(Number(v) * 1e5) / 1e5;
 
     const points = [];
     const missing = [];
-    const counts = { home: 0, realscout: 0, optout: 0, uploaded: 0 };
+    const counts = { optout: 0, realscout: 0, realgeeks: 0, mailchimp: 0, none: 0 };
     for (const r of rows) {
-      const bucket = Math.max(0, BUCKETS.indexOf(r.status || 'home'));
+      const bucket = bucketOf(r);
       counts[BUCKETS[bucket]] += 1;
       // A home with no coordinates is not dropped quietly: it is counted, and
       // the first thousand are listed by name so they can be opened and fixed.
